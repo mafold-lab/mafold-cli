@@ -5898,6 +5898,17 @@ async fn connect_and_run(
                     .as_ref()
                     .map(|s| s.owner().to_string())
                     .filter(|o| *o != turn_sender);
+                // On the owner's money, the follow-up round that answers
+                // these words opens its draft on this message (`fuel::Queued`)
+                // — taken now or queued alike: a steerable turn that makes no
+                // further tool call after they land hands them back as its
+                // leftover too (tygg, 11-25..28: every quick second message
+                // ended as "This turn failed"). Recorded before any await: the
+                // turn may be draining its mailbox right now.
+                if let Some(s) = steered.as_ref().filter(|_| wallet_here) {
+                    let (into_channel, into_thread) = s.surface();
+                    crate::fuel::queued().remember(&chat_id, into_channel, into_thread, &trigger_id);
+                }
                 match steered {
                     Some(Steered::Now { .. }) => {
                         match &into {
@@ -5916,14 +5927,7 @@ async fn connect_and_run(
                     // message is safe in its mailbox and becomes the follow-up
                     // turn the moment it finishes. Say so, because "queued" and
                     // "changing course now" are different promises.
-                    Some(Steered::Queued { channel: into_channel, thread: into_thread, .. }) => {
-                        // On the wallet, that turn's follow-up round answers
-                        // these words, so it opens its draft on this message
-                        // (`fuel::Queued`). Recorded before any await: the
-                        // turn may be draining its mailbox right now.
-                        if wallet_here {
-                            crate::fuel::queued().remember(&chat_id, into_channel.as_deref(), into_thread.as_deref(), &trigger_id);
-                        }
+                    Some(Steered::Queued { .. }) => {
                         println!("⏳ queued behind the running turn in {chat_id}");
                         let dest = Dest::chat(&chat_id).channel(channel_id.as_deref()).thread(thread_root.as_deref());
                         // "上一条" is theirs only when it IS theirs; otherwise
@@ -6073,11 +6077,16 @@ async fn connect_and_run(
                 round += 1;
                 let first = round == 1;
                 // Taken whether or not it is used, so none is left for a
-                // later follow-up on this surface to open on by mistake.
-                let queued = (!first)
+                // later follow-up on this surface to open on by mistake —
+                // round 1's too, on the owner's own turn: what it finds is
+                // left from words an earlier turn here took mid-flight, and
+                // this one isn't steerable until `handle` opens it. Not on a
+                // turn the wallet turns away, which may be beside the owner's
+                // running reply whose record that is.
+                let queued = (!(first && not_the_wallets))
                     .then(|| crate::fuel::queued().take(&chat_id, channel_id.as_deref(), thread_root.as_deref()))
                     .flatten()
-                    .filter(|_| followup_answers);
+                    .filter(|_| !first && followup_answers);
                 match handle(
                     &client, &turn_workdir, workdir_ns,
                     // Said once, by the round that answers the message.
@@ -6475,7 +6484,9 @@ enum Steered {
     /// Delivered to the running turn; it will reach the model at the next
     /// tool-result boundary. `owner` is whose turn that is — someone else's,
     /// when another person on the surface is the one it is working for.
-    Now { mailbox: String, owner: String },
+    /// `channel` and `thread` are that turn's surface, as for `Queued`: words
+    /// it never got to come back as its follow-up all the same.
+    Now { mailbox: String, owner: String, channel: Option<String>, thread: Option<String> },
     /// Left for that turn's harness, which can't take a correction mid-flight —
     /// it becomes the follow-up turn when this one finishes. `channel` and
     /// `thread` are that turn's surface, which is not always the message's: a
@@ -6493,6 +6504,15 @@ impl Steered {
     fn owner(&self) -> &str {
         match self {
             Steered::Now { owner, .. } | Steered::Queued { owner, .. } => owner,
+        }
+    }
+
+    /// The (channel, thread) of the turn the message went into.
+    fn surface(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Steered::Now { channel, thread, .. } | Steered::Queued { channel, thread, .. } => {
+                (channel.as_deref(), thread.as_deref())
+            }
         }
     }
 }
@@ -7051,7 +7071,7 @@ async fn inject_into_live_turn<Fut: std::future::Future<Output = String>>(
             Seam::User(carried) => AgentEvent::Steered(steering::seam(&from, &owner, text, &carried)),
             Seam::Notice(line) => AgentEvent::Notice(line),
         });
-        Some(Steered::Now { mailbox: steer_file, owner })
+        Some(Steered::Now { mailbox: steer_file, owner, channel: into_channel, thread: into_thread })
     } else {
         Some(Steered::Queued { mailbox: steer_file, owner, channel: into_channel, thread: into_thread })
     }
@@ -18323,6 +18343,23 @@ mod steer_tests {
                 assert_eq!((channel.as_deref(), thread.as_deref()), (Some("ch-1"), Some("root-1")));
             }
             _ => panic!("not queued"),
+        }
+    }
+
+    /// A message a steerable turn took names that turn's surface too: if the
+    /// turn ends before it gets to the words, they come back as its follow-up,
+    /// which on the owner's money opens on that message (`fuel::Queued`) —
+    /// without it the follow-up had no trigger and the gate refused it.
+    #[tokio::test]
+    async fn a_steered_message_names_the_surface_of_the_turn_it_went_into() {
+        let (mut t, f) = turn("ops", Some("ch-1"), true);
+        t.thread = Some("root-1".into());
+        let s = states(vec![("d1", t)]).await;
+        let got = steer(&s, "c1", Some("ch-1"), None, "ops", Some("d1"), "and the tab bar").await;
+        let _ = std::fs::remove_file(&f);
+        match got {
+            Some(s @ Steered::Now { .. }) => assert_eq!(s.surface(), (Some("ch-1"), Some("root-1"))),
+            _ => panic!("not steered"),
         }
     }
 

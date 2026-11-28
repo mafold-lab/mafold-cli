@@ -443,7 +443,9 @@ pub async fn without_done(client: &Client, draft: &str) -> Vec<AgentEvent> {
 /// what its follow-up round opens its draft on.
 ///
 /// OpenCode can't be steered, so the owner's words sent mid-reply wait in its
-/// mailbox and come back as the follow-up round. That round needs a trigger
+/// mailbox and come back as the follow-up round — and so do words a steerable
+/// harness took but never got to (no tool call after they landed: a reply
+/// that ends on its answer, 11-28). That round needs a trigger
 /// of its own: the api mints a key only for a draft whose trigger the owner
 /// sent ([`gate`]), and opening it on the FIRST round's trigger was worse —
 /// `botCreateDraft` hands back the open draft for the same (bot, trigger), so

@@ -1240,6 +1240,17 @@ pub struct ThreadSummary {
     /// The work came back to the root's author (`a2a.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handed_back: bool,
+    /// Who the bar names: the sender of the reply being written (`working`),
+    /// or of the last word that handed it back (`handed_back`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Account>,
+    /// The requesting user muted this thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// The requesting user is one the thread is for: its root's author, a
+    /// replier, or someone called in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub following: bool,
 }
 
 // MARK: - Pagination wrappers

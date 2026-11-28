@@ -56,6 +56,8 @@ that breaks the card). ",
     s.push_str(catalog::HTML_NETWORK);
     s.push(' ');
     s.push_str(catalog::PICTURES_BY_URL);
+    s.push(' ');
+    s.push_str(catalog::HTML_WIDTH);
     s.push_str(
         " Reach for it whenever something visual communicates better than text.\n\
   COLOURS: the frame hands you the READER'S OWN theme as CSS variables. Use them and your card is \

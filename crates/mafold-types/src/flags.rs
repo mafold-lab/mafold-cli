@@ -120,6 +120,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[],
         server: ClosedWithoutRecord,
     },
+    // ops 11-22: a card resolves only once a reviewer approved that version
+    // (`CardVersion::approval`). Approvals are recorded whether or not this is
+    // on; the switch decides whether resolution waits for them, so every live
+    // card can be approved on prod BEFORE unapproved ones disappear. Read for
+    // the reader (a signed-in resolve), so it can be tried on one account
+    // first; a signed-out resolve is gated only once it is on for everyone.
+    FlagMeta {
+        key: "cardApprovalGate",
+        default: false,
+        dev_default: false,
+        label: "Card approval gate",
+        description: "Cards resolve only in versions a reviewer approved (admin portal ▸ Cards). \
+                      Unapproved cards read as cards that don't exist.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
     FlagMeta {
         key: "starterTutorial",
         default: false,
@@ -1340,6 +1358,31 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // ops 11-27: drag a chat row onto another and the two become a stack — one
+    // row with a pile of faces that opens into its chats (Dia's folders inside
+    // the list). Stacks are kept on the account (`stacks_api`); the routes
+    // answer everyone, the flag only shows them.
+    FlagMeta {
+        key: "chatStacks",
+        default: false,
+        dev_default: true,
+        label: "Chat list: stacks",
+        description: "Drag a chat row onto another and the two become a stack, its name ready \
+                      to type; drop a row on a stack to add it, drag it out (or \"Remove from\" \
+                      in its menu) to take it out. On the phone, hold a row until it lifts, then \
+                      move it; let go without moving and its menu opens. Folded, a stack is one \
+                      row with its first three faces piled up and the chats' unread added \
+                      together; tapped, the faces fan out into its rows on a card. Right-click \
+                      (or hold) a stack for Rename, Pin, Mute all, Mark all as read and Unstack. \
+                      Folded or open is the account's: fold it on the phone and it is folded on \
+                      the computer, and each device opens on the stacks as it last drew them. \
+                      A stack is the same in every folder tab, showing the chats that tab holds. \
+                      Off = no stacks drawn, and rows drag and long-press as before.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
     // ops 11-02: opening an app shifts the columns one place left instead of
     // asking Full or Split. Client-only (client-shared/appBeside.ts).
     FlagMeta {
@@ -2092,6 +2135,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-11",
         clients: &[Web],
+        server: NotRead,
+    },
+    // ops 11-25 「@面板要根據@頻率來排序」: the api counts every @ for everyone
+    // (store/mention_rank.rs); this only decides whether the panel reads it.
+    FlagMeta {
+        key: "mentionRank",
+        default: false,
+        dev_default: true,
+        label: "@ panel: who you @ most first",
+        description: "The composer's @ panel lists the better match first (the handle itself, \
+                      then a handle or name that starts with what you typed, then a part of \
+                      one, then anywhere), and within that whoever you @ most, counted by the \
+                      server and fading over about a month, so this week's habit passes an \
+                      old one. Off = the chat's own order, matched anywhere.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[Web, Phone],
         server: NotRead,
     },
 ];

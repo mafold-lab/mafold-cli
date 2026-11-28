@@ -109,6 +109,15 @@ pub const PICTURES_BY_URL: &str = "Put a picture in by its URL. Never write its 
 (base64, a data: URI): every character is an output token, so a few small pictures take minutes \
 to write while the card waits for its closing tag.";
 
+/// 2026-11-26 (tplog): tygg drew a before/after as two 150px phone frames side
+/// by side, centred — 330px with borders and gap. A phone bubble gives an html
+/// card about 290px (row − 72 − bubble padding), so the "before" frame lost its
+/// left edge, where a centred overflow can't be scrolled back to. On a computer
+/// it fit, and that is where the agent's own screenshots are taken.
+pub const HTML_WIDTH: &str = "The page is as wide as the bubble: about 290px on a phone, wider on a \
+computer. Lay it out to fit 290px: pieces side by side wrap or shrink (flex-wrap, %, min()), never \
+fixed widths that add up past it, and `box-sizing:border-box` keeps padding inside the sizes you set.";
+
 /// For a runtime whose prompt tells the model to reach for `mafold/html`
 /// constantly: the one exception, said once and only when it applies.
 pub fn noted_cards_beat_html(cards: &[OfferedCard]) -> Option<&'static str> {

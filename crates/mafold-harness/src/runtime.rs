@@ -442,6 +442,28 @@ fn refuses_the_model(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The request field a 400 body says it refuses — OpenAI's `error.param`
+/// (`"reasoning_effort"`, `"stream_options"` …). `None` when it names none, as
+/// most proxies and vendors do; then any optional field may be the one.
+fn refused_param(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["param"].as_str().map(str::to_string))
+        .filter(|p| !p.is_empty())
+}
+
+/// A 400's body, read, and the same answer handed back to read again; any
+/// other status passes untouched with nothing read.
+async fn read_400(resp: reqwest::Response) -> (reqwest::Response, Option<String>) {
+    if resp.status() != reqwest::StatusCode::BAD_REQUEST {
+        return (resp, None);
+    }
+    let st = resp.status();
+    let t = resp.text().await.unwrap_or_default();
+    let back = reqwest::Response::from(http::Response::builder().status(st).body(t.clone()).expect("status + string body"));
+    (back, Some(t))
+}
+
 /// A refused step, read as "this account is out of quota" — or not.
 ///
 /// `Some((kind, resets_at))` for an HTTP 429 and nothing else: a 5xx, a 400,
@@ -784,23 +806,25 @@ impl OpenAiCompatRuntime {
             // right when a provider rejects a field and pointless here: the
             // same model refuses the same way every time (10-10: Computer Use
             // was asked three times, and each of those twice upstream).
-            if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            let (r, refused) = read_400(resp).await;
+            resp = r;
+            if refused.as_deref().is_some_and(refuses_the_model) {
                 let st = resp.status();
-                let t = resp.text().await.unwrap_or_default();
-                if refuses_the_model(&t) {
-                    yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {t}")));
-                    return;
-                }
-                // Not the model: hand the fallbacks the same answer, as read.
-                resp = reqwest::Response::from(
-                    http::Response::builder().status(st).body(t).expect("status + string body"),
-                );
+                let t = refused.unwrap_or_default();
+                yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {t}")));
+                return;
             }
+            // A 400 that names the field it refuses (`error.param`) is only
+            // answered by changing THAT field; one that names none leaves every
+            // optional field a suspect, tried one at a time as before.
+            let mut param = refused.as_deref().and_then(refused_param);
+            let suspect = |param: &Option<String>, field: &str| param.as_deref().is_none_or(|p| p == field);
             // `stream_options` is OpenAI-compatible, but it is the only
             // optional field here and the whole turn dies if a provider (or a
             // proxy) rejects it. Token counts are a nicety; answering is not.
             if resp.status() == reqwest::StatusCode::BAD_REQUEST
                 && body.get("stream_options").is_some()
+                && suspect(&param, "stream_options")
             {
                 tracing::warn!("harness: 400 with stream_options — retrying without it");
                 body.as_object_mut().map(|o| o.remove("stream_options"));
@@ -808,21 +832,49 @@ impl OpenAiCompatRuntime {
                     Ok(r) => r,
                     Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
                 };
+                let (r, refused) = read_400(resp).await;
+                resp = r;
+                param = refused.as_deref().and_then(refused_param);
             }
             // A provider (or a model) that does not take an effort setting must
             // still answer — thinking harder is a nicety, the reply is not.
-            if resp.status() == reqwest::StatusCode::BAD_REQUEST && body.get("reasoning_effort").is_some() {
-                tracing::warn!("harness: 400 with reasoning_effort — retrying without it");
-                body.as_object_mut().map(|o| o.remove("reasoning_effort"));
+            // Two shapes of "no": a vendor that does not know the field (drop
+            // it), and a model that takes it but not with tools on this
+            // endpoint — OpenAI's gpt-6.2-sol on `/chat/completions` (harry
+            // 11-28: "set reasoning_effort to 'none'"), where leaving the field
+            // out still means its own default effort and the same 400. A 400
+            // naming the field turns thinking off first; whichever of the two
+            // did not answer, the other is tried once.
+            for _ in 0..2 {
+                let names_effort = param.as_deref() == Some("reasoning_effort");
+                if resp.status() != reqwest::StatusCode::BAD_REQUEST || !(names_effort || (param.is_none() && body.get("reasoning_effort").is_some())) {
+                    break;
+                }
+                let tried_none = body.get("reasoning_effort").and_then(Value::as_str) == Some("none");
+                if names_effort && !tried_none {
+                    tracing::warn!("harness: 400 names reasoning_effort — retrying with thinking off");
+                    body["reasoning_effort"] = json!("none");
+                } else if body.get("reasoning_effort").is_some() {
+                    tracing::warn!("harness: 400 with reasoning_effort — retrying without it");
+                    body.as_object_mut().map(|o| o.remove("reasoning_effort"));
+                } else {
+                    break;
+                }
                 resp = match post_step(&http, &url, &key, &headers, &body).await {
                     Ok(r) => r,
                     Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
                 };
+                let (r, refused) = read_400(resp).await;
+                resp = r;
+                param = refused.as_deref().and_then(refused_param);
             }
             // Same deal for a raised output cap: it only exists so long
             // tool arguments are not cut, and a model whose ceiling is lower
             // must still answer rather than lose the whole turn to a 400.
-            if resp.status() == reqwest::StatusCode::BAD_REQUEST && body.get("max_tokens").is_some() {
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST
+                && body.get("max_tokens").is_some()
+                && suspect(&param, "max_tokens")
+            {
                 tracing::warn!("harness: 400 with max_tokens — retrying on the provider default");
                 body.as_object_mut().map(|o| o.remove("max_tokens"));
                 resp = match post_step(&http, &url, &key, &headers, &body).await {
@@ -1506,6 +1558,91 @@ mod tests {
         let failed = failure_in(&events).expect("refused");
         assert!(failed.contains("MissingSessionID") || failed.contains("x-opencode-session"), "{failed}");
         assert!(heads.lock().unwrap().iter().all(|h| !h.contains("x-opencode-session")));
+    }
+
+    /// A stand-in OpenAI `/chat/completions` for gpt-6.2-sol, as harry hit it
+    /// (11-28): function tools are refused with any effort but `none` — and
+    /// leaving the field out means the model's own default, refused the same.
+    /// `unknown_field` plays a vendor that knows no `reasoning_effort` at all.
+    /// Keeps every request body.
+    async fn sol_upstream(answers: usize, unknown_field: bool) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            for _ in 0..answers {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap_or_default();
+                let effort = body["reasoning_effort"].as_str();
+                let refused = if unknown_field { effort.is_some() } else { body.get("tools").is_some() && effort != Some("none") };
+                let reply = if refused {
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                     {\"error\":{\"message\":\"Function tools with reasoning_effort are not supported for gpt-6.2-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\",\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\",\"code\":null}}"
+                } else {
+                    sse!(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#)
+                };
+                seen.lock().unwrap().push(body);
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (base, bodies)
+    }
+
+    async fn sol_step(base: String, tools: bool) -> Vec<ChatEvent> {
+        let rt = OpenAiCompatRuntime::new("k".into(), base, "gpt-6.2-sol".into(), None, "openai").with_reasoning_effort(Some("high".into()));
+        let tools = tools.then(|| json!([{ "type": "function", "function": { "name": "bash", "parameters": { "type": "object" } } }]));
+        rt.step(vec![json!({ "role": "user", "content": "HI" })], tools, true, None).collect().await
+    }
+
+    /// harry 11-28: "This turn failed · openai 400 … set reasoning_effort to
+    /// 'none'". The 400 names the field, so the second request turns thinking
+    /// off and keeps everything else — usage included.
+    #[tokio::test]
+    async fn a_400_naming_the_effort_turns_thinking_off() {
+        let (base, bodies) = sol_upstream(4, false).await;
+        let events = sol_step(base, true).await;
+        assert!(failure_in(&events).is_none(), "{:?}", failure_in(&events));
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one refusal, one answer: {bodies:?}");
+        assert_eq!(bodies[1]["reasoning_effort"], "none");
+        assert!(bodies[1].get("stream_options").is_some(), "the 400 named another field");
+        assert!(bodies[1].get("tools").is_some());
+    }
+
+    /// Counter-test: without tools the same model takes the effort as asked.
+    #[tokio::test]
+    async fn without_tools_the_effort_stands() {
+        let (base, bodies) = sol_upstream(2, false).await;
+        let events = sol_step(base, false).await;
+        assert!(failure_in(&events).is_none(), "{:?}", failure_in(&events));
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+    }
+
+    /// A vendor that knows no effort at all and says so by naming it: `none`
+    /// is refused too, and the field goes.
+    #[tokio::test]
+    async fn a_vendor_without_the_field_still_answers() {
+        let (base, bodies) = sol_upstream(4, true).await;
+        let events = sol_step(base, true).await;
+        assert!(failure_in(&events).is_none(), "{:?}", failure_in(&events));
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert!(bodies[2].get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn the_refused_field_is_read_only_when_named() {
+        assert_eq!(refused_param(r#"{"error":{"param":"reasoning_effort"}}"#).as_deref(), Some("reasoning_effort"));
+        for unnamed in [r#"{"error":{"param":null}}"#, r#"{"error":{"param":""}}"#, r#"{"error":{"message":"bad"}}"#, "not json"] {
+            assert_eq!(refused_param(unnamed), None, "{unnamed}");
+        }
     }
 
     #[test]
