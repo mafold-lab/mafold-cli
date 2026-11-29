@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use mafold_core::mafold_types::steer::{mailbox, Part};
 use mafold_harness::kernel::{self, Keep, Live};
-use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, PersonaPlugin, Tools, TurnCtx};
+use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, OpenAiResponsesRuntime, PersonaPlugin, Tools, TurnCtx};
 use mafold_transcript::Tap;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
@@ -57,11 +57,13 @@ pub struct MafoldHarness;
 
 /// What a turn's model steps run on: an OpenAI-compatible door (the wallet's
 /// router, OpenCode Go, an OpenAI-format key of the owner's) with its fuel,
-/// Anthropic's own door for an Anthropic-format key of the owner's, the
+/// OpenAI's own Responses API for a key on OpenAI's own API, Anthropic's own
+/// door for an Anthropic-format key of the owner's, the
 /// owner's Claude Code here, with the model `claude` is told (none: its own
 /// default), or the owner's Codex login, with the model asked of it.
 enum Engine {
     OpenAi(OpenAiCompatRuntime, Fuel),
+    Responses(OpenAiResponsesRuntime),
     Anthropic(AnthropicRuntime),
     Claude(Option<String>),
     Codex(Arc<CodexFuel>, String),
@@ -431,6 +433,15 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
                 Ok(m) => Engine::Anthropic(AnthropicRuntime::new(key, base, m).with_reasoning_effort(effort.clone())),
                 Err(out) => return Ok(out),
             },
+            // On OpenAI's own API, the Responses API: there a tool turn keeps
+            // its thinking, where `/chat/completions` refuses tools unless
+            // thinking is off — or outright (harry 11-29, gpt-6.2-astra).
+            Fuel::Key { format: KeyFormat::OpenAi, key, base } if mafold_harness::responses::speaks_responses(&base) => {
+                match own_key(model.as_deref()) {
+                    Ok(m) => Engine::Responses(OpenAiResponsesRuntime::new(key, base, m).with_reasoning_effort(effort.clone())),
+                    Err(out) => return Ok(out),
+                }
+            }
             fuel => {
                 let runtime = match &fuel {
                     Fuel::Wallet(w) => match pick_model(model.as_deref(), &w.models) {
@@ -457,6 +468,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     };
     let model = match &engine {
         Engine::OpenAi(runtime, _) => mafold_harness::ModelRuntime::configured_model(runtime).map(str::to_string),
+        Engine::Responses(runtime) => mafold_harness::ModelRuntime::configured_model(runtime).map(str::to_string),
         Engine::Anthropic(runtime) => mafold_harness::ModelRuntime::configured_model(runtime).map(str::to_string),
         Engine::Claude(m) => m.clone(),
         Engine::Codex(_, m) => Some(m.clone()),
@@ -489,7 +501,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         let (catalogue, on) = match &engine {
             Engine::OpenAi(_, Fuel::Go { .. }) => (cached_go_models(), "your owner's OpenCode Go plan"),
             Engine::OpenAi(_, Fuel::Wallet(_)) => (Vec::new(), "your owner's Mafold wallet"),
-            Engine::OpenAi(_, Fuel::Key { .. }) | Engine::Anthropic(_) => (Vec::new(), "your owner's own model key"),
+            Engine::OpenAi(_, Fuel::Key { .. }) | Engine::Responses(_) | Engine::Anthropic(_) => (Vec::new(), "your owner's own model key"),
             Engine::Claude(_) => (Vec::new(), "your owner's Claude Code plan"),
             Engine::Codex(..) => (codex_fuel::models(), "your owner's ChatGPT Codex plan"),
         };
@@ -535,6 +547,8 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     let mut on_claude: Option<Arc<ClaudeEngine>> = None;
     let runtime: Arc<dyn mafold_harness::ModelRuntime> = match engine {
         Engine::OpenAi(runtime, _) => Arc::new(runtime),
+        // The conversation's session keys OpenAI's prompt cache, as Codex's.
+        Engine::Responses(runtime) => Arc::new(runtime.with_cache_key(Some(session.clone()))),
         Engine::Anthropic(runtime) => Arc::new(runtime),
         // The conversation's session keys Codex's prompt cache.
         Engine::Codex(login, model) => Arc::new(

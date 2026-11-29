@@ -636,55 +636,70 @@ impl CodexResponsesRuntime {
                 return;
             }
 
-            let mut bytes = resp.bytes_stream().map_err(transport_error);
-            let mut parser = SseParser::default();
-            let mut carry: Vec<u8> = Vec::new();
-            let (mut content, mut calls, mut usage) = (String::new(), Vec::<ToolCall>::new(), None::<TokenUsage>);
-            let mut completed = false;
-            loop {
-                let chunk = match StreamExt::next(&mut bytes).await {
-                    None => break,
-                    // The reply was whole: at most a trailing frame is lost.
-                    Some(Err(_)) if completed => break,
-                    Some(Err(e)) => { yield Attempt::Broke(format!("{label} stream: {e}")); return; }
-                    Some(Ok(b)) => b,
-                };
-                carry.extend_from_slice(&chunk);
-                // Whole lines only: a UTF-8 character split across two reads
-                // must never reach the parser halved.
-                let Some(end) = carry.iter().rposition(|&b| b == b'\n') else { continue };
-                let lines: Vec<u8> = carry.drain(..=end).collect();
-                for ev in parser.feed(&String::from_utf8_lossy(&lines)) {
-                    match ev {
-                        Event::Text(t) => {
-                            content.push_str(&t);
-                            yield Attempt::Event(ChatEvent::Text(t));
-                        }
-                        Event::Thinking(t) => yield Attempt::Event(ChatEvent::Thinking(t)),
-                        Event::Call { call_id, name, arguments } => calls.push(ToolCall { id: call_id, name, arguments, ..Default::default() }),
-                        // The model's own answer that it couldn't finish —
-                        // not a broken stream, so not asked again.
-                        Event::Failed(why) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {why}"))); return; }
-                        Event::Completed(u) => { usage = u; completed = true; }
-                    }
-                }
+            let mut read = read_stream(resp, label, model);
+            while let Some(a) = StreamExt::next(&mut read).await {
+                yield a;
             }
-            if !completed {
-                yield Attempt::Broke(format!("{label} stream ended before the response was complete"));
-                return;
-            }
-            let mut stats = parser.stats;
-            stats.model = stats.model.or(Some(model));
-            yield Attempt::Event(ChatEvent::Done(TurnMsg {
-                content,
-                calls,
-                tokens: usage.map(|u| u.output_tokens).unwrap_or(0),
-                input_tokens: usage.map(|u| u.input_tokens).unwrap_or(0),
-                stats,
-                ..Default::default()
-            }));
         })
     }
+}
+
+/// The read of a Responses stream that answered 2xx, shared by every runtime
+/// that speaks the Responses API (this one, and the API-key door in
+/// [`crate::responses`]): text and thinking as they come, function calls off
+/// their finished items, and the step done on `response.completed`. A stream
+/// that ended before that frame BROKE, and is asked again from the top
+/// ([`retrying`]).
+pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: String) -> BoxStream<'static, Attempt> {
+    Box::pin(async_stream::stream! {
+        let mut bytes = resp.bytes_stream().map_err(transport_error);
+        let mut parser = SseParser::default();
+        let mut carry: Vec<u8> = Vec::new();
+        let (mut content, mut calls, mut usage) = (String::new(), Vec::<ToolCall>::new(), None::<TokenUsage>);
+        let mut completed = false;
+        loop {
+            let chunk = match StreamExt::next(&mut bytes).await {
+                None => break,
+                // The reply was whole: at most a trailing frame is lost.
+                Some(Err(_)) if completed => break,
+                Some(Err(e)) => { yield Attempt::Broke(format!("{label} stream: {e}")); return; }
+                Some(Ok(b)) => b,
+            };
+            carry.extend_from_slice(&chunk);
+            // Whole lines only: a UTF-8 character split across two reads
+            // must never reach the parser halved.
+            let Some(end) = carry.iter().rposition(|&b| b == b'\n') else { continue };
+            let lines: Vec<u8> = carry.drain(..=end).collect();
+            for ev in parser.feed(&String::from_utf8_lossy(&lines)) {
+                match ev {
+                    Event::Text(t) => {
+                        content.push_str(&t);
+                        yield Attempt::Event(ChatEvent::Text(t));
+                    }
+                    Event::Thinking(t) => yield Attempt::Event(ChatEvent::Thinking(t)),
+                    Event::Call { call_id, name, arguments } => calls.push(ToolCall { id: call_id, name, arguments, ..Default::default() }),
+                    // The model's own answer that it couldn't finish —
+                    // not a broken stream, so not asked again.
+                    Event::Failed(why) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {why}"))); return; }
+                    Event::Completed(u) => { usage = u; completed = true; }
+                }
+            }
+        }
+        if !completed {
+            yield Attempt::Broke(format!("{label} stream ended before the response was complete"));
+            return;
+        }
+        let mut stats = parser.stats;
+        stats.model = stats.model.or(Some(model));
+        yield Attempt::Event(ChatEvent::Done(TurnMsg {
+            content,
+            calls,
+            tokens: usage.map(|u| u.output_tokens).unwrap_or(0),
+            input_tokens: usage.map(|u| u.input_tokens).unwrap_or(0),
+            stats,
+            ..Default::default()
+        }));
+    })
 }
 
 /// What a refusal says, for the person: the endpoint's own sentence

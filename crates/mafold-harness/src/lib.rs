@@ -19,6 +19,7 @@ pub mod codex;
 pub mod fields;
 pub mod kernel;
 pub mod plugin;
+pub mod responses;
 pub mod runtime;
 
 pub use anthropic::AnthropicRuntime;
@@ -26,6 +27,7 @@ pub use codex::{CodexAuth, CodexCredentials, CodexResponsesRuntime};
 pub use fields::{FieldOption, FieldSpec};
 pub use kernel::{Bill, Frame, Live, Settle, TokenUsage, Tools, Turn};
 pub use plugin::{HarnessPlugin, PersonaPlugin, Prepared, ToolSpec, TurnCtx};
+pub use responses::OpenAiResponsesRuntime;
 pub use runtime::{
     catalogue_efforts, default_reasoning_effort, unrunnable_call, ChatEvent, ModelRuntime, OpenAiCompatRuntime, ToolCall,
     TurnMsg, EFFORT_BY_MODEL, NO_VISIBLE_OUTPUT, OUTPUT_CAP_NO_ANSWER,
