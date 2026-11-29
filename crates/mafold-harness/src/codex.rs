@@ -25,7 +25,7 @@ use mafold_types::connections::codex;
 use serde_json::{json, Value};
 
 use crate::kernel::TokenUsage;
-use crate::runtime::{effort_for, quota_signal, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime, ToolCall, TurnMsg};
+use crate::runtime::{effort_for, quota_signal, PULSE_EVERY, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime, ToolCall, TurnMsg};
 
 // ───────────────────────────── going up ─────────────────────────────
 
@@ -268,6 +268,9 @@ pub enum Event {
 pub struct SseParser {
     carry: String,
     pub stats: mafold_transcript::RunStats,
+    /// A frame arrived since [`take_progress`](Self::take_progress) last
+    /// asked — see there.
+    progressed: bool,
 }
 
 impl SseParser {
@@ -286,6 +289,7 @@ impl SseParser {
             let Ok(v) = serde_json::from_str::<Value>(payload) else {
                 continue;
             };
+            self.progressed = true;
             match v.get("type").and_then(Value::as_str).unwrap_or("") {
                 "response.output_text.delta" => {
                     if let Some(t) = v.get("delta").and_then(Value::as_str) {
@@ -339,6 +343,17 @@ impl SseParser {
             }
         }
         out
+    }
+
+    /// Whether the stream said ANYTHING since the last ask — a reasoning
+    /// summary, a reasoning item opening, a tool call being written — and
+    /// clear it. Most of what a reasoning model sends is not text, and while
+    /// it reasons it may send nothing else for minutes; the generating card
+    /// reads that silence as «No signal» (ops 11-29: thinking shown as no
+    /// signal). The read turns this into [`ChatEvent::Pulse`], as the
+    /// Anthropic and chat-completions reads already do.
+    pub fn take_progress(&mut self) -> bool {
+        std::mem::take(&mut self.progressed)
     }
 }
 
@@ -657,6 +672,7 @@ pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: S
         let mut carry: Vec<u8> = Vec::new();
         let (mut content, mut calls, mut usage) = (String::new(), Vec::<ToolCall>::new(), None::<TokenUsage>);
         let mut completed = false;
+        let mut last_pulse = std::time::Instant::now();
         loop {
             let chunk = match StreamExt::next(&mut bytes).await {
                 None => break,
@@ -683,6 +699,10 @@ pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: S
                     Event::Failed(why) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {why}"))); return; }
                     Event::Completed(u) => { usage = u; completed = true; }
                 }
+            }
+            if parser.take_progress() && last_pulse.elapsed() >= PULSE_EVERY {
+                last_pulse = std::time::Instant::now();
+                yield Attempt::Event(ChatEvent::Pulse);
             }
         }
         if !completed {
@@ -979,6 +999,19 @@ mod tests {
         assert!(matches!(&evs[..], [Event::Thinking(t)] if t == "weighing it"));
     }
 
+    /// Any frame is the stream at work, text or not — and only a frame is.
+    #[test]
+    fn any_frame_is_progress_and_only_a_frame() {
+        let mut p = SseParser::default();
+        assert!(!p.take_progress());
+        p.feed("event: response.output_item.added\n\n");
+        assert!(!p.take_progress(), "an event name alone carries nothing");
+        let evs = p.feed("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n");
+        assert!(evs.is_empty());
+        assert!(p.take_progress(), "a reasoning item opening is the model at work");
+        assert!(!p.take_progress(), "taken once");
+    }
+
     #[test]
     fn completed_preserves_display_metadata_without_changing_the_meter() {
         let mut p = SseParser::default();
@@ -1139,6 +1172,37 @@ mod tests {
         let tools = json!([{ "type": "function", "function": { "name": "Read", "parameters": { "type": "object" } } }]);
         let messages = vec![json!({ "role": "system", "content": "persona" }), json!({ "role": "user", "content": "hi" })];
         rt.step(messages, Some(tools), true, None).collect().await
+    }
+
+    /// A model reasoning in silence: the frames it sends say nothing a
+    /// reader can see, minutes apart. Each must still reach the host as a
+    /// Pulse, or the generating card calls the turn «No signal» (ops 11-29).
+    #[tokio::test]
+    async fn a_step_that_only_reasons_still_pulses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/backend-api/codex/responses", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+            for frame in [
+                r#"{"type":"response.output_item.added","item":{"type":"reasoning"}}"#,
+                r#"{"type":"response.reasoning_summary_part.added"}"#,
+                r#"{"type":"response.output_item.done","item":{"type":"reasoning"}}"#,
+            ] {
+                tokio::time::sleep(PULSE_EVERY + std::time::Duration::from_millis(50)).await;
+                let _ = sock.write_all(format!("data: {frame}\n\n").as_bytes()).await;
+            }
+            let done = r#"{"type":"response.output_text.delta","delta":"ok"}"#;
+            let _ = sock.write_all(format!("data: {done}\n\ndata: {}\n\n", r#"{"type":"response.completed","response":{}}"#).as_bytes()).await;
+        });
+        let rt = CodexResponsesRuntime::new(Logins::new(&["at-fake-1"]), "gpt-5.6-sol".into(), "sess-1".into()).with_url(url);
+        let events = run(rt).await;
+        let pulses = events.iter().filter(|e| matches!(e, ChatEvent::Pulse)).count();
+        assert!(pulses >= 2, "silent reasoning reached the host as {pulses} pulses");
+        assert!(matches!(events.last(), Some(ChatEvent::Done(m)) if m.content == "ok"));
     }
 
     #[tokio::test]

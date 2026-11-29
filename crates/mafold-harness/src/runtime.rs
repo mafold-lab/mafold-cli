@@ -932,6 +932,10 @@ impl OpenAiCompatRuntime {
                     let mut progressed = false;
                     let line = String::from_utf8_lossy($line);
                     let line = line.trim();
+                    // An SSE comment is the far end saying it is at work: the
+                    // router while Claude thinks (`HELD_ALIVE`), OpenRouter's
+                    // `: OPENROUTER PROCESSING` while a host gets to it.
+                    progressed |= line.starts_with(':');
                     if let Some(payload) = line.strip_prefix("data: ") {
                         finished |= payload == "[DONE]";
                         if payload != "[DONE]" {
@@ -1498,6 +1502,33 @@ mod tests {
     #[tokio::test]
     async fn a_second_block_is_a_new_paragraph() {
         assert_eq!(shown(&events_of(TWO_BLOCKS).await), ["thinking:One.", "thinking:\n\nTwo.", "text:ok"]);
+    }
+
+    /// Claude thinking behind the router: nothing but SSE comments, a second
+    /// apart, until the answer. Each is the stream at work and must reach the
+    /// host as a Pulse, or the generating card says «No signal» (ops 11-29).
+    #[tokio::test]
+    async fn sse_comments_are_the_stream_at_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await;
+            for _ in 0..3 {
+                tokio::time::sleep(PULSE_EVERY + Duration::from_millis(50)).await;
+                let _ = sock.write_all(b": thinking\n\n").await;
+            }
+            let done = r#"{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#;
+            let _ = sock.write_all(format!("data: {done}\n\ndata: [DONE]\n\n").as_bytes()).await;
+        });
+        let rt = OpenAiCompatRuntime::new("k".into(), base, "claude-opus-5-5".into(), None, "router");
+        let events = go_step(rt).await;
+        let pulses = events.iter().filter(|e| matches!(e, ChatEvent::Pulse)).count();
+        assert!(pulses >= 2, "a thinking pause reached the host as {pulses} pulses");
+        assert!(matches!(events.last(), Some(ChatEvent::Done(m)) if m.content == "ok"));
     }
 
     /// A stand-in OpenCode Go: refuses a request without `x-opencode-session`

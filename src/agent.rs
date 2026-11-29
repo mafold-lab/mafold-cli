@@ -6159,24 +6159,18 @@ const ACCESS_PAID_DISCLOSURE: &str = "把这个 bot 切到第二档之前，三�
 点下面的卡片即同意这个安排。";
 
 
-/// v0 inline-query handler. The full plumbing (client → API → daemon → API →
-/// client) is what this feature delivers; this handler is intentionally minimal:
-/// it turns the typed query into a single "send this" suggestion so the @bot
-/// inline round-trip is observable end-to-end. Results are message bodies (a
-/// result MAY contain `{% card %}` tags) — picking one sends it as a message.
-/// Richer, per-bot inline handlers (returning real cards) are a follow-up.
+/// What this daemon adds to an inline query's rows: nothing.
 ///
-/// A `/…` query gets nothing from here: command completion is the api's, from
-/// the list this daemon published, and its rows are addressed (`@bot /clear`).
-/// An echo would sit under them as a BARE command — which in a group every
-/// daemon runs.
-fn inline_results(query: &str) -> Vec<String> {
-    let q = query.trim();
-    if q.is_empty() || q.starts_with('/') {
-        Vec::new()
-    } else {
-        vec![q.to_string()]
-    }
+/// `/…` completes from the command list this daemon published (the api builds
+/// those rows, addressed `@bot /clear`), and free text is the agent's inline
+/// CARD's to answer — the panel it set with `mafold inline set`, drawn by the
+/// app, with no rows at all. The echo this used to send back (the query as one
+/// row) was a placeholder that showed under every message typed to the agent.
+///
+/// Still answered, empty, so the api's wait ends now rather than at its
+/// timeout on every keystroke.
+fn inline_results(_query: &str) -> Vec<String> {
+    Vec::new()
 }
 
 /// Read-only: does this conversation currently hold the given turn (or ANY turn
@@ -8729,6 +8723,15 @@ in this bot's Customize sheet ▸ Working directory (for every chat, or for one 
 `/cwd <path>` in a chat (that chat or channel only; `/cwd default` hands it back; a bare `/cwd` shows \
 it). A `cd` lasts only for the one command it is in. When someone asks you to work in another folder, \
 tell them those two ways — never that it can't be changed.",
+    );
+    // The inline card is the agent's own to set (ops 11-29): nothing guesses
+    // one for it, so it has to know the door exists.
+    s.push_str(
+        "\n\nYOUR INLINE CARD: while someone types `@you …` the app can show a card of YOURS in a panel \
+around their input — props `query` (what they typed after your handle) and `agent` (you); its taps \
+come to you, and whatever it sends goes out as THEIR message. You choose it: `mafold inline set \
+<owner/slug> --hint \"free until you tap\"` (a published card; the hint is the panel's top-right \
+words), `mafold inline --clear`, bare `mafold inline` shows it. None set ⇒ no panel.",
     );
     // The help library Mafold Cloud agents read (`brains/knowledge`), now
     // shared: without it a computer agent asked "how does Mafold do X"
@@ -16590,19 +16593,14 @@ mod gate_tests {
         assert_eq!(slash_command("@mybot /clear", true, "mybot"), None);
     }
 
-    /// A `/…` query is command completion, which the api answers from the
-    /// published list — already addressed (`@bot /model `). Echoing it back as
-    /// well put a row under them that sent the BARE command, and a bare
-    /// command in a group runs on every daemon there: typing the argument after
-    /// an inserted `@bot /model ` offered exactly that row. Free text is
-    /// unchanged.
+    /// The daemon answers no inline query with rows: `/…` is the api's, from
+    /// the published list (a bare echo there sent the BARE command, which in a
+    /// group runs on every daemon), and free text is the agent's inline card.
     #[test]
-    fn a_command_query_is_never_echoed_back() {
+    fn an_inline_query_is_never_echoed_back() {
         assert!(inline_results("/").is_empty());
-        assert!(inline_results("/mo").is_empty());
         assert!(inline_results(" /model opus").is_empty());
-        assert_eq!(inline_results("周报"), vec!["周报".to_string()]);
-        assert!(inline_results("   ").is_empty());
+        assert!(inline_results("周报").is_empty());
     }
 
     /// The turn path gets the same peeling, so `@bot /usage` (an emulated

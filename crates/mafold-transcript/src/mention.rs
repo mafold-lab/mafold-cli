@@ -35,6 +35,14 @@
 
 use crate::prose;
 
+/// The handle that calls everyone in a group at once — the @ panel's 所有人
+/// row writes `@everyone`. Blocked at registration
+/// (`mafold-api/reserved_usernames.tsv`), so no account ever answers to it and
+/// it summons no agent. Who may call it (the group's owner and admins) and whom
+/// it reaches (the people in it, never an agent — linsky 2026-11-29) is the
+/// api's call (`Store::mentions_reader`); here it is only a name.
+pub const EVERYONE: &str = "everyone";
+
 /// True if a byte can appear INSIDE an @handle: alphanum, `_`, `-`, `:` (the
 /// namespace separator). Anything else ends a handle — and, before an `@`,
 /// marks a mention boundary. A multi-byte char (CJK, emoji) is never one of

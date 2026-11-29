@@ -391,6 +391,20 @@ enum Cmd {
         #[arg(long, conflicts_with = "card")]
         clear: bool,
     },
+    /// An agent's inline card: what the panel over the input shows while
+    /// someone types `@you …`. `set <owner/slug>` shows that card (it gets
+    /// `query` and `agent`), `--hint` is the panel's top-right words;
+    /// `--clear` takes the panel away. No arguments: what is set now.
+    Inline {
+        /// The card's `owner/slug`, published already.
+        card: Option<String>,
+        /// The panel header's right-hand words, 32 characters at most
+        /// ("free until you tap").
+        #[arg(long, conflicts_with = "clear")]
+        hint: Option<String>,
+        #[arg(long, conflicts_with = "card")]
+        clear: bool,
+    },
     /// Manage a forum's channels (list/create/rename/close/pin/delete).
     Channels {
         #[command(subcommand)]
@@ -1125,6 +1139,28 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 print!("{}", docs_lines(&v));
+            }
+        }
+        Cmd::Inline { card, hint, clear } => {
+            let client = Client::new(cli.base, token?);
+            if card.is_none() && !clear {
+                let me = client.me().await?;
+                let username = me["username"].as_str().unwrap_or_default();
+                let got = client.call("getBotInline", serde_json::json!({ "username": username })).await?;
+                match got["inline"]["card"].as_str() {
+                    Some(c) => match got["inline"]["hint"].as_str() {
+                        Some(h) => println!("{c} · \"{h}\""),
+                        None => println!("{c}"),
+                    },
+                    None => println!("no inline card: typing @{username} shows no panel"),
+                }
+            } else {
+                let inline = card.as_ref().map(|c| serde_json::json!({ "card": c, "hint": hint }));
+                client.call("setBotInline", serde_json::json!({ "inline": inline })).await?;
+                match card {
+                    Some(c) => println!("✓ typing @you now shows {c}"),
+                    None => println!("✓ inline card cleared: no panel"),
+                }
             }
         }
         Cmd::Cover { chat, card, clear } => {

@@ -575,7 +575,16 @@ fn apply_reasoning(body: &mut Value, model: &str, effort: Option<&str>) {
         "max" => "max",
         _ => return,
     };
-    body["thinking"] = json!({ "type": "adaptive" });
+    // From 4.7 (and Fable / Mythos) thinking defaults to `display: "omitted"`:
+    // not one word of it streams, only a signature at the end, so a model
+    // thinking for minutes is minutes of silence and the generating card says
+    // «No signal» (ops 11-29). Summarized streams as it thinks, the way Claude
+    // Code asks; billing is the same. 4.6 has no `display`.
+    body["thinking"] = if family == "fable" || family == "mythos" || version > (4, 6) {
+        json!({ "type": "adaptive", "display": "summarized" })
+    } else {
+        json!({ "type": "adaptive" })
+    };
     body["output_config"] = json!({ "effort": effort });
 }
 
@@ -921,7 +930,8 @@ mod tests {
             apply_reasoning(&mut body, model, effort);
             body
         };
-        assert_eq!(ask("claude-opus-5-5", Some("high")), json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "high" } }));
+        assert_eq!(ask("claude-opus-5-5", Some("high")), json!({ "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": { "effort": "high" } }));
+        assert_eq!(ask("claude-sonnet-4-6", Some("high"))["thinking"], json!({ "type": "adaptive" }), "4.6 has no display");
         assert_eq!(ask("claude-sonnet-4-6", Some("xhigh"))["output_config"]["effort"], "high");
         for (model, effort) in [("claude-haiku-5-5", Some("high")), ("glm-5", Some("high")), ("claude-opus-5-5", Some("none")), ("claude-opus-5-5", None)] {
             assert_eq!(ask(model, effort), json!({}), "{model} {effort:?}");

@@ -1331,6 +1331,29 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // ops 11-29 「inapp browser的登陆态穿透 然后点击Mafold登陆 可以有现有的登陆账号
+    // 类似chrome的Google account」: the app's browser is signed in to Mafold with
+    // the accounts the app holds, so a site's "Sign in with Mafold" opens on the
+    // account chooser. Client-only (client-shared/browserSignIn.ts; desktop cap
+    // `site-signin`, the phone's browser injects it).
+    FlagMeta {
+        key: "browserSignIn",
+        default: false,
+        dev_default: true,
+        label: "Mafold's browser is signed in to Mafold",
+        description: "Tabs in the app's own browser (desktop: Mafold's tabs and imported Chrome/Safari \
+                      profiles; phone: its browser) get the Mafold accounts this app holds on their \
+                      mafold.com pages, so a site's Sign in with Mafold shows those accounts to pick \
+                      from, like Chrome's Google account. Settings ▸ Connections ▸ Browsers says which \
+                      accounts and which browsers; incognito never. Signing out in a tab stays signed \
+                      out. An agent using a desktop tab can't read or act in a Mafold page signed in \
+                      that way. Off = tabs lent accounts before give them back on their next Mafold \
+                      page.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
     // ops 11-16: the page of tabs gets the window's three lights, flat (red
     // closes, yellow minimizes into a "N tabs" pill in the folders row, green
     // fills the window); a page with no chat open takes the pane; dragging the
@@ -1356,6 +1379,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-11",
         clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 11-29: the tabs page's head redrawn after Dia ("抄dia的样式"), with a
+    // New Tab page in place of the + menu. Client-only (mafold-web AppPage.tsx).
+    FlagMeta {
+        key: "browserHead",
+        default: false,
+        dev_default: true,
+        label: "Tabs page: Dia-style head, New Tab page",
+        description: "Desktop: the page of tabs sits in a neutral frame with the open tab and \
+                      the page under it as one card (a 6px rim, 10px corners), closed tabs flat \
+                      with a soft fill under the pointer. The address reads as plain text until \
+                      clicked. + opens a New Tab: the Mafold icon, one box to search or enter an \
+                      address, the open chat's apps, and Incognito / imported profiles. Off = \
+                      the outlined tab and the + menu.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[Web],
         server: NotRead,
     },
     // ops 11-27: drag a chat row onto another and the two become a stack — one
@@ -1715,6 +1756,26 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       new-chat button, with Now, Agents, Works and Tasks. The M rolls into its \
                       bottom-right corner and the tab bar steps aside while it's open. Off = the \
                       Activity Center that grows out of the M.",
+        owner: "ops",
+        added: "2026-11",
+        clients: &[Phone],
+        server: NotRead,
+    },
+    // The status island (ops 11-29 on linsky's "下载是黑箱", demo 4971dbc4):
+    // something long going on — a download — shows on the M at the bottom
+    // bar's left. client-shared/statusIsland.ts is its brain.
+    FlagMeta {
+        key: "statusIsland",
+        default: false,
+        dev_default: false,
+        label: "Status island: downloads show on the M",
+        description: "A download that starts grows a small island out of the M at the bottom bar's \
+                      left, behind the tab bar: the file, how much is in, how fast, how long left, \
+                      and cancel. Put away, a ring round the M carries the progress, green with a \
+                      check once it's in, a red ! if it failed (a failure brings the island back \
+                      with Retry). With the drawer open its foot reads back · status line · M and \
+                      stays on scroll. A finished one stays until it's been seen. Off = the M \
+                      shows nothing about downloads.",
         owner: "ops",
         added: "2026-11",
         clients: &[Phone],

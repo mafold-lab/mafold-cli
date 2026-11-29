@@ -297,6 +297,24 @@ pub struct BotCommand {
 
 // MARK: - Inline query
 
+/// What an agent shows over the composer while someone types `@agent …`: its
+/// own card, drawn in the panel that wraps the input, and the few words the
+/// panel's header says beside its name.
+///
+/// Set BY THE AGENT (`setBotInline`, its own token) — never the host's guess,
+/// so no client branches on which agent this is. An agent with none gets no
+/// panel at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotInline {
+    /// `owner/slug` of the card. It is mounted with `{query, agent}`: what is
+    /// typed after the handle, and whose panel it is.
+    pub card: String,
+    /// The header's right-hand words ("free until you tap"). One short line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+
 /// What picking an inline result does to the composer. Declared BY THE RESULT,
 /// so no client ever branches on which bot produced it: a gif bot's row sends,
 /// a document bot's row drops a link into the sentence you were writing.
