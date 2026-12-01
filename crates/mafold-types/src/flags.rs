@@ -1399,6 +1399,29 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-01: Desk — the page of tabs as Mafold's one place for whatever a
+    // chat opens (「inappbrowser … 作为一个二级的app … 其他文件的打开方式 也可以
+    // 合并进」, named Desk). Files, PDFs, pictures and clips open there as tabs,
+    // pinned tabs sit in one group by the lights. Client-only (mafold-web
+    // AppPage.tsx, components/desk/*).
+    FlagMeta {
+        key: "desk",
+        default: false,
+        dev_default: true,
+        label: "Desk: files, PDFs, photos and videos open as tabs; pinned tabs",
+        description: "Desktop: what a chat opens goes to the page of tabs as a tab instead of \
+                      a viewer over the chat — an .html / .md / spreadsheet file, a PDF (Mafold's \
+                      own reader: pages, a thumbnails rail, one pill for page and zoom), a photo \
+                      (with the chat's other pictures under it) or a video (one pill for play, \
+                      seek, time and speed). A file's bar is one line: its name, size and who sent \
+                      it, Download. Right-click or double-click a tab to pin it: pins sit in one \
+                      soft group after the window's lights, show no ✕ and stay on the left. \
+                      Off = the viewers over the chat, as before. Wants browserHead.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 11-27: drag a chat row onto another and the two become a stack — one
     // row with a pile of faces that opens into its chats (Dia's folders inside
     // the list). Stacks are kept on the account (`stacks_api`); the routes
@@ -1774,11 +1797,12 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       and cancel. Put away, a ring round the M carries the progress, green with a \
                       check once it's in, a red ! if it failed (a failure brings the island back \
                       with Retry). With the drawer open its foot reads back · status line · M and \
-                      stays on scroll. A finished one stays until it's been seen. Off = the M \
-                      shows nothing about downloads.",
+                      stays on scroll. A finished one stays until it's been seen. On web and \
+                      desktop the page downloads every Download link itself so it can count \
+                      the bytes. Off = the M shows nothing about downloads.",
         owner: "ops",
         added: "2026-11",
-        clients: &[Phone],
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // Moments rows fold long posts the way X does (ops 11-13, "Fold + short
@@ -2178,6 +2202,70 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       only when asked, computer agents keep none, and there is no Memory page.",
         owner: "ops",
         added: "2026-11",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-01 「先把Agents 换成Space」 (DM #agent team 协作, demo v6), then
+    // 「继续下一步 web和appjs的 也build一下」: the drawer's Agents tab becomes
+    // Space — your own me/ and projects/, what agents remember about you, and
+    // your agents' Spaces, as one file tree (`.docs/space-memory-v1.md` step 3).
+    FlagMeta {
+        key: "spaceTab",
+        default: false,
+        dev_default: false,
+        label: "Activity drawer: the Space tab",
+        description: "The drawer's Agents tab becomes Space: one borderless file tree with your \
+                      me and projects folders (new file, new folder, rename, duplicate, delete \
+                      from the right-click or long-press menu), about me (what each agent \
+                      remembers about you, which you can delete), and agents (each of your \
+                      agents' Space: its skills and what it remembers about each person). The \
+                      agents list and computers move under it. Off = the Agents tab.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-01 「memory这个应该是原生存储到space, 而不是map」, then «Start
+    // step 1»: what an agent remembers about a person is its own Space's
+    // files, people/<person id>/, moved over from the memory store the first
+    // time it's used with this on for the person (`.docs/space-memory-v1.md`).
+    FlagMeta {
+        key: "spaceMemory",
+        default: false,
+        dev_default: false,
+        label: "Agents keep their memory of you in their Space",
+        description: "What an agent remembers about you (notes, summaries, rules) is stored as \
+                      files in that agent's Space, under people/, with each file's history, \
+                      instead of in a separate memory store. It moves over by itself the first \
+                      time an agent uses it with this on; the agent reads and saves exactly as \
+                      before and the Memory page shows the same notes. Read for the person whose \
+                      memory it is. Off = memory that hasn't moved stays where it is; memory \
+                      that has moved stays in Space.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-01 «Start step 4», then Place: Under the agent · Scope: Memory
+    // sync first: a computer agent's Claude Code memory folder is kept in its
+    // Space, under memory/<folder>/, synced both ways once its owner switches
+    // it on (`.docs/space-memory-v1.md` step 4). Read for the agent's OWNER,
+    // who is the only one offered the switch.
+    FlagMeta {
+        key: "spaceAgentMemory",
+        default: false,
+        dev_default: false,
+        label: "Space: keep a computer agent's memory in its Space",
+        description: "In the Space tab, each of your agents on a computer gets \
+                      \"Keep memory in Space\" on its folder's menu. Switched on, the memory \
+                      folder Claude Code keeps on that computer is copied into the agent's \
+                      Space (agents ▸ the agent ▸ memory) and kept in sync both ways after \
+                      every turn: what the agent writes shows up there, and what you delete \
+                      there is deleted on the computer. Files that hold a key or password \
+                      stay on the computer. Off = nothing leaves the computer; switching it \
+                      off later stops the sync and can delete the copy in Space.",
+        owner: "ops",
+        added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },

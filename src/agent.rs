@@ -2948,6 +2948,19 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
     let _ = OWNER_CONFIG.set(owner.clone());
     let sessions: Sessions = Arc::new(Mutex::new(load_sessions()));
     let workdirs: Workdirs = Arc::new(Mutex::new(load_workdirs()));
+    // The memory folder Claude Code keeps for each workdir this agent runs
+    // in — kept in its Space once its owner switches that on (`drive::memory`,
+    // step 4). Another runtime keeps its memory elsewhere: nothing to sync.
+    if harness.id() == "claude-code" {
+        crate::drive::memory::enable();
+        crate::drive::memory::remember(&workdir);
+        for w in workdirs.lock().await.values() {
+            crate::drive::memory::remember(w);
+        }
+        if let Some(m) = crate::drive::current() {
+            tokio::spawn(async move { crate::drive::refresh(&m).await });
+        }
+    }
     // `/account` pins outlive the process: an update restarts every daemon,
     // and a pin that silently vanished with it looked exactly like one that
     // never took.
@@ -10140,6 +10153,7 @@ async fn handle(
     // The bot's drive (`crate::drive`): the plugin folders its skills come
     // from. The agent's memory stays in its own folder.
     let drive = crate::drive::current();
+    crate::drive::memory::remember(workdir);
     let mut mount = crate::drive::mount(drive.as_deref()).await;
     let _settle = crate::drive::AfterTurn;
     // A guest's turn (`trusted`) runs on none of the owner's own Claude Code

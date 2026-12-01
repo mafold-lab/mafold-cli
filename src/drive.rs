@@ -15,10 +15,11 @@
 //! is retried rather than lost. Nothing goes the other way: skills are
 //! read-only for the bot, and a local edit to one is put back on the next pull.
 //!
-//! A drive holds no memory (2026-09-30): the agent keeps its own memory
-//! folder. A `<root>/memory/` left by cli 0.9.130–0.9.133 is not read, not
-//! sent anywhere and not deleted — it is the user's disk, and may hold the
-//! only copy of something.
+//! The mirror holds skills only. An agent's memory is its own folder, kept in
+//! its Space by `memory` (step 4) only once its owner switches that on — it
+//! is synced in place, never mirrored here. A `<root>/memory/` left by cli
+//! 0.9.130–0.9.133 is not read, not sent anywhere and not deleted — it is
+//! the user's disk, and may hold the only copy of something.
 //!
 //! Every server path is checked with the same rule the server commits with
 //! (`mafold_types::drive::validate_path`) before it touches the disk.
@@ -34,7 +35,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+pub mod memory;
+
 const STATE: &str = ".mafold-drive.json";
+/// The server's limit for one file (`mafold-api` drive `MAX_FILE_BYTES`).
+const MAX_FILE_BYTES: u64 = 8 << 20;
 
 /// What the mirror needs from the server — a trait so the sync logic is tested
 /// against a fake, not against a network.
@@ -42,6 +47,16 @@ const STATE: &str = ".mafold-drive.json";
 pub trait DriveApi: Send + Sync {
     async fn list(&self, since: Option<i64>) -> Result<DriveListing>;
     async fn get(&self, path: &str) -> Result<Vec<u8>>;
+    /// Which of these the drive already holds (no upload needed).
+    async fn have(&self, _shas: &[String]) -> Result<Vec<String>> {
+        anyhow::bail!("this drive takes no writes")
+    }
+    async fn upload(&self, _bytes: &[u8]) -> Result<String> {
+        anyhow::bail!("this drive takes no writes")
+    }
+    async fn commit(&self, _changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
+        anyhow::bail!("this drive takes no writes")
+    }
 }
 
 /// The real server, as the bot itself (the daemon's token): `account` is left
@@ -58,6 +73,20 @@ impl DriveApi for Remote {
         let v = self.0.call("getDriveFile", json!({ "path": path })).await?;
         let b64 = v["content_b64"].as_str().context("getDriveFile: no content")?;
         Ok(base64::engine::general_purpose::STANDARD.decode(b64)?)
+    }
+    async fn have(&self, shas: &[String]) -> Result<Vec<String>> {
+        let v = self.0.call("haveDriveBlobs", json!({ "shas": shas })).await?;
+        Ok(serde_json::from_value(v["have"].clone()).unwrap_or_default())
+    }
+    async fn upload(&self, bytes: &[u8]) -> Result<String> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let v = self.0.call("uploadDriveBlob", json!({ "content_b64": b64 })).await?;
+        Ok(v["sha"].as_str().context("uploadDriveBlob: no sha")?.to_string())
+    }
+    async fn commit(&self, changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
+        let op_id = uuid::Uuid::new_v4();
+        let v = self.0.call("commitDrive", json!({ "account": "", "op_id": op_id, "changes": changes })).await?;
+        Ok(serde_json::from_value(v)?)
     }
 }
 
@@ -94,6 +123,8 @@ pub struct Mirror {
     /// Plugin name the skills are listed under (`<label>:<skill>`).
     label: String,
     state: tokio::sync::Mutex<State>,
+    /// The agent's memory folder, kept in its Space when its owner says so.
+    memory: memory::MemorySync,
 }
 
 fn sha_hex(b: &[u8]) -> String {
@@ -170,8 +201,9 @@ impl Mirror {
             .unwrap_or_else(|| State { id: first.id.clone(), ..Default::default() });
         // What an older mirror knew outside `skills/` (its `memory/`) is no
         // longer the server's to track: forgotten here, left on disk.
-        state.files.retain(|p, _| wire::area(p).is_some());
-        let m = Arc::new(Self { api, root, label: plugin_label(bot), state: tokio::sync::Mutex::new(state) });
+        state.files.retain(|p, _| wire::area(p) == Some(wire::AREA_SKILLS));
+        let memory = memory::MemorySync::open(api.clone(), &root);
+        let m = Arc::new(Self { api, root, label: plugin_label(bot), state: tokio::sync::Mutex::new(state), memory });
         m.pull().await?;
         // Empty shells left under skills/ before removals pruned their folders
         // (cli 0.9.130), or made by hand: a restart clears them.
@@ -254,10 +286,12 @@ impl Mirror {
 
         let mut listed = std::collections::BTreeSet::new();
         for e in &listing.entries {
+            // Skills only: `memory/` is synced where the agent keeps it
+            // (`memory`), and a mirror is never where its memory lives.
+            if wire::area(&e.path) != Some(wire::AREA_SKILLS) {
+                continue;
+            }
             listed.insert(e.path.clone());
-            // `validate_path` also refuses anything outside the areas a drive
-            // has: an api from before the memory withdrawal may still list
-            // `memory/` files, and they are not this mirror's to write.
             if wire::validate_path(&e.path).is_err() {
                 eprintln!("drive: skipping `{}` — not a path this machine can hold", e.path);
                 continue;
@@ -282,7 +316,7 @@ impl Mirror {
         let gone: Vec<String> = if full {
             s.files.keys().filter(|p| !listed.contains(*p)).cloned().collect()
         } else {
-            listing.removed.clone()
+            listing.removed.iter().filter(|p| wire::area(p) == Some(wire::AREA_SKILLS)).cloned().collect()
         };
         for path in gone {
             if s.files.remove(&path).is_none() {
@@ -510,6 +544,10 @@ pub async fn refresh(m: &Mirror) {
         }
         Ok(_) => {}
         Err(e) => eprintln!("drive: sync failed ({e:#})"),
+    }
+    // Then the memory folder, when its owner keeps it in Space.
+    if let Err(e) = m.memory.sync().await {
+        eprintln!("memory: sync failed ({e:#})");
     }
 }
 

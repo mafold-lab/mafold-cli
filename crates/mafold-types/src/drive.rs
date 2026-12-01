@@ -5,9 +5,12 @@
 //! reinstalls: `skills/` is what the bot knows how to do. Daemons mirror it to
 //! a local folder; hosted bots read it in process. See `.docs/bot-drive-v1.md`.
 //!
-//! A drive holds NO memory (owner 2026-09-30, withdrawing `memory/`): an
-//! agent's memory stays in the agent's own folder until the owner decides
-//! otherwise. Adding an area back is a product decision, not a code change.
+//! A drive held NO memory from 2026-09-30 (the owner withdrew `memory/`
+//! after memory was uploaded before anyone agreed). The owner brought it back
+//! on 2026-12-01 as part of Space (`.docs/space-memory-v1.md` step 4), on
+//! different terms: `memory/` is in an AGENT's drive only, nothing is written
+//! there until the agent's owner switches it on (`DriveListing::memory_sync`),
+//! and the agent writes nowhere else in its drive.
 //!
 //! The path rule lives HERE, not in the api or the daemon, for the same reason
 //! the provider-pack digest does: the server refuses a path when it is
@@ -21,7 +24,22 @@ use uuid::Uuid;
 
 /// The top-level folders a drive has. Nothing lives outside them.
 pub const AREA_SKILLS: &str = "skills";
-pub const AREAS: &[&str] = &[AREA_SKILLS];
+/// A person's own Space (ops 12-01, the drawer's Space tab): what they keep
+/// about themselves and their work. Only in the drive of an account nobody
+/// owns — a bot's drive is its skills (`DriveService` refuses these there).
+pub const AREA_ME: &str = "me";
+pub const AREA_PROJECTS: &str = "projects";
+/// A computer agent's own memory (ops 12-01, step 4): the folder Claude Code
+/// keeps on the agent's computer, one `memory/<folder>/` per working folder,
+/// synced both ways while its owner has it switched on. Only in an agent's
+/// drive, and the one area the agent itself may write.
+pub const AREA_MEMORY: &str = "memory";
+pub const AREAS: &[&str] = &[AREA_SKILLS, AREA_ME, AREA_PROJECTS, AREA_MEMORY];
+/// The areas a person writes in from the Space tab.
+pub const PERSON_AREAS: &[&str] = &[AREA_ME, AREA_PROJECTS];
+/// An empty file that keeps an otherwise empty folder in a drive, which
+/// holds files, not folders. The Space tab doesn't show it.
+pub const FOLDER_KEEP: &str = ".keep";
 
 /// Longest drive-relative path, in UTF-16 code units — the unit Windows counts
 /// MAX_PATH in. Chosen so a mirror at
@@ -60,7 +78,7 @@ impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PathError::Empty => write!(f, "the path is empty"),
-            PathError::Area => write!(f, "a drive path must be a file inside skills/"),
+            PathError::Area => write!(f, "a drive path must be a file inside skills/, me/, projects/ or memory/"),
             PathError::TooLong => write!(f, "the path is longer than {MAX_PATH_UNITS} characters"),
             PathError::TooDeep => write!(f, "the path is nested deeper than {MAX_SEGMENTS} folders"),
             PathError::Segment(s) => write!(f, "`{s}` is not a usable file or folder name"),
@@ -341,11 +359,17 @@ pub struct DriveListing {
     /// one a Windows path can't spend on the files inside.
     #[serde(default)]
     pub id: String,
-    /// Always false: a drive holds no memory (2026-09-30), the agent keeps
-    /// its own folder. Still sent because daemons up to cli 0.9.133 point
-    /// their agent's memory at the drive when this says true.
+    /// Always false. Still sent because daemons of cli 0.9.130–0.9.133 point
+    /// their agent's memory at the drive when this says true — the switch
+    /// that replaced it is `memory_sync`, which those daemons don't read.
     #[serde(default)]
     pub memory_mounted: bool,
+    /// The agent's owner keeps its memory folder in its Space (step 4): its
+    /// daemon syncs `memory/` both ways, and the server takes the agent's
+    /// writes there. False = the agent writes nothing in its drive, and its
+    /// memory stays on its computer.
+    #[serde(default)]
+    pub memory_sync: bool,
     pub rev: i64,
     pub entries: Vec<DriveEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -432,9 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn paths_outside_skills_are_refused() {
-        // `memory/` was an area until 2026-09-30: a drive keeps skills only.
-        for p in ["MEMORY.md", "skills", "memory/MEMORY.md", "other/a.md", "Skills/a.md", "/skills/a.md", "skills/a.md/"] {
+    fn paths_outside_the_areas_are_refused() {
+        for p in ["MEMORY.md", "skills", "memory", "other/a.md", "Skills/a.md", "/skills/a.md", "skills/a.md/", "people/x/a.md"] {
             assert!(validate_path(p).is_err(), "{p}");
         }
         assert_eq!(validate_path("notes/a.md"), Err(PathError::Area));
@@ -508,7 +531,8 @@ mod tests {
         assert_eq!(fold_key("skills/Notes.md"), fold_key("skills/notes.MD"));
         assert_ne!(fold_key("skills/a.md"), fold_key("skills/b.md"));
         assert_eq!(area("skills/pdf/SKILL.md"), Some("skills"));
-        assert_eq!(area("memory/MEMORY.md"), None);
+        assert_eq!(area("memory/mafold/MEMORY.md"), Some("memory"));
+        assert_eq!(area("people/x/a.md"), None);
     }
 
     #[test]

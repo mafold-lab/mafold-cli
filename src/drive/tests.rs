@@ -14,6 +14,11 @@ struct FakeState {
     /// What an api from before the memory withdrawal (≤ 0.0.182) still said
     /// for a bot whose memory had moved in.
     mounted: bool,
+    /// The owner keeps the agent's memory in Space (step 4).
+    memory_sync: bool,
+    /// Uploaded bytes by sha.
+    blobs: BTreeMap<String, Vec<u8>>,
+    uploads: usize,
     files: BTreeMap<String, (i64, Vec<u8>)>,
     deleted: BTreeMap<String, i64>,
     reset_next: bool,
@@ -61,6 +66,7 @@ impl DriveApi for Fake {
             account: "a:bot".into(),
             id: "0123456789ab".into(),
             memory_mounted: s.mounted,
+            memory_sync: s.memory_sync,
             rev: s.rev,
             entries: s.files.iter().filter(|(_, (r, _))| *r > cut).map(|(p, (r, b))| entry(p, *r, b)).collect(),
             removed: match since {
@@ -75,6 +81,43 @@ impl DriveApi for Fake {
         let mut s = self.s.lock().unwrap();
         s.gets += 1;
         s.files.get(path).map(|(_, b)| b.clone()).context("missing")
+    }
+    async fn have(&self, shas: &[String]) -> Result<Vec<String>> {
+        let s = self.s.lock().unwrap();
+        Ok(shas.iter().filter(|h| s.blobs.contains_key(*h)).cloned().collect())
+    }
+    async fn upload(&self, bytes: &[u8]) -> Result<String> {
+        let mut s = self.s.lock().unwrap();
+        anyhow::ensure!(s.memory_sync, "a bot can't upload to a drive");
+        anyhow::ensure!(!String::from_utf8_lossy(bytes).contains("sk-ant-"), "holds_secret: this file holds a key or password");
+        s.uploads += 1;
+        let sha = sha_hex(bytes);
+        s.blobs.insert(sha.clone(), bytes.to_vec());
+        Ok(sha)
+    }
+    async fn commit(&self, changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
+        let mut s = self.s.lock().unwrap();
+        anyhow::ensure!(s.memory_sync, "denied");
+        let stale = changes.iter().any(|c| s.files.get(&c.path).map(|(r, _)| *r) != c.expected_rev);
+        if stale {
+            return Ok(wire::DriveCommitResult { applied: false, rev: s.rev, entries: vec![], conflicts: vec![] });
+        }
+        s.rev += 1;
+        let r = s.rev;
+        for c in changes {
+            match c.sha {
+                Some(sha) => {
+                    let b = s.blobs.get(&sha).cloned().context("upload first")?;
+                    s.deleted.remove(&c.path);
+                    s.files.insert(c.path, (r, b));
+                }
+                None => {
+                    s.files.remove(&c.path);
+                    s.deleted.insert(c.path, r);
+                }
+            }
+        }
+        Ok(wire::DriveCommitResult { applied: true, rev: r, entries: vec![], conflicts: vec![] })
     }
 }
 
@@ -338,4 +381,111 @@ fn a_mounted_name_the_owner_also_installed_is_held() {
     names.sort();
     assert_eq!(names, vec!["superpowers".to_string(), "vercel".to_string()]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ── Step 4: the agent's memory folder, kept in its Space ──
+
+fn mem_file(dir: &Path, rel: &str, body: &str) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    std::fs::write(p, body).unwrap();
+}
+fn there(f: &Fake, path: &str) -> Option<String> {
+    f.s.lock().unwrap().files.get(path).map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+}
+
+/// Off by default: not a byte leaves the computer, whatever is in the folder.
+/// On: the folder goes up under memory/<workdir's name>/, and the next round
+/// has nothing to do.
+#[tokio::test]
+async fn memory_goes_up_only_once_its_owner_switches_it_on() {
+    let f = Arc::new(Fake::default());
+    let root = tmp("mem-on");
+    let mem = root.join("cc-memory");
+    mem_file(&mem, "MEMORY.md", "- [tea](tea.md)");
+    mem_file(&mem, "tea.md", "ops drinks oolong");
+    mem_file(&mem, ".DS_Store", "x");
+    let sync = memory::MemorySync::open(f.clone(), &root);
+    let dirs = ["/root/mafold".to_string()];
+    let dir_of = |_: &str| mem.clone();
+
+    assert_eq!(sync.sync_dirs(&dirs, dir_of).await.unwrap(), memory::Synced::default());
+    assert_eq!(f.s.lock().unwrap().uploads, 0, "off: nothing uploaded");
+
+    f.s.lock().unwrap().memory_sync = true;
+    let first = sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!(first.up, 2);
+    assert_eq!(there(&f, "memory/mafold/tea.md").as_deref(), Some("ops drinks oolong"));
+    assert!(there(&f, "memory/mafold/.DS_Store").is_none(), "dotfiles aren't memory");
+    assert_eq!(sync.sync_dirs(&dirs, dir_of).await.unwrap(), memory::Synced::default(), "nothing changed");
+}
+
+/// Both ways: an edit or a delete in Space reaches the folder; an edit or a
+/// delete in the folder reaches Space; both edited = this computer's wins.
+#[tokio::test]
+async fn memory_changes_on_either_side_reach_the_other() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    let root = tmp("mem-both");
+    let mem = root.join("cc-memory");
+    for n in ["a.md", "b.md", "c.md", "d.md"] {
+        mem_file(&mem, n, n);
+    }
+    let sync = memory::MemorySync::open(f.clone(), &root);
+    let dirs = ["/w/proj".to_string()];
+    let dir_of = |_: &str| mem.clone();
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+
+    f.put("memory/proj/a.md", "edited in Space");
+    f.del("memory/proj/b.md");
+    mem_file(&mem, "c.md", "edited here");
+    std::fs::remove_file(mem.join("d.md")).unwrap();
+    let r = sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!((r.down, r.deleted_here, r.up, r.deleted_there), (1, 1, 1, 1), "{r:?}");
+    assert_eq!(std::fs::read_to_string(mem.join("a.md")).unwrap(), "edited in Space");
+    assert!(!mem.join("b.md").exists(), "deleted in Space, deleted here");
+    assert_eq!(there(&f, "memory/proj/c.md").as_deref(), Some("edited here"));
+    assert!(there(&f, "memory/proj/d.md").is_none(), "deleted here, deleted in Space");
+
+    // Both sides edited: this computer's version wins.
+    f.put("memory/proj/c.md", "Space's edit");
+    mem_file(&mem, "c.md", "this computer's edit");
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!(there(&f, "memory/proj/c.md").as_deref(), Some("this computer's edit"));
+    assert_eq!(std::fs::read_to_string(mem.join("c.md")).unwrap(), "this computer's edit");
+}
+
+/// A file holding a key stays on the computer, and isn't offered again until
+/// it changes; switching off forgets the pairing, so a copy deleted in Space
+/// while it was off never deletes a file here.
+#[tokio::test]
+async fn secrets_stay_here_and_switching_off_never_deletes_the_folder() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    let root = tmp("mem-off");
+    let mem = root.join("cc-memory");
+    mem_file(&mem, "keys.md", "token sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx");
+    mem_file(&mem, "tea.md", "oolong");
+    let sync = memory::MemorySync::open(f.clone(), &root);
+    let dirs = ["/w/proj".to_string()];
+    let dir_of = |_: &str| mem.clone();
+    let r = sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!((r.up, r.kept_here), (1, 1));
+    assert!(there(&f, "memory/proj/keys.md").is_none());
+    let uploads = f.s.lock().unwrap().uploads;
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!(f.s.lock().unwrap().uploads, uploads, "not offered again unchanged");
+
+    // Off, and the owner deletes the copy in Space.
+    f.s.lock().unwrap().memory_sync = false;
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    f.del("memory/proj/tea.md");
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!(std::fs::read_to_string(mem.join("tea.md")).unwrap(), "oolong", "the folder here is never deleted by switching off");
+    // On again: what is here goes up again.
+    f.s.lock().unwrap().memory_sync = true;
+    sync.sync_dirs(&dirs, dir_of).await.unwrap();
+    assert_eq!(there(&f, "memory/proj/tea.md").as_deref(), Some("oolong"));
+    assert_eq!(std::fs::read_to_string(mem.join("tea.md")).unwrap(), "oolong");
 }
