@@ -2322,6 +2322,28 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // ops 12-02 (#garden tab 选中效果, demo rounds 1–12): the M no longer opens a
+    // panel over the list — the list itself turns over to the drawer's tabs.
+    // Web and phone together; on the web it stands in for activityDrawer, on the
+    // phone for activityDrawerPhone. client-shared/listDrawer.ts is its brain.
+    FlagMeta {
+        key: "drawerInList",
+        default: false,
+        dev_default: false,
+        label: "Activity: the drawer's tabs in the chat list",
+        description: "Tapping the M turns the chat list over: the folder strip and the chats \
+                      slide off to the right, each on its own, and Now, Space, Works, Saved and \
+                      Invite slide in from the left in their place, in the folder strip's own \
+                      style and straight on the wallpaper. The M wears a turning rainbow rim \
+                      while they're up, stands 2px wider and casts a heavier shadow; nothing \
+                      on the tab bar is picked, and the bar stays where it is. The M again, or any tab on the bar, turns the list back. \
+                      Off = the drawer that slides over the list (activityDrawer, \
+                      activityDrawerPhone).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
 ];
 
 pub fn meta(key: &str) -> Option<&'static FlagMeta> {

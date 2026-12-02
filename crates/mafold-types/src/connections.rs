@@ -964,7 +964,11 @@ const MCP_SELF_DESCRIBED: &[SecretField] = &[
     },
 ];
 
-/// Every provider Mafold knows how to hold a credential for.
+/// Every provider Mafold knows how to hold a credential for — in the order
+/// Settings ▸ Connections lays them out, most used first (ops 12-02: by
+/// popularity, Town's order for the services Town has). A row's place here is
+/// its place on the page; the pack carries the order, so moving a row moves
+/// its box on every client with the next publish.
 pub const PROVIDERS: &[ProviderSpec] = &[
     ProviderSpec {
         id: "claude-code-oauth",
@@ -982,138 +986,6 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         native_api: None,
         device_bound: false,
         flag: None,
-        oauth_client: None,
-    },
-    ProviderSpec {
-        id: "anthropic-api",
-        display: "Anthropic API Platform",
-        blurb: "Your own key for Claude models",
-        badge: "claude",
-        kind: ProviderKind::ApiKey,
-        fields: API_KEY,
-        import_path: None,
-        env_var: Some("ANTHROPIC_API_KEY"),
-        auth: ANTHROPIC_API_KEY,
-        oauth_capable: false,
-        help_url: Some("https://console.anthropic.com/settings/keys"),
-        mcp_url: None,
-        native_api: None,
-        device_bound: false,
-        flag: None,
-        oauth_client: None,
-    },
-    ProviderSpec {
-        id: "modelark",
-        display: "BytePlus ModelArk",
-        blurb: "Your own key for Seedance video",
-        badge: "modelark",
-        kind: ProviderKind::ApiKey,
-        fields: API_KEY,
-        import_path: None,
-        env_var: Some("ARK_API_KEY"),
-        auth: BEARER_API_KEY,
-        oauth_capable: false,
-        help_url: Some("https://console.byteplus.com/ark/region:ap-southeast-1/apiKey"),
-        mcp_url: None,
-        // The device half of `mafold video …` with the user's own key: submit /
-        // status / cancel against ModelArk, the finished clip lands through the
-        // server's `ingestUrl`. The house-key path (server env) stays as is.
-        native_api: Some("ark-video"),
-        device_bound: false,
-        flag: None,
-        oauth_client: None,
-    },
-    ProviderSpec {
-        id: "openai-api",
-        display: "OpenAI Platform",
-        blurb: "Your own key for GPT models",
-        badge: "openai",
-        kind: ProviderKind::ApiKey,
-        fields: API_KEY,
-        import_path: None,
-        env_var: Some("OPENAI_API_KEY"),
-        auth: BEARER_API_KEY,
-        oauth_capable: false,
-        help_url: Some("https://platform.openai.com/api-keys"),
-        mcp_url: None,
-        native_api: None,
-        device_bound: false,
-        flag: None,
-        oauth_client: None,
-    },
-    // Secure input (`.docs/secure-input-v1.md`): a value only the person knows
-    // — a site password, their own project's env var — handed to a bot through
-    // a `mafold/connection-create provider="secret"` card. NOT a paste door for
-    // anything in this table with a link flow of its own: the api refuses a
-    // request whose variable is one of those providers' `env_var`s and the card
-    // sends the person to that provider's own connect instead (§3.6).
-    ProviderSpec {
-        id: "secret",
-        display: "Secret",
-        blurb: "A password or key only you know, handed to one bot",
-        badge: "",
-        kind: ProviderKind::ApiKey,
-        fields: SECRET_VALUE,
-        import_path: None,
-        // None on purpose: the variable is the connection's own name.
-        env_var: None,
-        auth: BEARER_VALUE,
-        oauth_capable: false,
-        help_url: None,
-        mcp_url: None,
-        native_api: None,
-        device_bound: false,
-        flag: None,
-        oauth_client: None,
-    },
-    ProviderSpec {
-        id: "dashscope",
-        display: "Alibaba Cloud Model Studio",
-        blurb: "Your own key for Qwen and DashScope models",
-        badge: "dashscope",
-        kind: ProviderKind::ApiKey,
-        fields: API_KEY,
-        import_path: None,
-        env_var: Some("DASHSCOPE_API_KEY"),
-        auth: BEARER_API_KEY,
-        oauth_capable: false,
-        // The Singapore-region console: it is where the international account
-        // mints `sk-…` keys, and the same key works against the generic
-        // `dashscope-intl` endpoint. Mainland accounts mint theirs at
-        // bailian.console.aliyun.com with the same env var; no second row.
-        help_url: Some("https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"),
-        mcp_url: None,
-        // No device driver yet: the row exists so the key lives in the vault
-        // (`connection env dashscope` feeds a local tool) rather than a dotfile.
-        // A `dashscope-asr` driver (transcription submit / status) is the next
-        // step, and is what makes this grantable to other agents.
-        native_api: None,
-        device_bound: false,
-        flag: None,
-        oauth_client: None,
-    },
-    // The key to someone's OpenCode Go plan. Mafold Harness runs on it: the
-    // computer opens it for each reply
-    // (`connection::open_owner_key` reads `api_key`). Go has no sign-in a
-    // browser or a machine could run, so this is a paste — once, here.
-    ProviderSpec {
-        id: "opencode-go",
-        display: "OpenCode Go",
-        blurb: "Your OpenCode Go plan, for Mafold Harness agents",
-        badge: "opencode",
-        kind: ProviderKind::ApiKey,
-        fields: API_KEY,
-        import_path: None,
-        // What OpenCode itself reads the key from (models.dev, `opencode-go`).
-        env_var: Some("OPENCODE_API_KEY"),
-        auth: BEARER_API_KEY,
-        oauth_capable: false,
-        // Where Go's own docs send you for the key: sign in, subscribe, copy it.
-        help_url: Some("https://opencode.ai/console"),
-        mcp_url: None,
-        native_api: None,
-        device_bound: false,
-        flag: Some("openCodeGo"),
         oauth_client: None,
     },
     ProviderSpec {
@@ -1149,6 +1021,54 @@ pub const PROVIDERS: &[ProviderSpec] = &[
             broker: None,
         }),
     },
+    // Gmail and Calendar, one consent, one row — see `google` above for why it
+    // is brokered, why its project is a TEST project for now, and what the
+    // weekly `invalid_grant` means.
+    //
+    // A native driver rather than `mcp_url`: Google's own MCP servers
+    // (`gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`) are Developer
+    // Preview only, the Gmail one cannot send (drafts only) and demands the
+    // restricted `gmail.compose`, and they are two endpoints — two links for
+    // one account. The OAuth half below is exactly what an MCP row would need
+    // too; the day those servers can do the job, this row gains an `mcp_url`
+    // and drops the driver, and linking does not change.
+    ProviderSpec {
+        id: "google",
+        display: "Google",
+        blurb: "Read and send Gmail, read your calendar",
+        // Google's own "G", on white at the size the other marks use.
+        badge: "google",
+        kind: ProviderKind::OAuth,
+        fields: OAUTH_RENEWABLE_BAG,
+        import_path: None,
+        env_var: None,
+        auth: BEARER,
+        // Brokered, so it must not claim the browser-alone flag — same as
+        // `github` and `figma-oauth`.
+        oauth_capable: false,
+        // Where the person reviews or removes what they granted.
+        help_url: Some("https://myaccount.google.com/connections"),
+        mcp_url: None,
+        native_api: Some("google-workspace"),
+        device_bound: false,
+        flag: None,
+        oauth_client: Some(OAuthClientSpec {
+            client_id: google::CLIENT_ID,
+            authorize_url: google::AUTHORIZE_URL,
+            token_endpoint: google::TOKEN_ENDPOINT,
+            redirect_uri: google::REDIRECT_URI,
+            scopes: google::SCOPES,
+            // Both or no refresh token: `offline` asks for one, `consent`
+            // makes Google hand it out again on a RE-connect (it otherwise
+            // returns one only on the very first consent).
+            extra_params: &[("access_type", "offline"), ("prompt", "consent")],
+            broker: Some(BrokerSpec {
+                upstream_token: google::UPSTREAM_TOKEN,
+                upstream_refresh: google::UPSTREAM_REFRESH,
+                secret_env: google::SECRET_ENV,
+            }),
+        }),
+    },
     ProviderSpec {
         id: "notion",
         display: "Notion",
@@ -1166,6 +1086,55 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         device_bound: false,
         flag: None,
         oauth_client: None,
+    },
+    // GitHub — ONE row, and deliberately not two.
+    //
+    // The obvious second row (paste a PAT, which `api.githubcopilot.com/mcp/`
+    // accepts perfectly well) is forbidden by §3.6 of the constitution: a
+    // provider's first round gets exactly one way in, and it is a click in the
+    // web panel. Sending the user to github.com to mint a token first is not a
+    // click, however well it works. The PAT row was written and reverted on
+    // 2026-08-19 for precisely this reason — don't re-add it as a convenience.
+    ProviderSpec {
+        id: "github",
+        display: "GitHub",
+        blurb: "Read and write repos, issues, and PRs",
+        badge: "github",
+        kind: ProviderKind::OAuth,
+        // Renewable: the grant is minted by whichever surface ran the consent
+        // screen, and any OTHER device must be able to renew it later knowing
+        // only what the sealed payload says. GitHub OAuth App tokens do not
+        // currently expire — but `expires_at` / `refresh_token` simply stay
+        // absent in that case, whereas having no PLACE for them would strand
+        // every existing connection the day GitHub turns expiry on.
+        fields: OAUTH_RENEWABLE_BAG,
+        import_path: None,
+        env_var: None,
+        auth: BEARER,
+        // False, and it must stay false: brokered linking means the server
+        // briefly holds the token, which is exactly what `oauth_capable`
+        // promises it does not. Same as `figma-oauth`.
+        oauth_capable: false,
+        // Where the user reviews or revokes what they just granted. Nothing is
+        // minted by hand on this row.
+        help_url: Some("https://github.com/settings/applications"),
+        mcp_url: Some("https://api.githubcopilot.com/mcp/"),
+        native_api: None,
+        device_bound: false,
+        flag: None,
+        oauth_client: Some(OAuthClientSpec {
+            client_id: github::CLIENT_ID,
+            authorize_url: github::AUTHORIZE_URL,
+            token_endpoint: github::TOKEN_ENDPOINT,
+            redirect_uri: github::REDIRECT_URI,
+            scopes: github::SCOPES,
+            extra_params: &[],
+            broker: Some(BrokerSpec {
+                upstream_token: github::UPSTREAM_TOKEN,
+                upstream_refresh: github::UPSTREAM_REFRESH,
+                secret_env: github::SECRET_ENV,
+            }),
+        }),
     },
     ProviderSpec {
         id: "figma",
@@ -1235,133 +1204,41 @@ pub const PROVIDERS: &[ProviderSpec] = &[
             }),
         }),
     },
-    // GitHub — ONE row, and deliberately not two.
-    //
-    // The obvious second row (paste a PAT, which `api.githubcopilot.com/mcp/`
-    // accepts perfectly well) is forbidden by §3.6 of the constitution: a
-    // provider's first round gets exactly one way in, and it is a click in the
-    // web panel. Sending the user to github.com to mint a token first is not a
-    // click, however well it works. The PAT row was written and reverted on
-    // 2026-08-19 for precisely this reason — don't re-add it as a convenience.
     ProviderSpec {
-        id: "github",
-        display: "GitHub",
-        blurb: "Read and write repos, issues, and PRs",
-        badge: "github",
-        kind: ProviderKind::OAuth,
-        // Renewable: the grant is minted by whichever surface ran the consent
-        // screen, and any OTHER device must be able to renew it later knowing
-        // only what the sealed payload says. GitHub OAuth App tokens do not
-        // currently expire — but `expires_at` / `refresh_token` simply stay
-        // absent in that case, whereas having no PLACE for them would strand
-        // every existing connection the day GitHub turns expiry on.
-        fields: OAUTH_RENEWABLE_BAG,
+        id: "openai-api",
+        display: "OpenAI Platform",
+        blurb: "Your own key for GPT models",
+        badge: "openai",
+        kind: ProviderKind::ApiKey,
+        fields: API_KEY,
         import_path: None,
-        env_var: None,
-        auth: BEARER,
-        // False, and it must stay false: brokered linking means the server
-        // briefly holds the token, which is exactly what `oauth_capable`
-        // promises it does not. Same as `figma-oauth`.
+        env_var: Some("OPENAI_API_KEY"),
+        auth: BEARER_API_KEY,
         oauth_capable: false,
-        // Where the user reviews or revokes what they just granted. Nothing is
-        // minted by hand on this row.
-        help_url: Some("https://github.com/settings/applications"),
-        mcp_url: Some("https://api.githubcopilot.com/mcp/"),
+        help_url: Some("https://platform.openai.com/api-keys"),
+        mcp_url: None,
         native_api: None,
         device_bound: false,
         flag: None,
-        oauth_client: Some(OAuthClientSpec {
-            client_id: github::CLIENT_ID,
-            authorize_url: github::AUTHORIZE_URL,
-            token_endpoint: github::TOKEN_ENDPOINT,
-            redirect_uri: github::REDIRECT_URI,
-            scopes: github::SCOPES,
-            extra_params: &[],
-            broker: Some(BrokerSpec {
-                upstream_token: github::UPSTREAM_TOKEN,
-                upstream_refresh: github::UPSTREAM_REFRESH,
-                secret_env: github::SECRET_ENV,
-            }),
-        }),
-    },
-    // Apple Developer (ops 12-02): air.build's connect, and nothing after it —
-    // 「输入我的邮箱 / 密码 然后2FA 结束 不需要任何更多的配置」. Apple has no OAuth
-    // for App Store Connect, so the connection is its own sign-in, held by
-    // Mafold Cloud (ops picked the keeper and the open-source `asc` engine):
-    // the session the website runs on, kept alive and signed back in with the
-    // sealed password, plus the team's App Store Connect API key the sign-in
-    // mints. What it is and why the server holds it: `mafold-api/src/keeper.rs`
-    // and connections-v1.md §14. Nothing here reaches the vault — the two
-    // fields are what the card's protected box asks for, and they go to the
-    // keeper, not into a payload.
-    ProviderSpec {
-        id: "apple-developer",
-        display: "Apple Developer",
-        blurb: "App Store Connect: builds, TestFlight, App Review, listings and agreements",
-        // Our own neutral mark (a developer glyph), not Apple's logo.
-        badge: "appledev",
-        kind: ProviderKind::SignIn,
-        fields: APPLE_SIGN_IN,
-        import_path: None,
-        env_var: None,
-        // No request carries a credential from a device: the keeper answers
-        // every call itself. The inert default, as on a `device_bound` row.
-        auth: BEARER,
-        oauth_capable: false,
-        help_url: None,
-        mcp_url: None,
-        native_api: Some(KEEPER_DRIVER),
-        device_bound: false,
-        flag: Some("provider:apple-developer"),
         oauth_client: None,
     },
-    // Gmail and Calendar, one consent, one row — see `google` above for why it
-    // is brokered, why its project is a TEST project for now, and what the
-    // weekly `invalid_grant` means.
-    //
-    // A native driver rather than `mcp_url`: Google's own MCP servers
-    // (`gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`) are Developer
-    // Preview only, the Gmail one cannot send (drafts only) and demands the
-    // restricted `gmail.compose`, and they are two endpoints — two links for
-    // one account. The OAuth half below is exactly what an MCP row would need
-    // too; the day those servers can do the job, this row gains an `mcp_url`
-    // and drops the driver, and linking does not change.
     ProviderSpec {
-        id: "google",
-        display: "Google",
-        blurb: "Read and send Gmail, read your calendar",
-        // Google's own "G", on white at the size the other marks use.
-        badge: "google",
-        kind: ProviderKind::OAuth,
-        fields: OAUTH_RENEWABLE_BAG,
+        id: "anthropic-api",
+        display: "Anthropic API Platform",
+        blurb: "Your own key for Claude models",
+        badge: "claude",
+        kind: ProviderKind::ApiKey,
+        fields: API_KEY,
         import_path: None,
-        env_var: None,
-        auth: BEARER,
-        // Brokered, so it must not claim the browser-alone flag — same as
-        // `github` and `figma-oauth`.
+        env_var: Some("ANTHROPIC_API_KEY"),
+        auth: ANTHROPIC_API_KEY,
         oauth_capable: false,
-        // Where the person reviews or removes what they granted.
-        help_url: Some("https://myaccount.google.com/connections"),
+        help_url: Some("https://console.anthropic.com/settings/keys"),
         mcp_url: None,
-        native_api: Some("google-workspace"),
+        native_api: None,
         device_bound: false,
         flag: None,
-        oauth_client: Some(OAuthClientSpec {
-            client_id: google::CLIENT_ID,
-            authorize_url: google::AUTHORIZE_URL,
-            token_endpoint: google::TOKEN_ENDPOINT,
-            redirect_uri: google::REDIRECT_URI,
-            scopes: google::SCOPES,
-            // Both or no refresh token: `offline` asks for one, `consent`
-            // makes Google hand it out again on a RE-connect (it otherwise
-            // returns one only on the very first consent).
-            extra_params: &[("access_type", "offline"), ("prompt", "consent")],
-            broker: Some(BrokerSpec {
-                upstream_token: google::UPSTREAM_TOKEN,
-                upstream_refresh: google::UPSTREAM_REFRESH,
-                secret_env: google::SECRET_ENV,
-            }),
-        }),
+        oauth_client: None,
     },
     // A machine of your own — the first provider that is not an account
     // somewhere else.
@@ -1432,6 +1309,108 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         flag: Some("browserProfiles"),
         oauth_client: None,
     },
+    // Apple Developer (ops 12-02): air.build's connect, and nothing after it —
+    // 「输入我的邮箱 / 密码 然后2FA 结束 不需要任何更多的配置」. Apple has no OAuth
+    // for App Store Connect, so the connection is its own sign-in, held by
+    // Mafold Cloud (ops picked the keeper and the open-source `asc` engine):
+    // the session the website runs on, kept alive and signed back in with the
+    // sealed password, plus the team's App Store Connect API key the sign-in
+    // mints. What it is and why the server holds it: `mafold-api/src/keeper.rs`
+    // and connections-v1.md §14. Nothing here reaches the vault — the two
+    // fields are what the card's protected box asks for, and they go to the
+    // keeper, not into a payload.
+    ProviderSpec {
+        id: "apple-developer",
+        display: "Apple Developer",
+        blurb: "App Store Connect: builds, TestFlight, App Review, listings and agreements",
+        // Our own neutral mark (a developer glyph), not Apple's logo.
+        badge: "appledev",
+        kind: ProviderKind::SignIn,
+        fields: APPLE_SIGN_IN,
+        import_path: None,
+        env_var: None,
+        // No request carries a credential from a device: the keeper answers
+        // every call itself. The inert default, as on a `device_bound` row.
+        auth: BEARER,
+        oauth_capable: false,
+        help_url: None,
+        mcp_url: None,
+        native_api: Some(KEEPER_DRIVER),
+        device_bound: false,
+        flag: Some("provider:apple-developer"),
+        oauth_client: None,
+    },
+    ProviderSpec {
+        id: "dashscope",
+        display: "Alibaba Cloud Model Studio",
+        blurb: "Your own key for Qwen and DashScope models",
+        badge: "dashscope",
+        kind: ProviderKind::ApiKey,
+        fields: API_KEY,
+        import_path: None,
+        env_var: Some("DASHSCOPE_API_KEY"),
+        auth: BEARER_API_KEY,
+        oauth_capable: false,
+        // The Singapore-region console: it is where the international account
+        // mints `sk-…` keys, and the same key works against the generic
+        // `dashscope-intl` endpoint. Mainland accounts mint theirs at
+        // bailian.console.aliyun.com with the same env var; no second row.
+        help_url: Some("https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"),
+        mcp_url: None,
+        // No device driver yet: the row exists so the key lives in the vault
+        // (`connection env dashscope` feeds a local tool) rather than a dotfile.
+        // A `dashscope-asr` driver (transcription submit / status) is the next
+        // step, and is what makes this grantable to other agents.
+        native_api: None,
+        device_bound: false,
+        flag: None,
+        oauth_client: None,
+    },
+    ProviderSpec {
+        id: "modelark",
+        display: "BytePlus ModelArk",
+        blurb: "Your own key for Seedance video",
+        badge: "modelark",
+        kind: ProviderKind::ApiKey,
+        fields: API_KEY,
+        import_path: None,
+        env_var: Some("ARK_API_KEY"),
+        auth: BEARER_API_KEY,
+        oauth_capable: false,
+        help_url: Some("https://console.byteplus.com/ark/region:ap-southeast-1/apiKey"),
+        mcp_url: None,
+        // The device half of `mafold video …` with the user's own key: submit /
+        // status / cancel against ModelArk, the finished clip lands through the
+        // server's `ingestUrl`. The house-key path (server env) stays as is.
+        native_api: Some("ark-video"),
+        device_bound: false,
+        flag: None,
+        oauth_client: None,
+    },
+    // The key to someone's OpenCode Go plan. Mafold Harness runs on it: the
+    // computer opens it for each reply
+    // (`connection::open_owner_key` reads `api_key`). Go has no sign-in a
+    // browser or a machine could run, so this is a paste — once, here.
+    ProviderSpec {
+        id: "opencode-go",
+        display: "OpenCode Go",
+        blurb: "Your OpenCode Go plan, for Mafold Harness agents",
+        badge: "opencode",
+        kind: ProviderKind::ApiKey,
+        fields: API_KEY,
+        import_path: None,
+        // What OpenCode itself reads the key from (models.dev, `opencode-go`).
+        env_var: Some("OPENCODE_API_KEY"),
+        auth: BEARER_API_KEY,
+        oauth_capable: false,
+        // Where Go's own docs send you for the key: sign in, subscribe, copy it.
+        help_url: Some("https://opencode.ai/console"),
+        mcp_url: None,
+        native_api: None,
+        device_bound: false,
+        flag: Some("openCodeGo"),
+        oauth_client: None,
+    },
     ProviderSpec {
         id: "safari",
         display: "Safari",
@@ -1485,6 +1464,31 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         auth: BEARER,
         oauth_capable: false,
         help_url: Some("https://modelcontextprotocol.io/clients"),
+        mcp_url: None,
+        native_api: None,
+        device_bound: false,
+        flag: None,
+        oauth_client: None,
+    },
+    // Secure input (`.docs/secure-input-v1.md`): a value only the person knows
+    // — a site password, their own project's env var — handed to a bot through
+    // a `mafold/connection-create provider="secret"` card. NOT a paste door for
+    // anything in this table with a link flow of its own: the api refuses a
+    // request whose variable is one of those providers' `env_var`s and the card
+    // sends the person to that provider's own connect instead (§3.6).
+    ProviderSpec {
+        id: "secret",
+        display: "Secret",
+        blurb: "A password or key only you know, handed to one bot",
+        badge: "",
+        kind: ProviderKind::ApiKey,
+        fields: SECRET_VALUE,
+        import_path: None,
+        // None on purpose: the variable is the connection's own name.
+        env_var: None,
+        auth: BEARER_VALUE,
+        oauth_capable: false,
+        help_url: None,
         mcp_url: None,
         native_api: None,
         device_bound: false,
@@ -2090,7 +2094,9 @@ mod tests {
     /// stored `provider` string on every existing row, so renaming one silently
     /// strands those connections behind an "unknown provider". Appending is
     /// fine and is why this lists rather than counts — but the append has to be
-    /// deliberate enough to edit this line.
+    /// deliberate enough to edit this line. The list is in the registry's order,
+    /// which is the Connections page's (most used first): moving a row is fine
+    /// too, renaming one never.
     #[test]
     fn provider_ids_are_stable() {
         let ids: Vec<&str> = PROVIDERS.iter().map(|p| p.id).collect();
@@ -2098,23 +2104,23 @@ mod tests {
             ids,
             vec![
                 "claude-code-oauth",
-                "anthropic-api",
-                "modelark",
-                "openai-api",
-                "secret",
-                "dashscope",
-                "opencode-go",
                 "codex-oauth",
+                "google",
                 "notion",
+                "github",
                 "figma",
                 "figma-oauth",
-                "github",
-                "apple-developer",
-                "google",
+                "openai-api",
+                "anthropic-api",
                 "computer",
                 "chrome",
+                "apple-developer",
+                "dashscope",
+                "modelark",
+                "opencode-go",
                 "safari",
                 "mcp",
+                "secret",
             ]
         );
     }
