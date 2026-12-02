@@ -807,9 +807,13 @@ impl StreamRead {
             return Err(format!("{} stream ended before the reply did (no stop_reason, no message_stop)", self.label));
         }
         if !self.usage.is_empty() {
-            let stats = RunStats::anthropic(&Value::Object(self.usage));
+            let usage = Value::Object(self.usage);
+            let stats = RunStats::anthropic(&usage);
             self.out.tokens = stats.output_tokens.unwrap_or(0);
-            self.out.input_tokens = stats.input_tokens.unwrap_or(0);
+            // Billed in Anthropic's own words, as mafold-router forwards them
+            // (`TokenUsage`): the input it didn't read from or write to the
+            // cache, the cache parts beside it. The stats count them in.
+            self.out.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
             self.out.stats = RunStats {
                 model: self.out.stats.model.take(),
                 provider: self.out.stats.provider.take(),
@@ -986,8 +990,9 @@ mod tests {
         assert_eq!((m.calls[0].id.as_str(), m.calls[0].name.as_str(), m.calls[0].arguments.as_str()), ("toolu_1", "Read", r#"{"path":"a"}"#));
         assert_eq!(m.stop_reason.as_deref(), Some("tool_use"));
         assert!(!m.truncated);
-        assert_eq!((m.input_tokens, m.tokens), (117, 40), "input counts the cache, like the router's prompt_tokens");
+        assert_eq!((m.input_tokens, m.tokens), (12, 40), "billed input leaves the cache beside it, like the router's prompt_tokens");
         assert_eq!((m.stats.cache_read_tokens, m.stats.cache_write_tokens), (Some(100), Some(5)));
+        assert_eq!(m.stats.input_tokens, Some(117), "the stats count the cache in");
         assert_eq!(m.stats.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(m.reasoning.len(), 2);
         // What the kernel hands back is what goes up as thinking again.

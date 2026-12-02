@@ -199,6 +199,30 @@ impl Runtime {
             .ok_or_else(|| format!("no connection named `{name}` — see `mafold connection list`"))
     }
 
+    /// Whether Mafold Cloud keeps this row (`keeper` on the cleartext row,
+    /// written by the server when its sign-in finished). Such a row has no
+    /// payload to open on any device: every method on it goes to
+    /// [`Self::ask_keeper`]. Read off a row the caller already fetched, so it
+    /// costs nothing — a lookup of its own would put a round trip in front of
+    /// every claim (`can_serve`).
+    fn kept(conn: &Value) -> bool {
+        conn.get("keeper").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+    }
+
+    /// One method on a row Mafold Cloud keeps, asked of the server that
+    /// answers it — the same `callConnection` the cli relays with. No device
+    /// is ever handed such a call (the server answers it before dispatching),
+    /// so this is only ever the caller's road.
+    async fn ask_keeper(&self, name: &str, method: &str, params: &Value) -> Result<Value> {
+        let v = self
+            .rpc(
+                "callConnection",
+                serde_json::json!({ "connection": name, "method": method, "params": params }),
+            )
+            .await?;
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+
     /// The descriptor behind a stored connection, from the served registry.
     ///
     /// Three outcomes, and they are three different sentences on purpose:
@@ -334,6 +358,23 @@ impl Runtime {
             }
         }
         let conn = self.get(name).await?;
+        // A row Mafold Cloud keeps: its methods are the keeper's, asked of
+        // the server the way every call on it is (`call_any`).
+        if Self::kept(&conn) {
+            let v = self.ask_keeper(name, "tools/list", &serde_json::json!({})).await?;
+            let tools = v.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+            return Ok(tools
+                .iter()
+                .map(|t| MethodSpec {
+                    name: t.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    title: t.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                    description: t.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                    input_schema: t.get("inputSchema").cloned().unwrap_or(Value::Null),
+                    read_only: t.get("readOnly").and_then(Value::as_bool).unwrap_or(false),
+                })
+                .filter(|m| !m.name.is_empty())
+                .collect());
+        }
         let spec = self.descriptor_of(&conn).await?;
         // A machine's verbs are ours, not a server's — no endpoint to ask and
         // nothing to cache. Falling through would reach `endpoint()` and answer
@@ -403,6 +444,13 @@ impl Runtime {
         stream: bool,
     ) -> Result<Value> {
         let conn = self.get(name).await?;
+        // A row Mafold Cloud keeps (`ProviderKind::SignIn`) runs on a session
+        // that exists only there: every method, its catalog included, is the
+        // keeper's to answer. Checked here, on the row this call reads anyway,
+        // rather than in `can_serve`, where a lookup would cost every claim.
+        if Self::kept(&conn) {
+            return self.ask_keeper(name, method, params).await;
+        }
         let spec = self.descriptor_of(&conn).await?;
         // Reserved method: the tool CATALOG. The api's harness asks it (once
         // per connection, cached on both ends) to learn which tools a granted
@@ -2172,5 +2220,50 @@ mod tests {
             2,
             "and re-read the row when the server said it had moved on: {reqs:?}"
         );
+    }
+
+    /// A row Mafold Cloud keeps (Apple Developer) has nothing to open on any
+    /// device. Calling it is one read of the row and the server's
+    /// `callConnection`, which the keeper answers — no registry, no vault —
+    /// and deciding whether to claim costs no request at all.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_row_mafold_cloud_keeps_is_asked_of_the_server() {
+        use crate::testutil::{ok, spawn_mock};
+        let row = json!({ "items": [{
+            "name": "apple",
+            "provider": "apple-developer",
+            "label": "Apple Developer",
+            "blob": "",
+            "wrapped_dek": "",
+            "key_id": "",
+            "keeper": "cloud",
+        }]})
+        .to_string();
+        let mock = spawn_mock(vec![
+            ok(&row),
+            ok(r#"{"result":{"apps":1}}"#),
+            ok(&row),
+            ok(r#"{"result":{"tools":[{"name":"asc","description":"Run asc"}]}}"#),
+        ]);
+        let mut rt = Runtime::new(&mock.base, "s_token", Key::random());
+
+        assert!(rt.can_serve("apple", "asc").await);
+        assert!(
+            mock.requests.lock().unwrap().is_empty(),
+            "no lookup in front of the claim: three devices race on that path"
+        );
+
+        let args = json!({ "args": ["apps", "list"] });
+        let out = rt.call_any("cli", "apple", "asc", &args, false).await.expect("the keeper answers");
+        assert_eq!(out, json!({ "apps": 1 }));
+        let methods = rt.methods("apple").await.expect("the keeper lists");
+        assert_eq!(methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["asc"]);
+
+        let reqs = mock.requests.lock().unwrap();
+        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/listConnections", "/callConnection", "/listConnections", "/callConnection"]);
+        let body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(body, json!({ "connection": "apple", "method": "asc", "params": args }));
     }
 }

@@ -89,10 +89,30 @@ impl Frame {
 /// A model turn's priced token usage — summed across the turn's rounds, so a
 /// metered turn is ONE ledger line for the whole reply (native-harness-v1
 /// §7.1).
-#[derive(Debug, Default, Clone, Copy)]
+///
+/// The provider's own counts, in its own dialect: whether the cache reads and
+/// writes are inside `input_tokens` (OpenAI, DeepSeek) or beside it
+/// (Anthropic, as mafold-router forwards it) is a fact about the vendor, which
+/// the host prices by — an OpenAI-shaped stream can't say which it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The prompt cache. Until 12-02 a turn carried input and output only, and
+    /// @claude, which re-reads its whole conversation from cache on every
+    /// call, billed about a fifth of what its replies cost.
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Add one completion's usage to the turn's.
+    pub fn add(&mut self, m: &TurnMsg) {
+        self.input_tokens += m.input_tokens;
+        self.output_tokens += m.tokens;
+        self.cache_read_tokens += m.stats.cache_read_tokens.unwrap_or(0);
+        self.cache_write_tokens += m.stats.cache_write_tokens.unwrap_or(0);
+    }
 }
 
 /// Where a running turn hears from the people it runs for: a Stop, and what
@@ -485,8 +505,7 @@ fn plain(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         produced |= !m.content.trim().is_empty();
                         if keep.is_some() { answer = m.content.clone(); }
                         stop_reason = m.stop_reason.clone();
-                        usage.output_tokens += m.tokens;
-                        usage.input_tokens += m.input_tokens;
+                        usage.add(&m);
                         stats.add_request(&m.stats);
                     }
                 }
@@ -583,7 +602,9 @@ fn plain(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         // A stopped turn is settled too: the tokens it burned were
         // real. Only a FAILED stream (above) goes unbilled.
         if let Some(bill) = bill {
-            if usage.output_tokens == 0 && usage.input_tokens == 0 {
+            // Only when the provider said nothing at all: an estimate is the
+            // whole prompt, and a cache count beside it would bill it twice.
+            if usage == TokenUsage::default() {
                 usage.output_tokens = (out_chars / 4) as u64;
                 usage.input_tokens = (bill.prompt_chars / 4) as u64;
             }
@@ -638,10 +659,9 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         tx.push(&AgentEvent::Stats(stats.clone()));
         let mut states: Vec<Box<dyn std::any::Any + Send>> =
             plugins.iter().map(|p| p.new_turn()).collect();
-        let mut tokens_total = 0u64;
         // Summed across rounds so a metered turn is ONE ledger line for the
         // whole reply, not one per model call (native-harness-v1 §7.1).
-        let mut input_total = 0u64;
+        let mut usage = TokenUsage::default();
         let mut executed_calls = 0u64;
         let mut last_prose = String::new();
         let mut stopped = false;
@@ -794,8 +814,7 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                 break;
             };
             stats.add_request(&turn.stats);
-            tokens_total += turn.tokens;
-            input_total += turn.input_tokens;
+            usage.add(&turn);
             if !turn.content.trim().is_empty() {
                 last_prose = turn.content.clone();
             }
@@ -1012,10 +1031,6 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         // above, unbilled. A STOPPED one is billed for the rounds it
         // completed: those tokens were spent.
         if let Some(bill) = bill {
-            let usage = TokenUsage {
-                input_tokens: input_total,
-                output_tokens: tokens_total,
-            };
             bill.settle.settle(&ctx, &bill.currency, usage).await;
         }
     };
@@ -1361,5 +1376,70 @@ mod tap_tests {
         let calls = heard.iter().filter(|e| matches!(e, AgentEvent::ToolCall { .. })).count();
         let results = heard.iter().filter(|e| matches!(e, AgentEvent::ToolResult { .. })).count();
         assert_eq!((calls, results), (1, 1), "{heard:?}");
+    }
+
+    /// The host's settle, kept for a look.
+    struct Kept(Arc<Mutex<Option<TokenUsage>>>);
+
+    #[async_trait]
+    impl Settle for Kept {
+        async fn settle(&self, _: &TurnCtx, _: &str, usage: TokenUsage) {
+            *self.0.lock().unwrap() = Some(usage);
+        }
+    }
+
+    /// A step that read `read` tokens from the prompt cache and wrote `write`.
+    fn cached(content: &str, calls: Vec<ToolCall>, input: u64, read: u64, write: u64) -> ChatEvent {
+        let stats = RunStats { cache_read_tokens: Some(read), cache_write_tokens: Some(write), ..Default::default() };
+        ChatEvent::Done(TurnMsg { content: content.into(), calls, tokens: 3, input_tokens: input, stats, ..Default::default() })
+    }
+
+    async fn settled(script: Vec<Vec<ChatEvent>>, plugins: Vec<Arc<dyn HarnessPlugin>>) -> TokenUsage {
+        let got = Arc::new(Mutex::new(None));
+        let ctx = TurnCtx { bot: "probe".into(), ..Default::default() };
+        let tools = Tools::of(&plugins, &ctx, "probe").await;
+        let turn = Turn {
+            ctx,
+            runtime: Arc::new(Scripted(Mutex::new(script))),
+            plugins,
+            tools,
+            messages: vec![json!({ "role": "user", "content": "hi" })],
+            model: None,
+            fallback: None,
+            live: Arc::new(Unattended),
+            stopped_line: String::new(),
+            bill: Some(Bill { currency: "claude-opus-5-5".into(), settle: Arc::new(Kept(got.clone())), prompt_chars: 4_000 }),
+            tap: None,
+            keep: None,
+        };
+        let frames: Vec<_> = run(turn).collect().await;
+        assert!(frames.iter().all(Result::is_ok), "the turn failed: {frames:?}");
+        let usage = got.lock().unwrap().take();
+        usage.expect("the turn settles")
+    }
+
+    /// A turn bills the prompt cache it read and wrote, every round of it, on
+    /// either path. @claude re-reads its whole conversation from the cache on
+    /// every call, and until 12-02 none of it reached the bill.
+    #[tokio::test]
+    async fn a_turn_settles_its_cache_reads_and_writes() {
+        let call = ToolCall { id: "c1".into(), name: "lookup".into(), arguments: "{}".into(), ..Default::default() };
+        let looped = settled(
+            vec![vec![cached("", vec![call], 2, 1_000, 300)], vec![cached("Alpha.", vec![], 4, 1_300, 50)]],
+            vec![Arc::new(Lookup)],
+        )
+        .await;
+        assert_eq!(looped, TokenUsage { input_tokens: 6, output_tokens: 6, cache_read_tokens: 2_300, cache_write_tokens: 350 });
+        let plain = settled(vec![vec![cached("Alpha.", vec![], 4, 1_300, 50)]], vec![]).await;
+        assert_eq!(plain, TokenUsage { input_tokens: 4, output_tokens: 3, cache_read_tokens: 1_300, cache_write_tokens: 50 });
+        // A provider that said nothing is estimated from the prompt; one that
+        // said only what it read from the cache is not.
+        let said = |stats: RunStats| {
+            vec![vec![ChatEvent::Text("Alpha.".into()), ChatEvent::Done(TurnMsg { content: "Alpha.".into(), stats, ..Default::default() })]]
+        };
+        let silent = settled(said(RunStats::default()), vec![]).await;
+        assert_eq!(silent, TokenUsage { input_tokens: 1_000, output_tokens: 1, ..Default::default() });
+        let cache_only = settled(said(RunStats { cache_read_tokens: Some(900), ..Default::default() }), vec![]).await;
+        assert_eq!(cache_only, TokenUsage { cache_read_tokens: 900, ..Default::default() });
     }
 }

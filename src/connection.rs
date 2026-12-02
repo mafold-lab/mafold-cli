@@ -689,6 +689,7 @@ async fn providers(client: &Client) -> Result<()> {
             match p.kind {
                 ProviderKind::OAuth => "oauth",
                 ProviderKind::ApiKey => "key",
+                ProviderKind::SignIn => "sign-in",
             }
         };
         println!("{:<20} {:<26} {:<8} {}", p.id, p.display, kind, how);

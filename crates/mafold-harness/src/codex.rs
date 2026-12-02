@@ -370,7 +370,8 @@ fn usage_of(v: &Value) -> Option<TokenUsage> {
     // been seen serving both.
     let input = n("input_tokens").or_else(|| n("prompt_tokens"))?;
     let output = n("output_tokens").or_else(|| n("completion_tokens"))?;
-    Some(TokenUsage { input_tokens: input, output_tokens: output })
+    // The cache rides in the parser's stats, which the kernel reads it from.
+    Some(TokenUsage { input_tokens: input, output_tokens: output, ..Default::default() })
 }
 
 /// Dig the human sentence out of a failed/incomplete response event.

@@ -102,6 +102,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // Apple Developer (ops 12-02): signed in to and kept by Mafold Cloud
+    // (`mafold-api/src/keeper.rs`). Held back while ops is its first user —
+    // the sign-in runs on Apple's private endpoints, and his account is where
+    // the keeper's numbers (how long a session lasts, when the code comes back)
+    // get measured. The server reads it too: only an account it is on may
+    // start a sign-in, whatever a client offers.
+    FlagMeta {
+        key: "provider:apple-developer",
+        default: false,
+        dev_default: false,
+        label: "Apple Developer connection",
+        description: "Offers Apple Developer under Add connection: sign in with your Apple Account and \
+                      its code, and Mafold Cloud keeps the sign-in (App Store Connect key + the web \
+                      session for App Review, privacy labels, agreements).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // `modelBot:<handle>` is an official model bot's LAUNCH: the server keeps
     // the bot coming-soon (off the roster, silent in its DMs) for everyone the
     // flag is not on for, and a key with no record is CLOSED there — a launch

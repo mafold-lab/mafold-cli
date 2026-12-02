@@ -103,6 +103,10 @@ struct CardManifest {
     /// line of text. Carried verbatim.
     #[serde(default)]
     inline: Option<bool>,
+    /// `true` = the card paints its own surface, so a message of only this
+    /// card goes without the bubble's. Carried verbatim.
+    #[serde(default)]
+    surface: Option<bool>,
     /// `{image?, page?}` — which fields name a picture to re-host or a page to
     /// read. Carried verbatim; the server checks the shape.
     #[serde(default)]
@@ -261,6 +265,7 @@ async fn cmd_publish(dir: &str, base: String, token: Option<String>) -> Result<(
         "display_names": manifest.display_names,
         "preview": manifest.preview,
         "inline": manifest.inline,
+        "surface": manifest.surface,
         "urls": manifest.urls,
         "agent": manifest.agent,
     });

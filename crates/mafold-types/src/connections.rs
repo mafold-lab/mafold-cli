@@ -32,6 +32,16 @@ pub enum ProviderKind {
     /// A token bag produced by an OAuth login the harness already performed;
     /// we import it rather than re-implementing someone else's login.
     OAuth,
+    /// The vendor has no OAuth and no key a person could mint without its
+    /// website, only its own sign-in: account, password, then its second
+    /// factor (Apple Developer, ops 12-02). Mafold Cloud signs in, holds the
+    /// session and keeps it alive (`mafold-api/src/keeper.rs`), so this
+    /// credential never sits in the vault — the row a person sees names it
+    /// and says where it is kept. A client from before this kind drops the
+    /// row (pack 2 leaves out a `kind` it can't read), which is what keeps a
+    /// host that can't run the sign-in from offering a form that would seal
+    /// the password in the vault instead.
+    SignIn,
 }
 
 /// Where a provider wants its credential on the wire.
@@ -113,6 +123,9 @@ pub struct SecretField {
     /// [`ProviderInfo::fields`] is what to draw, [`ProviderInfo::payload_keys`]
     /// is what to keep.
     pub issued: bool,
+    /// Shown as typed: an account's name, not a secret. A host draws every
+    /// other field masked.
+    pub plain: bool,
 }
 
 /// A provider is **data**, not a branch. Adding one is a row here plus, if it
@@ -592,18 +605,21 @@ const COMPUTER_BINDING: &[SecretField] = &[
         // Written by the machine binding itself. A human typing a device id
         // here would be aiming a shell at a machine by guesswork.
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "machine",
         label: "Machine name",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "os",
         label: "Operating system",
         required: false,
         issued: true,
+        plain: false,
     },
     // When the binding was made, epoch ms as a string. Not decoration: a
     // re-bound machine (fresh install, new device id) leaves a stale row that
@@ -614,6 +630,7 @@ const COMPUTER_BINDING: &[SecretField] = &[
         label: "Bound at",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -630,12 +647,14 @@ const BROWSER_BINDING: &[SecretField] = &[
         label: "Profile",
         required: true,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "machine",
         label: "Machine name",
         required: false,
         issued: true,
+        plain: false,
     },
     // When its logins were last brought in, epoch seconds as a string.
     SecretField {
@@ -643,6 +662,7 @@ const BROWSER_BINDING: &[SecretField] = &[
         label: "Imported at",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -652,18 +672,21 @@ const OAUTH_BAG: &[SecretField] = &[
         label: "Access token",
         required: true,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "refresh_token",
         label: "Refresh token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "expires_at",
         label: "Expires at (unix ms)",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -682,30 +705,35 @@ const OAUTH_RENEWABLE_BAG: &[SecretField] = &[
         label: "Access token",
         required: true,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "refresh_token",
         label: "Refresh token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "expires_at",
         label: "Expires at (unix ms)",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "client_id",
         label: "OAuth client id",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "token_endpoint",
         label: "Token endpoint",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -715,24 +743,28 @@ const CODEX_BAG: &[SecretField] = &[
         label: "Access token",
         required: true,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "refresh_token",
         label: "Refresh token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "id_token",
         label: "ID token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "account_id",
         label: "Account id",
         required: false,
         issued: false,
+        plain: false,
     },
     // The renewal trio (see `TOKEN` for why these live in the payload): a
     // laptop daemon must be able to refresh a grant that another device — or
@@ -745,18 +777,21 @@ const CODEX_BAG: &[SecretField] = &[
         label: "Expires at (unix ms)",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "client_id",
         label: "OAuth client id",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "token_endpoint",
         label: "Token endpoint",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -765,7 +800,33 @@ const API_KEY: &[SecretField] = &[SecretField {
     label: "API key",
     required: true,
     issued: false,
+    plain: false,
 }];
+
+/// An Apple Account's own sign-in: what the card's protected box asks for
+/// (`apple-developer`). Both go to the keeper (`ProviderKind::SignIn`), never
+/// into a sealed payload.
+const APPLE_SIGN_IN: &[SecretField] = &[
+    SecretField {
+        key: "account",
+        label: "Apple Account",
+        required: true,
+        issued: false,
+        plain: true,
+    },
+    SecretField {
+        key: "password",
+        label: "Password",
+        required: true,
+        issued: false,
+        plain: false,
+    },
+];
+
+/// The driver of a row Mafold Cloud keeps ([`ProviderKind::SignIn`]). A device
+/// asked to run one hands the call to the server instead (`Runtime::can_serve`
+/// says no), because the session lives there and nowhere else.
+pub const KEEPER_DRIVER: &str = "keeper";
 
 /// The one value a secure-input card collects. Named `value`, not `api_key`:
 /// it is as often a site password as a key, and a bot reads it by the
@@ -775,6 +836,7 @@ const SECRET_VALUE: &[SecretField] = &[SecretField {
     label: "Value",
     required: true,
     issued: false,
+    plain: false,
 }];
 
 /// Providers whose credential is a bearer token, however it was obtained: an
@@ -788,30 +850,35 @@ const TOKEN: &[SecretField] = &[
         label: "Access token",
         required: true,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "refresh_token",
         label: "Refresh token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "expires_at",
         label: "Expires at (unix ms)",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "client_id",
         label: "OAuth client id",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "token_endpoint",
         label: "Token endpoint",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -844,48 +911,56 @@ const MCP_SELF_DESCRIBED: &[SecretField] = &[
         label: "Server URL",
         required: true,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "access_token",
         label: "Access token",
         required: false,
         issued: false,
+        plain: false,
     },
     SecretField {
         key: "auth_header",
         label: "Credential header",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "auth_prefix",
         label: "Credential prefix",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "refresh_token",
         label: "Refresh token",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "expires_at",
         label: "Expires at (unix ms)",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "client_id",
         label: "OAuth client id",
         required: false,
         issued: true,
+        plain: false,
     },
     SecretField {
         key: "token_endpoint",
         label: "Token endpoint",
         required: false,
         issued: true,
+        plain: false,
     },
 ];
 
@@ -1208,6 +1283,37 @@ pub const PROVIDERS: &[ProviderSpec] = &[
                 secret_env: github::SECRET_ENV,
             }),
         }),
+    },
+    // Apple Developer (ops 12-02): air.build's connect, and nothing after it —
+    // 「输入我的邮箱 / 密码 然后2FA 结束 不需要任何更多的配置」. Apple has no OAuth
+    // for App Store Connect, so the connection is its own sign-in, held by
+    // Mafold Cloud (ops picked the keeper and the open-source `asc` engine):
+    // the session the website runs on, kept alive and signed back in with the
+    // sealed password, plus the team's App Store Connect API key the sign-in
+    // mints. What it is and why the server holds it: `mafold-api/src/keeper.rs`
+    // and connections-v1.md §14. Nothing here reaches the vault — the two
+    // fields are what the card's protected box asks for, and they go to the
+    // keeper, not into a payload.
+    ProviderSpec {
+        id: "apple-developer",
+        display: "Apple Developer",
+        blurb: "App Store Connect: builds, TestFlight, App Review, listings and agreements",
+        // Our own neutral mark (a developer glyph), not Apple's logo.
+        badge: "appledev",
+        kind: ProviderKind::SignIn,
+        fields: APPLE_SIGN_IN,
+        import_path: None,
+        env_var: None,
+        // No request carries a credential from a device: the keeper answers
+        // every call itself. The inert default, as on a `device_bound` row.
+        auth: BEARER,
+        oauth_capable: false,
+        help_url: None,
+        mcp_url: None,
+        native_api: Some(KEEPER_DRIVER),
+        device_bound: false,
+        flag: Some("provider:apple-developer"),
+        oauth_client: None,
     },
     // Gmail and Calendar, one consent, one row — see `google` above for why it
     // is brokered, why its project is a TEST project for now, and what the
@@ -1813,6 +1919,10 @@ pub struct SecretFieldInfo {
     pub key: String,
     pub label: String,
     pub required: bool,
+    /// [`SecretField::plain`]. Absent when false, so a row without one reads
+    /// byte for byte as it did before (pack 1 re-serialises these).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
 }
 
 /// Every provider, display-ready. One JSON blob, one definition.
@@ -1833,6 +1943,7 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
                     key: f.key.to_string(),
                     label: f.label.to_string(),
                     required: f.required,
+                    plain: f.plain,
                 })
                 .collect(),
             payload_keys: p.fields.iter().map(|f| f.key.to_string()).collect(),
@@ -1998,6 +2109,7 @@ mod tests {
                 "figma",
                 "figma-oauth",
                 "github",
+                "apple-developer",
                 "google",
                 "computer",
                 "chrome",
@@ -2107,6 +2219,8 @@ mod tests {
                 p.import_path.is_some()
                     || p.env_var.is_some()
                     || p.kind == ProviderKind::ApiKey
+                    // Signed in to in the card itself, by the keeper.
+                    || p.kind == ProviderKind::SignIn
                     // A consent screen the cli can drive end-to-end IS a way in,
                     // and the best one: nothing is pasted, imported, or read out
                     // of the environment. Omitting it from this list would make
@@ -2330,8 +2444,9 @@ mod tests {
             // process — so it carries the inert `BEARER` default that
             // `ProviderSpec::auth` documents, and there is no credential for it
             // to name. Asserting otherwise would force a fake payload key whose
-            // only job is to satisfy a test.
-            if p.device_bound {
+            // only job is to satisfy a test. A sign-in Mafold Cloud keeps never
+            // builds one on a device either: the keeper answers its calls.
+            if p.device_bound || p.kind == ProviderKind::SignIn {
                 continue;
             }
             assert!(
@@ -2417,10 +2532,13 @@ mod tests {
             // is nothing for a help link to help with.
             // A value the person names themselves (a secure-input secret) is
             // already in their head — there is no console to send them to.
+            // A sign-in is typed into the vendor's own login, not fetched from
+            // a console: there is nowhere to send anyone first.
             let pasted = p.import_path.is_none()
                 && !p.oauth_capable
                 && p.fields.iter().any(|f| !f.issued)
-                && !p.names_its_own_value();
+                && !p.names_its_own_value()
+                && p.kind != ProviderKind::SignIn;
             if pasted {
                 assert!(
                     p.help_url.is_some(),
@@ -2498,8 +2616,9 @@ mod tests {
     fn provider_infos_carry_what_a_call_needs() {
         for info in provider_infos() {
             // See `auth_reads_a_field_the_provider_really_has`: a machine is
-            // not a request.
-            if provider(&info.id).unwrap().device_bound {
+            // not a request, nor is a row the keeper answers.
+            let spec = provider(&info.id).unwrap();
+            if spec.device_bound || spec.kind == ProviderKind::SignIn {
                 continue;
             }
             assert!(!info.auth.header.is_empty(), "{}: no auth header", info.id);

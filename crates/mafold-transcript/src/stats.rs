@@ -151,7 +151,10 @@ impl RunStats {
             cache_read_tokens: u["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .or_else(|| u["prompt_cache_hit_tokens"].as_u64()),
-            cache_write_tokens: u["cache_creation_input_tokens"].as_u64(),
+            // mafold-router and OpenRouter say it beside the reads.
+            cache_write_tokens: u["prompt_tokens_details"]["cache_write_tokens"]
+                .as_u64()
+                .or_else(|| u["cache_creation_input_tokens"].as_u64()),
             ..Self::default()
         };
         s.total_tokens = u["total_tokens"].as_u64().or_else(|| s.token_total());
@@ -217,6 +220,15 @@ mod tests {
         );
         assert_eq!(a.input_tokens, Some(100));
         assert_eq!(a.total_tokens, Some(120));
+    }
+    /// mafold-router's usage frame: the cache writes ride beside the reads.
+    #[test]
+    fn the_routers_cache_writes_are_read() {
+        let r = RunStats::openai(&json!({"prompt_tokens":42,"completion_tokens":30,
+            "prompt_tokens_details":{"cached_tokens":4000,"cache_write_tokens":275}}));
+        assert_eq!((r.cache_read_tokens, r.cache_write_tokens), (Some(4000), Some(275)));
+        let anthropic_named = RunStats::openai(&json!({"prompt_tokens":1,"completion_tokens":1,"cache_creation_input_tokens":9}));
+        assert_eq!(anthropic_named.cache_write_tokens, Some(9));
     }
     #[test]
     fn unknown_is_not_zero_and_partial_requests_are_not_totals() {
