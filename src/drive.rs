@@ -90,6 +90,40 @@ impl DriveApi for Remote {
     }
 }
 
+/// A group's Space on the server (`group:<conversation id>`, ops 12-03), as
+/// the bot: the same drive endpoints, naming the group's drive where an
+/// account would go (`crate::team`).
+pub struct GroupRemote {
+    pub client: crate::client::Client,
+    /// `group:<conversation id>`.
+    pub account: String,
+}
+
+#[async_trait]
+impl DriveApi for GroupRemote {
+    async fn list(&self, since: Option<i64>) -> Result<DriveListing> {
+        let v = self.client.call("listDrive", json!({ "account": self.account, "since_rev": since })).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let v = self.client.call("getDriveFile", json!({ "account": self.account, "path": path })).await?;
+        let b64 = v["content_b64"].as_str().context("getDriveFile: no content")?;
+        Ok(base64::engine::general_purpose::STANDARD.decode(b64)?)
+    }
+    async fn have(&self, shas: &[String]) -> Result<Vec<String>> {
+        let v = self.client.call("haveDriveBlobs", json!({ "account": self.account, "shas": shas })).await?;
+        Ok(serde_json::from_value(v["have"].clone()).unwrap_or_default())
+    }
+    async fn upload(&self, bytes: &[u8]) -> Result<String> {
+        Remote(self.client.clone()).upload(bytes).await
+    }
+    async fn commit(&self, changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
+        let op_id = uuid::Uuid::new_v4();
+        let v = self.client.call("commitDrive", json!({ "account": self.account, "op_id": op_id, "changes": changes })).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+}
+
 /// One file as the mirror last saw it on BOTH sides.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Known {

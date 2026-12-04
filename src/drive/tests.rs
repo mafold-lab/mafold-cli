@@ -98,6 +98,8 @@ impl DriveApi for Fake {
     async fn commit(&self, changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
         let mut s = self.s.lock().unwrap();
         anyhow::ensure!(s.memory_sync, "denied");
+        // A group's routine that doesn't read (`group_space.rs`).
+        anyhow::ensure!(!changes.iter().any(|c| c.path.ends_with("bad.toml")), "scheduled/bad.toml: `message` is missing");
         let stale = changes.iter().any(|c| s.files.get(&c.path).map(|(r, _)| *r) != c.expected_rev);
         if stale {
             return Ok(wire::DriveCommitResult { applied: false, rev: s.rev, entries: vec![], conflicts: vec![] });
@@ -488,4 +490,35 @@ async fn secrets_stay_here_and_switching_off_never_deletes_the_folder() {
     sync.sync_dirs(&dirs, dir_of).await.unwrap();
     assert_eq!(there(&f, "memory/proj/tea.md").as_deref(), Some("oolong"));
     assert_eq!(std::fs::read_to_string(mem.join("tea.md")).unwrap(), "oolong");
+}
+
+/// A group's Space (ops 12-04, agent team; `crate::team`): kept whole, both
+/// ways. A folder's `.keep` never comes down — and so never reads as deleted
+/// here — and a file the server won't read stays here until it changes.
+#[tokio::test]
+async fn a_groups_space_is_kept_whole_both_ways() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("scheduled/standup.toml", "title = \"standup\"");
+    f.put("docs/specs/.keep", "");
+    f.put("memory/team.md", "- 默认:第一个被 @ 的牵头。");
+    let dir = tmp("group-space");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.down, r.up), (2, 0), "{r:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("memory/team.md")).unwrap(), "- 默认:第一个被 @ 的牵头。");
+    assert!(!dir.join("docs/specs/.keep").exists());
+
+    mem_file(&dir, "memory/team.md", "- 安卓的问题 Rei 牵头。");
+    mem_file(&dir, "scheduled/bad.toml", "as = \"x\"");
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.up, r.kept_here, r.deleted_there), (1, 1, 0), "{r:?}");
+    assert_eq!(there(&f, "memory/team.md").as_deref(), Some("- 安卓的问题 Rei 牵头。"));
+    assert!(there(&f, "docs/specs/.keep").is_some(), "a .keep is never deleted for not being here");
+    assert!(there(&f, "scheduled/bad.toml").is_none());
+    assert!(dir.join("scheduled/bad.toml").exists(), "refused: stays here");
+
+    // Nothing new: nothing to do, and the refused file isn't offered again.
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!(r, memory::Synced::default());
 }

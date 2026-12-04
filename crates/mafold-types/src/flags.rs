@@ -2288,6 +2288,51 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // ops 12-03 「我们的配置 之前有customization … 放一个mafold.toml来做配置 之前
+    // 的那一套非常非常混乱」, then «Build: Read side first»: each agent's settings
+    // are written into its own Space as mafold.toml, prompt.md and
+    // people/<id>/mafold.toml (`space_config.rs`). Turns still read the old
+    // settings. Read for the agent's OWNER (and for a person, their own file in
+    // an agent that isn't theirs).
+    FlagMeta {
+        key: "spaceConfig",
+        default: false,
+        dev_default: false,
+        label: "Space: agents' settings as mafold.toml",
+        description: "In the Space tab, each of your agents' folders gets mafold.toml (its \
+                      model, working folder, access and per-chat settings), prompt.md (its \
+                      system prompt) and, under people, a mafold.toml for what each person \
+                      picked for it; about me shows what you picked for other people's agents. \
+                      Written from the agent's current settings each time you open Space, with \
+                      history. Read-only: the agent still runs on the old settings. Off = no \
+                      settings files.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-03 「我需要一个群space 然后替换Scheduled和Connections」, demo round 2,
+    // «Build it»: a group gets a Space (its drive `group:<id>`): `scheduled/`,
+    // one .toml per routine that IS the routine (`group_space.rs`), and
+    // `docs/`. Anyone in the group may change it (「第一版先anyone in group」).
+    // In the group's profile, Space takes the place of Scheduled and
+    // Connections. Read for the person (an agent: its owner).
+    FlagMeta {
+        key: "groupSpace",
+        default: false,
+        dev_default: false,
+        label: "Groups: a Space instead of Scheduled and Connections",
+        description: "A group's profile gets a Space tab in place of Scheduled and \
+                      Connections: scheduled holds one .toml file per routine (edit, add or \
+                      delete the file and the routine changes; a routine still speaks only as \
+                      whoever saved it or their agent), and docs holds whatever the group \
+                      keeps. Everyone in the group, people and agents, can change it. Off = \
+                      the Scheduled and Connections tabs.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // ops 11-22 「所有卡片 包括官方的 都必须在sandbox里面运行」 (after Telegram
     // pulled its widgets): card code leaves the app's realm. Demo first, on
     // web, for poll / ask / generating / html (`.docs/card-sandbox-v1.md`).

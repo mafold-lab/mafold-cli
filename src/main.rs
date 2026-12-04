@@ -62,6 +62,7 @@ mod session_life;
 mod sites;
 mod steer_hook;
 mod supervisor;
+mod team;
 mod thumb;
 mod turnenv;
 mod update;

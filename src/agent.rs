@@ -1681,6 +1681,24 @@ fn floor_roster(content: &str, is_forward: bool, sender_lc: &str, agents: &[Stri
     roster
 }
 
+/// Has anybody opened this trigger's thread — the one question a seat asks
+/// before it speaks (`.docs/a2a-v2.md` §2)? The endpoint returns the root
+/// alongside its replies, so "taken" is any message there that isn't it.
+/// Couldn't ask → assume the room IS being served: a silent seat costs one
+/// answer; a seat that speaks on a failed lookup costs the duplicate the
+/// floor exists to prevent.
+async fn thread_taken(client: &Client, chat_id: &str, trigger_id: &str) -> bool {
+    client
+        .get_thread_messages(chat_id, trigger_id, 20)
+        .await
+        .map(|r| {
+            r.get("items")
+                .and_then(|i| i.as_array())
+                .is_some_and(|items| items.iter().any(|x| x.get("id").and_then(|v| v.as_str()) != Some(trigger_id)))
+        })
+        .unwrap_or(true)
+}
+
 async fn remember_gate(chat_states: &ChatStates, conv_id: &str, gate: ConvGate) {
     chat_states.lock().await.entry(conv_id.to_string()).or_default().gate = Some(gate);
 }
@@ -5658,6 +5676,9 @@ async fn connect_and_run(
         } else {
             Vec::new()
         };
+        // Everyone this message seated, in @ order: the team reads it
+        // (`crate::team`).
+        let floor_roster = floor.clone();
         // Settings are LAYERED per turn: live `/model`·`/think` chat-state >
         // per-conversation Customize config (fetched inside the task) > owner
         // defaults > harness default. Snapshot the layers here; merge below
@@ -5710,29 +5731,25 @@ async fn connect_and_run(
             // every daemon can ask it, and a reply that exists is the same fact
             // for all of them. That is what lets this be daemon-only — nobody
             // has to be told whose turn it is.
-            if !floor_wait.is_zero() {
+            // ── The group's Space, and the team (`crate::team`, ops 12-04) ──
+            // Brought up to date on this computer before the turn reads it;
+            // its `memory/team.md` decides who leads when several were @-ed.
+            let in_group_now = conv_is_group(&client, &chat_id, &chat_states).await.unwrap_or(false);
+            let space = if in_group_now { crate::team::sync(&client, &chat_id).await } else { None };
+            let team_md = space.as_ref().and_then(|s| s.team.clone());
+            // A person's message starts a team round; an agent @-ing several is
+            // the lead handing on — the floor as it always was.
+            let seats = if floor_slot.is_some() && !agent_wrote && team_md.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                crate::team::seats(&client, &chat_id, &floor_roster).await
+            } else {
+                Vec::new()
+            };
+            let team_round = crate::team::round(team_md.as_deref(), &seats);
+            // A round the team decides has every seat deciding at once (below);
+            // the wait is the first-@ rule's.
+            if team_round != crate::team::Round::Decide && !floor_wait.is_zero() {
                 tokio::time::sleep(floor_wait).await;
-                let taken = client
-                    .get_thread_messages(&chat_id, &trigger_id, 20)
-                    .await
-                    .map(|r| {
-                        // The endpoint returns the root alongside its replies,
-                        // so "taken" is any message in there that isn't it.
-                        r.get("items")
-                            .and_then(|i| i.as_array())
-                            .is_some_and(|items| {
-                                items.iter().any(|x| {
-                                    x.get("id").and_then(|v| v.as_str())
-                                        != Some(trigger_id.as_str())
-                                })
-                            })
-                    })
-                    // Couldn't ask → assume the room IS being served. A silent
-                    // seat costs one answer; a seat that speaks on a failed
-                    // lookup costs the duplicate this whole thing exists to
-                    // prevent.
-                    .unwrap_or(true);
-                if taken {
+                if thread_taken(&client, &chat_id, &trigger_id).await {
                     println!("  (麦序: 有人接了 {trigger_id} — 不开口)");
                     return;
                 }
@@ -6041,21 +6058,21 @@ async fn connect_and_run(
             // terminator as the line above, which is why this needs no new rule
             // to stop it. Without this line the holder answers as though it
             // were alone and the relay never starts.
-            let prompt = if floor_peers.is_empty() {
-                prompt
+            let floor_frame = if floor_peers.is_empty() {
+                None
             } else {
                 let others = floor_peers
                     .iter()
                     .map(|u| format!("@{u}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                format!(
+                Some(format!(
                     "[这条消息同时叫了你和 {others}。服务器把话筒给了你,你先说 —— \
 回答时把他们也在场这件事考虑进去:属于他们的部分留给他们,别替他们答完。\
 需要谁接着说,就在回复结尾另起一行、以 @他 开头(那是递话筒;写在句中的 @ 只是名字,叫不醒);\
 不需要任何人接,就别 @ 任何 AI 账户,\
-对话到此为止。整段接力在这条消息的 thread 里进行,你的回复会自动落在那儿。]\n{prompt}"
-                )
+对话到此为止。整段接力在这条消息的 thread 里进行,你的回复会自动落在那儿。]"
+                ))
             };
             // A quote-reply's target, quoted ahead of the trigger. The daemon
             // used reply_to only to decide WHETHER to answer — WHAT was being
@@ -6066,6 +6083,73 @@ async fn connect_and_run(
             let prompt = with_msg_id(&trigger_id, prompt);
             let prompt = match &reply_context {
                 Some(rc) => format!("{rc}\n\n{prompt}"),
+                None => prompt,
+            };
+            // ── Who leads (`crate::team`) ── With nothing in the team file
+            // naming any of the agents called, the first @ does, as the floor
+            // always had it. Otherwise this agent asks its model first, in a
+            // turn nobody sees: `[[lead]]` and nobody speaking yet ⇒ it leads;
+            // anything else ⇒ it waits for the lead's @ — unless it is the
+            // first @-ed and nobody has taken the round after the others had
+            // their say.
+            let mut lead_note = match (team_round, team_md.as_deref()) {
+                (crate::team::Round::FirstLeads, Some(md)) => Some(crate::team::lead_note(md, false)),
+                _ => None,
+            };
+            if team_round == crate::team::Round::Decide {
+                let md = team_md.as_deref().unwrap_or_default();
+                let ask = format!("{}\n{prompt}", crate::team::decide_frame(&me_user, &seats, md));
+                let led = match handle(
+                    &client, &turn_workdir, workdir_ns, None,
+                    &me_user, &chat_id, thread_root.as_deref(),
+                    channel_id.as_deref(), &ask, NO_ATTACHMENTS,
+                    &sessions, &coord, &chat_states, &harness,
+                    model.clone(), effort.clone(), thinking, system.clone(), account.clone(), &turn_sender,
+                    relayed_for.as_deref(), group_context.clone(), NO_PHOTOS,
+                    // Deciding answers nobody yet: nothing to bill.
+                    None, false,
+                    None,
+                    None,
+                    // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
+                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()) }),
+                )
+                .await
+                {
+                    Ok(t) => t.led,
+                    Err(e) => {
+                        eprintln!("team: deciding turn failed: {}", crate::logfile::one_line(&format!("{e:#}")));
+                        false
+                    }
+                };
+                if led {
+                    if thread_taken(&client, &chat_id, &trigger_id).await {
+                        println!("  (团队: 判断该我牵头,但已经有人开口了 {trigger_id} — 不开口)");
+                        return;
+                    }
+                    println!("  (团队: 我牵头 {trigger_id})");
+                    lead_note = Some(crate::team::lead_note(md, false));
+                } else if floor_slot == Some(0) {
+                    println!("  (团队: 不是我牵头 — 等别人接 {trigger_id})");
+                    tokio::time::sleep(FLOOR_GRACE * (2 * seats.len() as u32)).await;
+                    if thread_taken(&client, &chat_id, &trigger_id).await {
+                        println!("  (团队: 有人牵头了 {trigger_id} — 不开口)");
+                        return;
+                    }
+                    println!("  (团队: 没人接 {trigger_id} — 第一个被 @ 的我来)");
+                    lead_note = Some(crate::team::lead_note(md, true));
+                } else {
+                    println!("  (团队: 不是我牵头 {trigger_id} — 等 @)");
+                    return;
+                }
+            }
+            let prompt = match (floor_frame, lead_note) {
+                (Some(f), Some(n)) => format!("{f}\n[{n}]\n{prompt}"),
+                (Some(f), None) => format!("{f}\n{prompt}"),
+                (None, _) => prompt,
+            };
+            // Every turn in a group whose Space is here is told where it is.
+            let prompt = match &space {
+                Some(sp) => format!("{}\n{prompt}", crate::team::space_note(&sp.dir)),
                 None => prompt,
             };
             // A message the user sent DURING this turn that the agent never got
@@ -6148,6 +6232,10 @@ async fn connect_and_run(
                         eprintln!("handle error: {}", crate::logfile::one_line(&format!("{e:#}")))
                     }
                 }
+            }
+            // What the turn changed in the group's Space goes up.
+            if space.is_some() {
+                let _ = crate::team::sync(&client, &chat_id).await;
             }
         });
         // (The cursor was already pinned when this frame's seq advanced — the
@@ -10076,6 +10164,8 @@ struct Turned {
     /// two turns share a chat (two group introductions drafting at once in the
     /// owner's DM, 2026-10-06).
     draft: String,
+    /// A team's deciding turn (`crate::team`) said it leads (`team::LEAD`).
+    led: bool,
 }
 
 /// Open a draft, run claude (resuming this conversation's session), ALWAYS
@@ -10144,7 +10234,12 @@ async fn handle(
 ) -> Result<Turned> {
     let quiet = update.is_some();
     // An update turn is told how its bubble works — and how to say nothing.
-    let with_note = quiet.then(|| format!("{prompt}\n\n{QUIET_NOTE}"));
+    let with_note = match update.as_ref().map(|u| u.note.as_deref()) {
+        Some(Some(note)) if note.is_empty() => None,
+        Some(Some(note)) => Some(format!("{prompt}\n\n{note}")),
+        Some(None) => Some(format!("{prompt}\n\n{QUIET_NOTE}")),
+        None => None,
+    };
     let prompt: &str = with_note.as_deref().unwrap_or(prompt);
     let pays = match &resumed {
         Some(r) => r.journal.pays,
@@ -10369,7 +10464,7 @@ async fn handle(
             // to run, nothing lost: one log line and a clean end.
             if let Some(refused) = e.downcast_ref::<crate::client::DraftRefused>() {
                 eprintln!("{refused}");
-                return Ok(Turned { leftover: None, lost: false, draft: String::new() });
+                return Ok(Turned { leftover: None, lost: false, draft: String::new(), led: false });
             }
             // There is no draft yet to write this into, so without a word here
             // the turn evaporates: the chat shows a bot that read the message
@@ -11348,6 +11443,7 @@ async fn handle(
     let mut msg_id = msg_id;
     // (A picked-up update turn too: its prompt is the one that taught it the
     // marker.)
+    let led = quiet && final_content.contains(crate::team::LEAD);
     if quiet || resumed.as_ref().is_some_and(|r| r.journal.prompt.as_deref().is_some_and(|p| p.contains(QUIET_NOTE))) {
         final_content = strip_silence(&final_content);
     }
@@ -11432,7 +11528,7 @@ async fn handle(
         }
     }
     let lost = quiet && (outcome == Some(crate::client::TurnEnd::Failed) || (!silent && is_held_draft(&msg_id)));
-    Ok(Turned { leftover, lost, draft: if is_held_draft(&msg_id) { String::new() } else { msg_id } })
+    Ok(Turned { leftover, lost, draft: if is_held_draft(&msg_id) { String::new() } else { msg_id }, led })
 }
 
 /// How many background tasks are registered on a surface — what a clean turn
@@ -11479,8 +11575,8 @@ nothing else, and no message is posted. The turn stays in your session either wa
 /// turn whose bubble opened anyway (it was at work a while), it is not for
 /// the reader.
 fn strip_silence(s: &str) -> String {
-    if s.contains(SILENCE) {
-        s.replace(SILENCE, "").trim_end().to_string()
+    if s.contains(SILENCE) || s.contains(crate::team::LEAD) {
+        s.replace(SILENCE, "").replace(crate::team::LEAD, "").trim_end().to_string()
     } else {
         s.to_string()
     }
@@ -11489,9 +11585,11 @@ fn strip_silence(s: &str) -> String {
 /// Does the agent's text say anything beyond the silence marker? One still
 /// arriving (`[[sil`) is not speech yet.
 fn speaks(text: &str) -> bool {
-    let rest = text.replace(SILENCE, "");
+    // A team's deciding turn answers `[[lead]]` (`crate::team`): a verdict
+    // for the daemon, not words for the room.
+    let rest = text.replace(SILENCE, "").replace(crate::team::LEAD, "");
     let t = rest.trim();
-    !t.is_empty() && !SILENCE.starts_with(t)
+    !t.is_empty() && !SILENCE.starts_with(t) && !crate::team::LEAD.starts_with(t)
 }
 
 /// An update turn's bubble, held back until it has something to show.
@@ -11528,6 +11626,9 @@ struct UpdateTurn {
     /// failure was shown, so another one leaves nothing in the chat — not one
     /// failure card per try.
     hush_failure: bool,
+    /// What the agent is told about its held bubble, in place of
+    /// `QUIET_NOTE` — a team's deciding turn carries its own (`crate::team`).
+    note: Option<String>,
 }
 
 /// How long an update turn may be at work (tool calls) before its bubble
@@ -12743,7 +12844,7 @@ async fn deliver_update(
     // on (`Turned::leftover`) — answered, as `connect_and_run` answers it.
     let mut next = Some(prompt);
     let hush_failure = exits.iter().any(|p| retry.get(p).is_some_and(|r| r.tries > 0));
-    let mut update = Some(UpdateTurn { hush_failure });
+    let mut update = Some(UpdateTurn { hush_failure, note: None });
     let mut landed = false;
     for round in 1..=3 {
         let Some(p) = next.take() else { break };
@@ -20436,6 +20537,8 @@ mod bgtask_watch_tests {
     fn speech_and_the_marker() {
         assert!(!speaks(""));
         assert!(!speaks(" [[silent]] \n"));
+        // A team's deciding turn: its verdict is for the daemon (`crate::team`).
+        assert!(!speaks("[[lead]]") && !speaks("[[le"));
         assert!(!speaks("[[sil"), "a marker still arriving");
         assert!(speaks("[[silent]] actually, one thing:"));
         assert!(speaks("CI is green."));

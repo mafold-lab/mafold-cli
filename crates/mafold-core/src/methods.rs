@@ -62,6 +62,7 @@ pub static KNOWN_METHODS: &[&str] = &[
     "adminPremiumReopen",
     "adminSearchAccounts",
     "adminSetVerified",
+    "adminSpaceConfigCheck",
     "adminSpaceMemoryPlan",
     "adminTeam",
     "agentsKept",

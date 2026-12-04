@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const STATE: &str = ".mafold-memory.json";
+const GROUP_STATE: &str = ".mafold-space.json";
 /// Changes per commit — one upload batch is committed before the next starts,
 /// so a first sync of a big folder that stops half way keeps what it did.
 const BATCH: usize = 200;
@@ -73,6 +74,18 @@ pub struct MemorySync {
     api: Arc<dyn DriveApi>,
     state_path: PathBuf,
     state: tokio::sync::Mutex<State>,
+    scope: Scope,
+}
+
+/// Which drive a sync keeps, and how much of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// The agent's own drive: its `memory/`, while its owner keeps it on.
+    Memory,
+    /// A group's whole Space (ops 12-04, agent team; `crate::team`), the same
+    /// way: anyone in the group may change it, so there is no switch — the
+    /// server answering at all is the agent being let in.
+    Group,
 }
 
 /// What one round did, for the log line and the tests.
@@ -134,7 +147,39 @@ impl MemorySync {
     pub fn open(api: Arc<dyn DriveApi>, mirror_root: &Path) -> Self {
         let state_path = mirror_root.join(STATE);
         let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { api, state_path, state: tokio::sync::Mutex::new(state) }
+        Self { api, state_path, state: tokio::sync::Mutex::new(state), scope: Scope::Memory }
+    }
+
+    /// A group's Space, mirrored whole at `dir` (`crate::team`). The state
+    /// file sits in the folder itself: a dotfile, which the walk never takes
+    /// for a file of the group's.
+    pub fn open_group(api: Arc<dyn DriveApi>, dir: &Path) -> Self {
+        let state_path = dir.join(GROUP_STATE);
+        let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { api, state_path, state: tokio::sync::Mutex::new(state), scope: Scope::Group }
+    }
+
+    /// One round over a group's Space: what changed here goes up, what
+    /// changed there comes down. A file the server refuses (a routine that
+    /// doesn't read) stays here, named in the log, until it changes.
+    pub async fn sync_group(&self, dir: &Path) -> Result<Synced> {
+        let mut s = self.state.lock().await;
+        let mut out = Synced::default();
+        self.read_remote(&mut s).await?;
+        let steps = self.plan(&s, dir, "");
+        self.run(&mut s, steps, &mut out).await?;
+        self.save(&s)?;
+        if out.any() {
+            println!(
+                "☁ group Space: {} up, {} down, {} deleted here, {} deleted in Space{}",
+                out.up,
+                out.down,
+                out.deleted_here,
+                out.deleted_there,
+                if out.kept_here > 0 { format!(", {} kept on this computer", out.kept_here) } else { String::new() }
+            );
+        }
+        Ok(out)
     }
 
     fn save(&self, s: &State) -> Result<()> {
@@ -149,7 +194,7 @@ impl MemorySync {
             s.remote.clear();
         }
         for e in &l.entries {
-            if wire::area(&e.path) != Some(wire::AREA_MEMORY) {
+            if self.scope == Scope::Memory && wire::area(&e.path) != Some(wire::AREA_MEMORY) {
                 continue;
             }
             match &e.sha {
@@ -165,7 +210,7 @@ impl MemorySync {
             s.remote.remove(p);
         }
         s.rev = l.rev;
-        Ok(l.memory_sync)
+        Ok(self.scope == Scope::Group || l.memory_sync)
     }
 
     /// One round over every memory folder this agent keeps.
@@ -201,7 +246,7 @@ impl MemorySync {
                     n
                 }
             };
-            let steps = self.plan(&s, &dir, &name);
+            let steps = self.plan(&s, &dir, &format!("{}/{name}/", wire::AREA_MEMORY));
             self.run(&mut s, steps, &mut out).await?;
         }
         self.save(&s)?;
@@ -219,8 +264,7 @@ impl MemorySync {
     }
 
     /// Decide, file by file, without touching anything.
-    fn plan(&self, s: &State, dir: &Path, name: &str) -> Vec<Step> {
-        let prefix = format!("{}/{name}/", wire::AREA_MEMORY);
+    fn plan(&self, s: &State, dir: &Path, prefix: &str) -> Vec<Step> {
         let mut local: BTreeMap<String, Local> = BTreeMap::new();
         for f in walk(dir) {
             let Ok(rel) = f.strip_prefix(dir) else { continue };
@@ -248,10 +292,13 @@ impl MemorySync {
             }
             p
         };
+        // A dotfile in the drive (a group folder's `.keep`) is never brought
+        // here — and so must not read as "deleted here" either.
+        let shown = |p: &&String| p.starts_with(prefix) && !p.split('/').any(|seg| seg.starts_with('.'));
         let paths: BTreeSet<&String> = local
             .keys()
-            .chain(s.remote.keys().filter(|p| p.starts_with(&prefix)))
-            .chain(s.known.keys().filter(|p| p.starts_with(&prefix)))
+            .chain(s.remote.keys().filter(shown))
+            .chain(s.known.keys().filter(shown))
             .collect();
         let mut steps = Vec::new();
         for path in paths {
@@ -351,7 +398,11 @@ impl MemorySync {
                 }
             }
         }
-        for batch in changes.chunks(BATCH) {
+        // A group's routines are read when they land, and one that doesn't
+        // read refuses its whole commit: one file a commit there, so it holds
+        // up only itself.
+        let batch_size = if self.scope == Scope::Group { 1 } else { BATCH };
+        for batch in changes.chunks(batch_size) {
             self.push_batch(s, batch, out).await?;
         }
         Ok(())
@@ -389,7 +440,22 @@ impl MemorySync {
         if ready.is_empty() {
             return Ok(());
         }
-        let r = self.api.commit(ready.iter().map(|(c, _)| c.clone()).collect()).await?;
+        let r = match self.api.commit(ready.iter().map(|(c, _)| c.clone()).collect()).await {
+            Ok(r) => r,
+            // The server read the file and said no (`scheduled/x.toml:
+            // \`message\` is missing`): it stays here as it is.
+            Err(e) if self.scope == Scope::Group => {
+                eprintln!("group Space: {} not taken — {}", ready.iter().map(|(c, _)| c.path.as_str()).collect::<Vec<_>>().join(", "), crate::logfile::one_line(&format!("{e:#}")));
+                for (c, _) in &ready {
+                    if let Some(sha) = &c.sha {
+                        s.refused.insert(c.path.clone(), sha.clone());
+                        out.kept_here += 1;
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         if !r.applied {
             // Someone changed one of these meanwhile: the next round re-reads
             // and decides again with what is there now.

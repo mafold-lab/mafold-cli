@@ -1323,8 +1323,8 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         id: "apple-developer",
         display: "Apple Developer",
         blurb: "App Store Connect: builds, TestFlight, App Review, listings and agreements",
-        // Our own neutral mark (a developer glyph), not Apple's logo.
-        badge: "appledev",
+        // Apple's own mark (ops 12-02: 「apple logo … 找一下合适的icon」).
+        badge: "apple",
         kind: ProviderKind::SignIn,
         fields: APPLE_SIGN_IN,
         import_path: None,
@@ -1453,8 +1453,9 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         id: "mcp",
         display: "MCP server",
         blurb: "Any MCP server you can reach — vendors we haven't added yet",
-        // No vendor, so no vendor mark — the same placeholder `computer` wears.
-        badge: "",
+        // No vendor, so the protocol's own mark (ops 12-02). A server you add
+        // still wears its own letter: a named host has no mark of its row's.
+        badge: "mcp",
         kind: ProviderKind::ApiKey,
         fields: MCP_SELF_DESCRIBED,
         import_path: None,

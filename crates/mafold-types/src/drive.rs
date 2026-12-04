@@ -37,6 +37,22 @@ pub const AREA_MEMORY: &str = "memory";
 pub const AREAS: &[&str] = &[AREA_SKILLS, AREA_ME, AREA_PROJECTS, AREA_MEMORY];
 /// The areas a person writes in from the Space tab.
 pub const PERSON_AREAS: &[&str] = &[AREA_ME, AREA_PROJECTS];
+/// A group's Space (ops 12-03 「我需要一个群space 然后替换Scheduled和Connections」,
+/// flag `groupSpace`): its routines, one `.toml` each, and whatever files the
+/// group keeps. Only in a group's drive, and a group's drive holds nothing
+/// else. Not in [`AREAS`]: a computer's mirror of an account's drive never
+/// has them.
+pub const AREA_SCHEDULED: &str = "scheduled";
+pub const AREA_DOCS: &str = "docs";
+/// A group's `memory/` (ops 12-04, agent team): what the team keeps about
+/// working together. [`TEAM_FILE`] is the one file read for it — when one
+/// message @-s several agents, each reads it to decide who leads
+/// (`.docs/agent-team-v1.md`). Anyone in the group writes it, people and agents.
+pub const GROUP_AREAS: &[&str] = &[AREA_SCHEDULED, AREA_DOCS, AREA_MEMORY];
+/// The group areas no account's drive has (`memory/` is an agent's too).
+pub const GROUP_ONLY_AREAS: &[&str] = &[AREA_SCHEDULED, AREA_DOCS];
+/// How a group's team works, in its own words (`memory/team.md`).
+pub const TEAM_FILE: &str = "memory/team.md";
 /// An empty file that keeps an otherwise empty folder in a drive, which
 /// holds files, not folders. The Space tab doesn't show it.
 pub const FOLDER_KEEP: &str = ".keep";
@@ -78,7 +94,7 @@ impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PathError::Empty => write!(f, "the path is empty"),
-            PathError::Area => write!(f, "a drive path must be a file inside skills/, me/, projects/ or memory/"),
+            PathError::Area => write!(f, "a drive path must be a file inside skills/, me/, projects/ or memory/ (a group's: scheduled/ or docs/)"),
             PathError::TooLong => write!(f, "the path is longer than {MAX_PATH_UNITS} characters"),
             PathError::TooDeep => write!(f, "the path is nested deeper than {MAX_SEGMENTS} folders"),
             PathError::Segment(s) => write!(f, "`{s}` is not a usable file or folder name"),
@@ -115,7 +131,7 @@ pub fn validate_path(path: &str) -> Result<(), PathError> {
     if segs.len() > MAX_SEGMENTS {
         return Err(PathError::TooDeep);
     }
-    if segs.len() < 2 || !AREAS.contains(&segs[0]) {
+    if segs.len() < 2 || !(AREAS.contains(&segs[0]) || GROUP_AREAS.contains(&segs[0])) {
         return Err(PathError::Area);
     }
     for s in &segs {
@@ -144,7 +160,7 @@ pub fn fold_key(path: &str) -> String {
 
 /// Which area a (valid) path is in.
 pub fn area(path: &str) -> Option<&str> {
-    path.split('/').next().filter(|a| AREAS.contains(a))
+    path.split('/').next().filter(|a| AREAS.contains(a) || GROUP_AREAS.contains(a))
 }
 
 fn forbidden(c: char) -> bool {
