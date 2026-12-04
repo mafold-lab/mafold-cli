@@ -50,6 +50,12 @@ pub struct TurnEnv {
     /// flags of its own; off, it detaches exactly as it always did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bg_events: bool,
+    /// The `quietTurns` flag as the daemon read it for this turn: `mafold
+    /// send` holds a turn to [`mafold_core::mafold_types::brain::QUIET_SENDS`]
+    /// short messages to the chat it answers (`crate::doing`). The child holds
+    /// no flags of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// The stable path for one connection. Named by the connection, not the turn —
@@ -112,6 +118,16 @@ pub fn bg_events() -> bool {
     }
 }
 
+/// Is this turn held to a few short messages ([`TurnEnv::quiet`])? The file
+/// when there is one; else what the child was spawned with
+/// (`MAFOLD_QUIET_TURNS`).
+pub fn quiet() -> bool {
+    match load() {
+        Some(t) => t.quiet,
+        None => std::env::var("MAFOLD_QUIET_TURNS").is_ok_and(|v| v == "1"),
+    }
+}
+
 /// The plugins this turn may use skills from (`crate::drive::skill_gate`).
 /// File only: a process's env names the turn that SPAWNED it, and holding one
 /// turn to another's rule is exactly the mistake this must not make.
@@ -138,6 +154,7 @@ mod tests {
                 surface: "c1".into(),
                 skill_plugins: Some(vec!["tea-bot".into(), "mafold".into()]),
                 bg_events: true,
+                quiet: false,
             },
         );
         std::env::set_var("MAFOLD_TURN", &p);

@@ -194,12 +194,32 @@ pub fn generating_tag_awaiting(
     shells: u64,
     awaiting: Option<&str>,
 ) -> String {
-    let awaiting = match awaiting.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(who) => format!(" awaiting=\"{}\"", attr_esc(who)),
+    generating_tag_doing(started_ms, beat, beat_at_ms, tokens, shells, awaiting, None)
+}
+
+/// [`generating_tag_awaiting`] with the agent's own line (ops 12-04, flag
+/// `quietTurns`):
+///
+///   * `doing` what the agent says it is doing (`mafold doing`), drawn in the
+///             place of the card's word. Only the agent knows; the daemon
+///             carries it, already cut to length.
+pub fn generating_tag_doing(
+    started_ms: u64,
+    beat: u64,
+    beat_at_ms: u64,
+    tokens: u64,
+    shells: u64,
+    awaiting: Option<&str>,
+    doing: Option<&str>,
+) -> String {
+    let attr = |k: &str, v: Option<&str>| match v.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!(" {k}=\"{}\"", attr_esc(v)),
         None => String::new(),
     };
+    let awaiting = attr("awaiting", awaiting);
+    let doing = attr("doing", doing);
     format!(
-        "\n{{% mafold/generating started={started_ms} beat={beat} beatAt={beat_at_ms} tokens={tokens} shells={shells}{awaiting} /%}}\n"
+        "\n{{% mafold/generating started={started_ms} beat={beat} beatAt={beat_at_ms} tokens={tokens} shells={shells}{awaiting}{doing} /%}}\n"
     )
 }
 
@@ -2230,7 +2250,7 @@ mod run_groups_tests {
 #[cfg(test)]
 mod generating_tests {
     use super::{
-        brain_card, generating_tag, generating_tag_awaiting, generating_tag_plain, strip_trailing_generating, trailing_generating,
+        brain_card, generating_tag, generating_tag_awaiting, generating_tag_doing, generating_tag_plain, strip_trailing_generating, trailing_generating,
         with_generating,
     };
 
@@ -2301,6 +2321,15 @@ mod generating_tests {
         assert!(tag.trim_end().ends_with("/%}"), "still self-closing: {tag}");
         // Nobody to wait on ⇒ the tag the api's brains already emit, unchanged.
         assert_eq!(generating_tag_awaiting(1, 2, 3, 4, 0, None), generating_tag(1, 2, 3, 4, 0));
+    }
+
+    /// What the agent says it is doing rides the tag in the word's place; a
+    /// quote in it can't close the attribute.
+    #[test]
+    fn the_agents_line_rides_the_tag() {
+        let tag = generating_tag_doing(1, 2, 3, 4, 0, None, Some("在合并 \"#2102\""));
+        assert!(tag.contains(" doing=\"在合并 '#2102'\" "), "{tag}");
+        assert_eq!(generating_tag_doing(1, 2, 3, 4, 0, None, Some("  ")), generating_tag(1, 2, 3, 4, 0));
     }
 
     /// The props are the card's only evidence. A tag missing `beat` makes the

@@ -2311,6 +2311,45 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[],
         server: ClosedWithoutRecord,
     },
+    // ops 12-04 「现在的回复 字都非常非常非常长 … 多使用我们的card来做有层次并且非常
+    // 简洁的内容」: the owner's agents' final replies ran a median ~900 characters
+    // of prose and 8 in 10 also carried a card. `mafold/fold` is offered with
+    // notes that say how to write a reply: the conclusion in at most three
+    // lines, the rest folded into its rows.
+    FlagMeta {
+        key: "foldReplies",
+        default: false,
+        dev_default: false,
+        label: "Short replies with folded detail",
+        description: "Agents are offered mafold/fold, whose notes tell them to write the \
+                      conclusion in at most three lines and fold the rest (evidence, steps, \
+                      numbers) into rows a reader taps open. Off = the card isn't offered and \
+                      replies are written as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-04 「额外回复的能力对于目前的你来说 过于嘈杂了 … 最长的情况 也是: 3-4条
+    // 最多两行(手机宽度)的额外回复 … 结合generating卡片 … 比如: 正在merge当前pr
+    // ..... 需要控制字数」, picked «3 条 40 字». Read by the daemon as the bot,
+    // like `brainCard`.
+    FlagMeta {
+        key: "quietTurns",
+        default: false,
+        dev_default: false,
+        label: "Agents: say what they're doing on the working card",
+        description: "While an agent works, it writes what it is doing on the generating card's \
+                      line with `mafold doing` (at most 20 characters, the last one replaces the \
+                      one before), instead of sending a message for each step. Messages in the \
+                      middle of a turn are kept for a changed plan, a finding or a question: at \
+                      most 3 a turn to the chat it is answering, each at most 40 characters (two \
+                      lines on a phone); `mafold send` refuses the rest. Off = no line, no limit.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
+    },
     // ops 12-03 「我需要一个群space 然后替换Scheduled和Connections」, demo round 2,
     // «Build it»: a group gets a Space (its drive `group:<id>`): `scheduled/`,
     // one .toml per routine that IS the routine (`group_space.rs`), and

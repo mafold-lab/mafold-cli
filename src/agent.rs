@@ -5019,6 +5019,18 @@ async fn connect_and_run(
         // evaluated for this bot. The next turn's prompt reads them.
         if method == "events.flagsChanged" {
             crate::flags::ingest(&env["params"]);
+            // Which cards are on offer is the server's call per flag
+            // (`listCards` → `offered`), so the menu changes with them. It was
+            // fetched only on connect: ops 12-04, `foldReplies` switched on
+            // right after the api@ restart this daemon had just reconnected
+            // through, and `mafold/fold` never reached a prompt until the next
+            // drop. A failed fetch keeps what we hold, as on connect.
+            let client = client.clone();
+            tokio::spawn(async move {
+                if let Some((ids, menu)) = available_cards(&client).await {
+                    crate::cardtags::set_registry(&ids, &menu);
+                }
+            });
             continue;
         }
         if method == "events.driveChanged" {
@@ -5170,7 +5182,7 @@ async fn connect_and_run(
                 println!("← added to {chat_id} → drafting an introduction for the owner to review");
                 let arrived_at_creation = kind == "group_created";
                 let (client, workdir, me) = (client.clone(), workdir.to_string(), my_username.to_string());
-                let (harness, card_tags) = (harness.clone(), card_tags.clone());
+                let (harness, card_tags) = (harness.clone(), crate::cardtags::held_menu());
                 let (sessions, workdirs) = (sessions.clone(), workdirs.clone());
                 let (coord, chat_states, owner) = (coord.clone(), chat_states.clone(), owner.clone());
                 let live = intros_live.clone();
@@ -5437,7 +5449,7 @@ async fn connect_and_run(
                     Greeting::Off | Greeting::Default => None,
                 };
                 let (client2, workdir2, me) = (client.clone(), workdir.to_string(), my_username.to_string());
-                let (harness2, card_tags2) = (harness.clone(), card_tags.clone());
+                let (harness2, card_tags2) = (harness.clone(), crate::cardtags::held_menu());
                 let (sessions2, workdirs2) = (sessions.clone(), workdirs.clone());
                 let (coord2, chat_states2, owner2) = (coord.clone(), chat_states.clone(), owner.clone());
                 let pending2 = pending_reviews.clone();
@@ -5690,7 +5702,9 @@ async fn connect_and_run(
             (st.and_then(|s| s.model.clone()), st.and_then(|s| s.thinking), st.and_then(|s| s.account.clone()))
         };
         // mafold awareness for this turn: identity + peer + embeddable cards.
-        let preamble = mafold_preamble(my_username, &m.sender.username, &card_tags);
+        // The HELD menu, not the one this connection started with: a flag
+        // switched on since (`events.flagsChanged` below) re-fetches it.
+        let preamble = mafold_preamble(my_username, &m.sender.username, &crate::cardtags::held_menu());
         // Here, before the spawn: the next frame is not read until this line
         // has run, so its task is guaranteed to see this one (`Arrival`).
         let arrived = arrive(
@@ -9011,15 +9025,21 @@ chat, not a side channel: the humans here read every turn and can cut in at any 
     // at a set height, and the agent talks to the room in messages of its own
     // while it works. The card is drawn whatever the agent does; this is what
     // tells it that its narration is in the card and its messages are not.
-    s.push_str(&brain_line(crate::flags::enabled(brain::FLAG)));
+    s.push_str(&brain_line(crate::flags::enabled(brain::FLAG), crate::flags::enabled(brain::QUIET_FLAG)));
     s
 }
 
 /// The WHILE YOU WORK paragraph (`mafold_types::brain`), where the brain card
 /// is on for this bot — an agent told its narration lands in a card it
-/// doesn't have would stop answering in its reply.
-fn brain_line(on: bool) -> String {
-    if on { format!("\n\n{}", brain::advice(true)) } else { String::new() }
+/// doesn't have would stop answering in its reply. `quiet` (ops 12-04, flag
+/// `quietTurns`): what it is doing goes on the working card's line, and its
+/// messages mid-turn are capped — said on its own where the brain card is off.
+fn brain_line(on: bool, quiet: bool) -> String {
+    match (on, quiet) {
+        (true, _) => format!("\n\n{}", brain::advice(true, quiet)),
+        (false, true) => format!("\n\nWHILE YOU WORK: {}", brain::doing_advice()),
+        (false, false) => String::new(),
+    }
 }
 
 /// The MAIL paragraph for a turn (flag `mailbox`, evaluated as this bot — its
@@ -13449,17 +13469,27 @@ async fn render_loop(
             hb.bump(mafold_transcript::stats::now_ms())
         };
     }
+    // What the agent says it is doing (flag `quietTurns`, `crate::doing`):
+    // `mafold doing` files it under the draft the child was handed — this
+    // one — and it rides the card as `doing=` in the word's place. A turn
+    // starts with none, and with no messages counted.
+    let quiet_turns = crate::flags::enabled(brain::QUIET_FLAG);
+    let doing_draft = msg_id.clone();
+    if quiet_turns {
+        crate::doing::reset(&doing_draft);
+    }
     macro_rules! generating_tag {
         () => {
             // Built by the shared renderer, so the api's server-side brains
             // emit a byte-identical indicator.
-            mafold_transcript::render::generating_tag_awaiting(
+            mafold_transcript::render::generating_tag_doing(
                 started_ms,
                 hb.beat,
                 hb.at_ms,
                 tokens_real.unwrap_or(chars / 4),
                 shells,
                 awaiting.as_deref(),
+                if quiet_turns { crate::doing::read(&doing_draft) } else { None }.as_deref(),
             )
         };
     }
@@ -20664,9 +20694,11 @@ mod bgtask_watch_tests {
 
     #[test]
     fn the_while_you_work_paragraph_is_there_only_with_the_card() {
-        assert!(brain_line(false).is_empty());
-        assert!(brain_line(true).contains("WHILE YOU WORK:"), "{}", brain_line(true));
-        assert!(brain_line(true).contains("`mafold send <chat>"));
+        assert!(brain_line(false, false).is_empty());
+        assert!(brain_line(true, false).contains("WHILE YOU WORK:"), "{}", brain_line(true, false));
+        assert!(brain_line(true, false).contains("`mafold send <chat>"));
+        assert!(brain_line(true, true).contains("mafold doing"));
+        assert!(brain_line(false, true).starts_with("\n\nWHILE YOU WORK: "), "{}", brain_line(false, true));
         let preamble = mafold_preamble("ops:claude", "ops", &[]);
         assert_eq!(preamble.contains("WHILE YOU WORK:"), crate::flags::enabled(brain::FLAG), "{preamble}");
     }

@@ -230,6 +230,7 @@ impl Harness for ClaudeCode {
             surface: surface.clone(),
             skill_plugins,
             bg_events: crate::bgtasks::events_on(),
+            quiet: crate::flags::enabled(mafold_core::mafold_types::brain::QUIET_FLAG),
         };
         crate::turnenv::write(&crate::turnenv::path_for(&conn.id), &tenv);
         // An OLDER `mafold` on the agent's $PATH still reads `MAFOLD_DRAFT` from
@@ -1423,6 +1424,7 @@ fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Built {
         // …and how it watches them (`turnenv::bg_events` — a reused
         // connection's turn file says it per turn).
         cmd.env("MAFOLD_BGTASK_EVENTS", if crate::bgtasks::events_on() { "1" } else { "" });
+        cmd.env("MAFOLD_QUIET_TURNS", if crate::flags::enabled(mafold_core::mafold_types::brain::QUIET_FLAG) { "1" } else { "" });
         // Name this process in the machine's session registry
         // (`~/.claude/sessions/<pid>.json`), which is the address book every
         // other local claude session sees. Without it the name is auto-derived

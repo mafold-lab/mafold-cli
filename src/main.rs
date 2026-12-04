@@ -32,6 +32,7 @@ mod daemon;
 #[cfg(debug_assertions)]
 mod dev_wallet_turn;
 mod diagnose;
+mod doing;
 mod discover;
 mod drafts;
 mod drive;
@@ -293,6 +294,14 @@ enum Cmd {
         /// stdin. Options go before it: from its first word on, everything is
         /// the text.
         #[arg(trailing_var_arg = true, required_unless_present_any = ["file", "attach"])]
+        text: Vec<String>,
+    },
+    /// Inside your turn: say what you are doing on the working card's line
+    /// (at most 20 Chinese characters / 40 letters; each one replaces the one
+    /// before). No message is sent.
+    Doing {
+        /// What you are doing, e.g. 在合并 #2102.
+        #[arg(trailing_var_arg = true, required = true)]
         text: Vec<String>,
     },
     /// React to a message with an emoji (`--remove` takes it back).
@@ -1105,6 +1114,7 @@ async fn main() -> Result<()> {
             )
             .await?
         }
+        Cmd::Doing { text } => doing::set(&text.join(" "))?,
         Cmd::React { message, emoji, remove } => {
             react(&Client::new(cli.base, token?), &message, &emoji, remove).await?
         }
@@ -1890,6 +1900,7 @@ async fn send(
             anyhow::bail!("没发出去 —— 先看上面的新消息");
         }
     }
+    doing::gate_send(&chat_id, text)?;
     if env_flag("MAFOLD_SEND_PACE") {
         pace_typing(client, &chat_id, channel_id.as_deref(), text).await;
     }
@@ -1897,6 +1908,7 @@ async fn send(
     let mut dest = Dest::chat(&chat_id).channel(channel_id.as_deref()).thread(thread.as_deref());
     dest.reply_to_message_id = reply;
     let sent = client.send_message(dest, text, &attachments, out.client_id).await?;
+    doing::sent(&chat_id);
     let mut entry = serde_json::json!({
         "kind": "send",
         "chat_id": chat_id,
