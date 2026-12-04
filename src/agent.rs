@@ -11453,7 +11453,7 @@ async fn handle(
     let mut msg_id = msg_id;
     // (A picked-up update turn too: its prompt is the one that taught it the
     // marker.)
-    let led = quiet && final_content.contains(crate::team::LEAD);
+    let led = quiet && says_lead(&final_content);
     if quiet || resumed.as_ref().is_some_and(|r| r.journal.prompt.as_deref().is_some_and(|p| p.contains(QUIET_NOTE))) {
         final_content = strip_silence(&final_content);
     }
@@ -11590,6 +11590,16 @@ fn strip_silence(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Did a deciding turn answer `[[lead]]` (`crate::team`)? Only its answer
+/// counts, not its thinking: a model weighing "reply only `[[silent]]` or
+/// `[[lead]]`" names both, and its thinking card is part of `final_content`
+/// (12-04, #who-leads: scribe answered `[[silent]]` and took the lead with
+/// analyst). An answer naming both says nothing either way.
+fn says_lead(final_content: &str) -> bool {
+    let answer = mafold_transcript::render::strip_transcript_cards(final_content);
+    answer.contains(crate::team::LEAD) && !answer.contains(SILENCE)
 }
 
 /// Does the agent's text say anything beyond the silence marker? One still
@@ -20557,6 +20567,16 @@ mod bgtask_watch_tests {
         assert!(speaks("CI is green."));
         assert_eq!(strip_silence("done.\n\n[[silent]]"), "done.");
         assert!(QUIET_NOTE.contains(SILENCE));
+    }
+
+    #[test]
+    fn a_deciding_turn_leads_by_its_answer_not_its_thinking() {
+        let thought = "{% mafold/thinking %}\nThe message asks me to reply only with [[silent]] or [[lead]]. Analyst leads.\n{% /mafold/thinking %}\n\n";
+        assert!(!says_lead(&format!("{thought}[[silent]]")));
+        assert!(says_lead(&format!("{thought}[[lead]]")));
+        assert!(says_lead("[[lead]]"));
+        assert!(!says_lead("[[lead]] or [[silent]]"));
+        assert!(!says_lead(""));
     }
 
     fn turn_on(thread: Option<&str>, events: tokio::sync::mpsc::UnboundedSender<AgentEvent>) -> TurnHandle {
