@@ -287,12 +287,14 @@ impl Pays {
 }
 
 /// May this turn start a reply on what the owner pays with? Only a message the
-/// owner sent: not a guest's, not someone else's relayed by a bot (the owner's
-/// own bots included — whose words they carry is theirs to say, and the api
-/// checks the trigger's sender, not the chain), and not a turn nobody's
+/// owner sent, or one of the owner's own agents passing on a chain only the
+/// owner started (`relayed_for`: the lead of a team round the owner's message
+/// opened, @-ing the next — ops 12-04; the api holds the chain to that,
+/// `Store::started_by`): not a guest's, not someone else's relayed by a bot,
+/// not another owner's agent carrying the owner's words, and not a turn nobody's
 /// message started (an introduction, a background-task update, words queued
 /// behind a running reply whose message wasn't recorded — [`Queued`]) — the
-/// api hands over a key only for a draft whose trigger the owner sent. `Err`
+/// api hands over a key only for a draft whose trigger the owner started. `Err`
 /// is the refusal, worded for the error card.
 pub fn gate(pays: Pays, owner: Option<&str>, sender: &str, relayed_for: Option<&str>, triggered: bool) -> Result<(), String> {
     let norm = crate::agent::norm_user;
@@ -304,7 +306,9 @@ pub fn gate(pays: Pays, owner: Option<&str>, sender: &str, relayed_for: Option<&
         ));
     };
     let relayed_other = relayed_for.is_some_and(|p| norm(p) != owner);
-    if norm(sender) != owner || relayed_other {
+    let owners_agent = norm(sender).split_once(':').is_some_and(|(o, _)| o == owner);
+    let handed_on = owners_agent && relayed_for.is_some_and(|p| norm(p) == owner);
+    if (norm(sender) != owner && !handed_on) || relayed_other {
         return Err(match pays {
             Pays::Wallet => failure::wallet_owner_only(&owner),
             Pays::OwnKey => failure::key_owner_only(&owner),
@@ -367,6 +371,21 @@ pub async fn step(client: &Client, wallet: bool, draft: &str, env: &mut Vec<(Str
     }
     let fuel = mint(client, draft).await?;
     env.extend(fuel.env.iter().cloned());
+    Ok(Some(fuel))
+}
+
+/// [`step`] for a team's deciding turn (`crate::team`), which opens no draft:
+/// the key answers `about`, the message being decided on, and the api gives
+/// it an id of its own — billed and counted as a reply of its own.
+pub async fn decide_step(client: &Client, wallet: bool, about: &str, turn_env: &mut Vec<(String, String)>) -> Result<Option<Fuel>, String> {
+    if !wallet {
+        return Ok(None);
+    }
+    let key = client.mint_decide_key(about).await.map_err(|e| format!("{e:#}"))?;
+    let masked = crate::conceal::hide_while_live(&key.key);
+    println!("🔑 wallet: deciding about {about} has its key ({} model(s), until {})", key.models.len(), key.expires_at);
+    let fuel = Fuel { draft: about.to_string(), env: env(&key), _masked: masked };
+    turn_env.extend(fuel.env.iter().cloned());
     Ok(Some(fuel))
 }
 
@@ -580,10 +599,17 @@ mod tests {
             refused,
             "wallet_owner_only: This agent runs on @ops's wallet. Only @ops can start its replies."
         );
-        // A guest, whitelisted or not, and the owner's own bot.
+        // A guest, whitelisted or not, and the owner's own bot speaking for nobody known.
         for sender in ["alice", "ops:helper", ""] {
             assert_eq!(gate(Pays::Wallet, owner, sender, None, true), Err(refused.clone()), "{sender:?}");
         }
+        // The owner's own agent handing on the owner's round (a team's lead) is
+        // the owner asking; carrying anyone else, or from another owner, isn't.
+        assert_eq!(gate(Pays::Wallet, owner, "ops:lead", Some("ops"), true), Ok(()));
+        assert_eq!(gate(Pays::Wallet, owner, "ops:lead", Some("alice"), true), Err(refused.clone()));
+        assert_eq!(gate(Pays::Wallet, owner, "ops:lead", Some(""), true), Err(refused.clone()));
+        assert_eq!(gate(Pays::Wallet, owner, "zed:lead", Some("ops"), true), Err(refused.clone()));
+        assert_eq!(gate(Pays::Wallet, owner, "opsx:lead", Some("ops"), true), Err(refused.clone()));
         // A bot relaying someone else, or nobody in particular, to the owner.
         assert_eq!(gate(Pays::Wallet, owner, "ops", Some("alice"), true), Err(refused.clone()));
         assert_eq!(gate(Pays::Wallet, owner, "ops", Some(""), true), Err(refused.clone()));
@@ -767,6 +793,26 @@ mod tests {
         assert!(req.contains(r#""message_id":"d-42""#), "{req}");
         let mut body = serde_json::json!({"content": "MAFOLD_WALLET_KEY=mk_reply_key_value_0000000042"});
         assert_eq!(crate::conceal::scrub_outgoing("botEditDraft", &mut body, "mb_x"), 1);
+        drop(fuel);
+    }
+
+    /// A team's deciding turn has no draft: its key is asked for the message
+    /// it decides about, marked `decide`, and joins the turn's env the same way.
+    #[tokio::test]
+    async fn a_deciding_turns_key_is_asked_for_the_message_it_decides_about() {
+        let (client, seen) = api(
+            "200 OK",
+            r#"{"ok":true,"result":{"key":"mk_decide_key_value_0000000042","expires_at":1793400000,"models":["mafold-free"],"base_url":"https://api.mafold.ai/v1"}}"#,
+        )
+        .await;
+        let mut env = Vec::new();
+        assert!(decide_step(&client, false, "m-1", &mut env).await.unwrap().is_none(), "off the wallet: nothing");
+        assert!(env.is_empty() && seen.lock().unwrap().is_empty());
+        let fuel = decide_step(&client, true, "m-1", &mut env).await.unwrap().expect("minted");
+        assert!(env.contains(&(KEY_ENV.to_string(), "mk_decide_key_value_0000000042".to_string())), "{:?}", env.len());
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /api/mintReplyKey"), "{req}");
+        assert!(req.contains(r#""message_id":"m-1""#) && req.contains(r#""decide":true"#), "{req}");
         drop(fuel);
     }
 

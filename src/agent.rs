@@ -6111,7 +6111,7 @@ async fn connect_and_run(
                     None,
                     None,
                     // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
-                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()) }),
+                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()) }),
                 )
                 .await
                 {
@@ -10333,8 +10333,10 @@ async fn handle(
     let wallet = on_wallet().await;
     // The owner's own key answers its owner alone too (`fuel::key_step`).
     let wallet_refused = if let Some(pays) = owner_pays().await {
-        // A reply picked up after a restart answers what the killed one did.
-        let answers = trigger_id.or(resumed.as_ref().and_then(|r| r.journal.trigger.as_deref()));
+        // A reply picked up after a restart answers what the killed one did;
+        // a team's deciding turn, the message it decides about.
+        let decides = update.as_ref().and_then(|u| u.decides.as_deref());
+        let answers = trigger_id.or(decides).or(resumed.as_ref().and_then(|r| r.journal.trigger.as_deref()));
         crate::fuel::gate(pays, bot_owner().await.as_deref(), turn_sender, relayed_for, answers.is_some()).err()
     } else {
         None
@@ -10721,8 +10723,15 @@ async fn handle(
     // session — rebuilds its Turn from this same `env`; there is no seat
     // failover to replace it (no seat). Held to the turn's end: while it is,
     // the key is masked out of everything the turn writes.
-    let fuel = if refused.is_none() && !no_usable_account && !stopped_in_setup && !is_held_draft(&msg_id) {
-        match crate::fuel::step(client, wallet, &msg_id, &mut env).await {
+    // A team's deciding turn opens no draft: its key is for the message it
+    // decides about, under an id of its own (`fuel::decide_step`).
+    let decides = update.as_ref().and_then(|u| u.decides.clone());
+    let fuel = if refused.is_none() && !no_usable_account && !stopped_in_setup && (!is_held_draft(&msg_id) || decides.is_some()) {
+        let stepped = match &decides {
+            Some(about) => crate::fuel::decide_step(client, wallet, about, &mut env).await,
+            None => crate::fuel::step(client, wallet, &msg_id, &mut env).await,
+        };
+        match stepped {
             Ok(f) => f,
             Err(why) => {
                 eprintln!("wallet: no key for reply {msg_id} — {}", crate::logfile::one_line(&why));
@@ -10734,7 +10743,8 @@ async fn handle(
         None
     };
     // What each renderer reads the reply's total for before its result card.
-    let wallet_draft = fuel.as_ref().map(|f| f.draft.clone());
+    // A deciding turn has no reply to total (nor a card to show it on).
+    let wallet_draft = fuel.as_ref().filter(|_| decides.is_none()).map(|f| f.draft.clone());
     // An agent on its owner's OpenCode Go plan (`fuel::go_step`): the owner's
     // key, opened here from their Connections. Same road as a refused wallet
     // key: the reply says why and nothing starts. Held to the turn's end,
@@ -11629,6 +11639,9 @@ struct UpdateTurn {
     /// What the agent is told about its held bubble, in place of
     /// `QUIET_NOTE` — a team's deciding turn carries its own (`crate::team`).
     note: Option<String>,
+    /// A team's deciding turn: the message it decides about. It opens no
+    /// draft, so on the wallet its key is minted for this (`fuel::decide_step`).
+    decides: Option<String>,
 }
 
 /// How long an update turn may be at work (tool calls) before its bubble
@@ -12844,7 +12857,7 @@ async fn deliver_update(
     // on (`Turned::leftover`) — answered, as `connect_and_run` answers it.
     let mut next = Some(prompt);
     let hush_failure = exits.iter().any(|p| retry.get(p).is_some_and(|r| r.tries > 0));
-    let mut update = Some(UpdateTurn { hush_failure, note: None });
+    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None });
     let mut landed = false;
     for round in 1..=3 {
         let Some(p) = next.take() else { break };

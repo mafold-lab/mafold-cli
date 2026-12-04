@@ -413,6 +413,22 @@ impl Client {
         Ok(key)
     }
 
+    /// A wallet key for a team's deciding turn about message `about`
+    /// (`fuel::decide_step`): no draft — the api gives the key an id of its
+    /// own. Refusals come back in the server's words, as [`Self::mint_reply_key`]'s.
+    pub async fn mint_decide_key(&self, about: &str) -> Result<ReplyKey> {
+        let v = self
+            .post_idempotent("mintReplyKey", json!({ "message_id": about, "decide": true }))
+            .await
+            .map_err(server_words)?;
+        let key: ReplyKey = serde_json::from_value(v)
+            .map_err(|_| anyhow::anyhow!("mintReplyKey answered in a shape this client can't read"))?;
+        if key.key.trim().is_empty() || key.base_url.trim().is_empty() {
+            anyhow::bail!("mintReplyKey answered without a key or a router base");
+        }
+        Ok(key)
+    }
+
     /// The key `draft`'s reply runs on, for an agent signed in with its
     /// owner's own key ([`ModelKey`]). `Err` is in the server's words when it
     /// refused (flag / fuel / owner-only).
