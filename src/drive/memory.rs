@@ -19,7 +19,7 @@
 //! server won't take (it holds a key or password, or its name can't live on
 //! every computer) stays here and isn't offered again until it changes.
 
-use super::{mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
+use super::{hold, mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
 use anyhow::Result;
 use mafold_core::mafold_types::drive::{self as wire, DriveChange, DriveListing};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const STATE: &str = ".mafold-memory.json";
 const GROUP_STATE: &str = ".mafold-space.json";
+/// Held while one agent on this computer syncs a group's Space.
+const GROUP_LOCK: &str = ".mafold-space.lock";
 /// Changes per commit — one upload batch is committed before the next starts,
 /// so a first sync of a big folder that stops half way keeps what it did.
 const BATCH: usize = 200;
@@ -164,6 +166,14 @@ impl MemorySync {
     /// doesn't read) stays here, named in the log, until it changes.
     pub async fn sync_group(&self, dir: &Path) -> Result<Synced> {
         let mut s = self.state.lock().await;
+        // Every agent on this computer in the group keeps this one folder: one
+        // sync at a time, each starting from what the last one agreed — an
+        // agent going by what IT last saw would take a file another agent just
+        // brought down for new here, and put back what was deleted in Space.
+        let _held = hold(dir.join(GROUP_LOCK)).await?;
+        if let Some(saved) = std::fs::read(&self.state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            *s = saved;
+        }
         let mut out = Synced::default();
         self.read_remote(&mut s).await?;
         let steps = self.plan(&s, dir, "");

@@ -522,3 +522,46 @@ async fn a_groups_space_is_kept_whole_both_ways() {
     let r = sync.sync_group(&dir).await.unwrap();
     assert_eq!(r, memory::Synced::default());
 }
+
+/// Two agents on one computer in the same group keep one folder (ops 12-04:
+/// four researchers on cicd). Syncing at once, neither fails for the other's
+/// temp file; and the one that synced second goes by what the first agreed —
+/// a file deleted in Space is not put back from this computer.
+#[tokio::test]
+async fn two_agents_on_one_computer_share_a_groups_space() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("memory/team.md", "- 默认:第一个被 @ 的牵头。");
+    f.put("docs/notes.md", "n");
+    let dir = tmp("group-space-shared");
+    let scout = memory::MemorySync::open_group(f.clone(), &dir);
+    let scribe = memory::MemorySync::open_group(f.clone(), &dir);
+    let analyst = memory::MemorySync::open_group(f.clone(), &dir);
+    let (a, b) = tokio::join!(scout.sync_group(&dir), scribe.sync_group(&dir));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("memory/team.md")).unwrap(), "- 默认:第一个被 @ 的牵头。");
+
+    // Deleted in Space. Analyst was started with the others but hasn't
+    // synced yet: the copy here is one scout and scribe brought down.
+    f.del("docs/notes.md");
+    let r = analyst.sync_group(&dir).await.unwrap();
+    assert_eq!((r.up, r.deleted_here), (0, 1), "{r:?}");
+    assert!(!dir.join("docs/notes.md").exists());
+    assert!(there(&f, "docs/notes.md").is_none(), "not put back");
+}
+
+/// Many writes of one file at once each get their own temp file.
+#[test]
+fn writes_of_one_file_at_once_all_land() {
+    let dir = tmp("write-atomic-race");
+    let p = dir.join("state.json");
+    let hs: Vec<_> = (0..8).map(|i| {
+        let p = p.clone();
+        std::thread::spawn(move || (0..50).map(|j| super::write_atomic(&p, format!("{i}-{j}").as_bytes())).collect::<Result<Vec<_>>>())
+    }).collect();
+    for h in hs {
+        h.join().unwrap().unwrap();
+    }
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".mafold-tmp")));
+}

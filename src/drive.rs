@@ -178,11 +178,18 @@ fn mtime_ms(p: &Path) -> i64 {
 /// reader never sees half a file. On Windows the rename fails while another
 /// process holds the target open (the agent reading it, an antivirus scan):
 /// retried with backoff, never "delete, then write".
+///
+/// The temp file is this write's own (process id + a count): every agent on a
+/// computer in the same group writes into one folder (`crate::team`), and with
+/// one shared temp name the first rename took the file from under the others
+/// (ENOENT — a team round lost its `team.md`, ops 12-04).
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = path.parent().context("no parent folder")?;
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.mafold-tmp"));
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}-{n}.mafold-tmp", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     let mut last = None;
     for i in 0..6u64 {
@@ -196,6 +203,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let _ = std::fs::remove_file(&tmp);
     Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("rename failed")))
+}
+
+/// Hold `lock` (a file of its own, created when missing) exclusively until the
+/// returned handle drops: one process at a time works on what it guards.
+async fn hold(lock: PathBuf) -> Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        if let Some(dir) = lock.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(windows)]
+        crate::platform::lock_file_exclusive(&f)?;
+        Ok(f)
+    })
+    .await?
 }
 
 /// `~/.mafold/drives` — the folder every mirror on this machine lives in.
