@@ -6125,7 +6125,7 @@ async fn connect_and_run(
                     None,
                     None,
                     // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
-                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()) }),
+                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), folds: None }),
                 )
                 .await
                 {
@@ -11501,8 +11501,29 @@ async fn handle(
             Err(e) => eprintln!("could not open a bubble for the failed update turn in chat {chat_id}: {e:#}"),
         }
     }
+    // Flag `bgtaskLead`: a clean update turn's reply goes into the reply whose
+    // task it reports on, and its own bubble goes (ops 12-05).
+    let mut folded = false;
+    if !silent && clean_end && !is_held_draft(&msg_id) {
+        if let Some(into) = update.as_ref().and_then(|u| u.folds.as_deref()) {
+            let at = Dest::chat(chat_id).channel(channel_id).thread(thread_root);
+            if fold_into_reply(client, at, bot, into, &msg_id, &final_content).await {
+                println!("↧ update turn in chat {chat_id} folded into reply {into}");
+                msg_id = into.to_string();
+                folded = true;
+            }
+        }
+    }
     if silent {
         println!("· the update turn in chat {chat_id} had nothing to say — no message");
+    } else if folded {
+        // The reply it went into was finished already; what only some
+        // readers may read of this turn's cards goes with it.
+        let items = std::mem::take(&mut *private.lock().unwrap());
+        if !items.is_empty() {
+            write_private(client, &msg_id, items).await;
+        }
+        write_declared(client, &msg_id, &final_content).await;
     } else if !is_held_draft(&msg_id) {
         // A picked-up turn answers the message the killed one was opened for.
         let answered = trigger_id.or(resumed.as_ref().and_then(|r| r.journal.trigger.as_deref()));
@@ -11596,10 +11617,10 @@ pub fn draft_ptr_path(origin_id: &str) -> std::path::PathBuf {
 
 /// How a reply that leaves tasks running is written, where their news goes
 /// into its lead (flag `bgtaskLead`).
-const BG_LEAD_ADVICE: &str = " When a task you leave running ends the way you said it would, you \
-will rewrite this reply's lead with what came of it rather than post another message — so write \
-the lead as where things stand (\"#2107 waiting on CI\"), and don't add \"I'll report back here\": \
-the task card under it already says so.";
+const BG_LEAD_ADVICE: &str = " When a task you leave running ends, what you do about it goes into \
+this reply — its commands into the work log, your words in place of its lead — rather than into \
+another message; so write the lead as where things stand (\"#2107 waiting on CI\"), and don't add \
+\"I'll report back here\": the task card under it already says so.";
 
 /// What the agent writes, alone, when a background-task update leaves it
 /// nothing worth telling the people here (`bgtasks::prompt`). A turn that says
@@ -11685,6 +11706,9 @@ struct UpdateTurn {
     /// A team's deciding turn: the message it decides about. It opens no
     /// draft, so on the wallet its key is minted for this (`fuel::decide_step`).
     decides: Option<String>,
+    /// The reply whose task this update reports on (flag `bgtaskLead`): what
+    /// the turn shows goes into it (`fold_into_reply`), not a message of its own.
+    folds: Option<String>,
 }
 
 /// How long an update turn may be at work (tool calls) before its bubble
@@ -11732,6 +11756,28 @@ pub async fn current_draft(env_id: String) -> anyhow::Result<String> {
         }
     }
     anyhow::bail!("this turn's reply bubble didn't open in time — try again, or pass --message <id>")
+}
+
+/// An update turn's finished reply (`draft`, still unfinalized) folded into
+/// `into`, the reply whose task it reports on: `into` takes both turns' work
+/// log, the newer words as its lead and the newer stamps
+/// (`mafold_transcript::merge::fold_reply`), and the draft goes without a
+/// trace — it was never a message (`discardDraft`). False, and nothing
+/// touched, when `into` can't be read as ours or won't take the edit: the
+/// draft is then finished as it is.
+async fn fold_into_reply(client: &Client, at: Dest<'_>, me: &str, into: &str, draft: &str, content: &str) -> bool {
+    let Some(older) = own_message(client, at, into, me).await else { return false };
+    let merged = mafold_transcript::merge::fold_reply(&older, content);
+    if let Err(e) = client.edit_draft(into, &merged).await {
+        eprintln!("could not fold the update into reply {into}: {e:#} — posting it as its own");
+        return false;
+    }
+    if let Err(e) = client.discard_draft(draft).await {
+        eprintln!("folded into {into}, but its own bubble {draft} wouldn't go: {e:#}");
+        // Never left generating: finished as it was, beside the fold.
+        let _ = client.finish_draft(draft, content, None, None).await;
+    }
+    true
 }
 
 /// NON-DESTRUCTIVE scan of `~/.mafold/bgtasks` for this conversation's
@@ -12635,7 +12681,11 @@ fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)
     let tag = guest_tag(surface_tag(&wake.bot, &wake.chat_id, wake.channel_id.as_deref()), wake.guest.as_deref());
     if let Some((mid, _)) = live_msg {
         crate::bgtasks::stamp_reply(&tag, &mid);
-        watched_cards().lock().unwrap().entry(tag.clone()).or_default().push(mid);
+        let mut cards = watched_cards().lock().unwrap();
+        let watched = cards.entry(tag.clone()).or_default();
+        if !watched.contains(&mid) {
+            watched.push(mid);
+        }
     }
     let slot = {
         let mut w = watching().lock().unwrap();
@@ -12901,7 +12951,8 @@ async fn deliver_update(
     // on (`Turned::leftover`) — answered, as `connect_and_run` answers it.
     let mut next = Some(prompt);
     let hush_failure = exits.iter().any(|p| retry.get(p).is_some_and(|r| r.tries > 0));
-    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None });
+    let folds = crate::flags::enabled(crate::bgtasks::LEAD_FLAG).then(|| crate::bgtasks::folds_into(&events)).flatten();
+    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None, folds });
     let mut landed = false;
     for round in 1..=3 {
         let Some(p) = next.take() else { break };
@@ -20555,6 +20606,31 @@ mod bgtask_watch_tests {
         assert!(edits.iter().all(|e| e["message_id"] == t.ended_in.as_str()), "{edits:?}");
         let last = edits.last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(last.contains("缺一个依赖"), "{last}");
+    }
+
+    /// Flag `bgtaskLead` (ops 12-05 12:58): an update turn's finished reply
+    /// goes into the reply whose task it reports on — both work logs in one,
+    /// its words as the lead — and its own bubble is discarded, not left as
+    /// a second message under it. A reply that isn't there to take it leaves
+    /// the bubble to be finished as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_turns_reply_folds_into_the_reply_it_reports_on() {
+        let (base, api) = fake_api().await;
+        let client = Client::new(base, "test".into());
+        let older = "{% mafold/run summary=\"Ran 3 shell commands\" %}\n{% mafold/bash cmd=\"a\" /%}\n{% /mafold/run %}\n\nWaiting on #2111's checks.";
+        api.lock().unwrap().messages.insert("r-1".into(), older.into());
+        let newer = "{% mafold/run summary=\"Ran 7 shell commands\" %}\n{% mafold/bash cmd=\"b\" /%}\n{% /mafold/run %}\n\n#2111 held: main red, rerunning.";
+        let at = Dest::chat("c-1");
+        assert!(fold_into_reply(&client, at, BOT, "r-1", "d-1", newer).await);
+        let now = api.lock().unwrap().messages["r-1"].clone();
+        assert!(now.starts_with("{% mafold/run summary=\"Ran 10 shell commands\" %}"), "{now}");
+        assert!(now.ends_with("#2111 held: main red, rerunning."), "{now}");
+        let api_calls = api.lock().unwrap().calls.clone();
+        let discards: Vec<_> = api_calls.iter().filter(|(m, _)| m == "discardDraft").collect();
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0].1["message_id"], "d-1");
+        assert!(!fold_into_reply(&client, at, BOT, "gone", "d-2", newer).await, "nothing to fold into");
+        assert!(!api.lock().unwrap().calls.iter().any(|(m, b)| m == "discardDraft" && b["message_id"] == "d-2"));
     }
 
     /// At work past `QUIET_WORK` (1.5s in a test): the bubble shows what it is

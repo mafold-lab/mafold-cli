@@ -490,29 +490,29 @@ pub fn prompt(events: &[(Task, Kind)], still: &[&Task], now: u64, lead: bool) ->
     s
 }
 
-/// Where an ended task's news goes, for the replies whose cards show the
-/// tasks that ended: every message an update writes is one more under the
-/// reply that already said what was coming (ops 12-05 「如果有background
-/// tasks, 会导致内容长很多」).
+/// The reply an update turn goes into (flag [`LEAD_FLAG`]): the one whose
+/// card shows the first task that ended. Every message an update writes is
+/// one more under the reply that already said what was coming (ops 12-05
+/// 「如果有background tasks, 会导致内容长很多」), and a turn that only worked —
+/// seven commands, no words — still was one (ops 12-05 12:58).
+pub fn folds_into(events: &[(Task, Kind)]) -> Option<String> {
+    events.iter().find_map(|(t, k)| match k {
+        Kind::Exited(_) => t.ledger.reply.clone(),
+        _ => None,
+    })
+}
+
+/// What the agent is told about that: what it writes and what it runs go
+/// into that reply — its words as the lead.
 fn lead_note(events: &[(Task, Kind)]) -> String {
-    let mut replies: Vec<&str> = vec![];
-    for (t, k) in events {
-        if let (Kind::Exited(_), Some(r)) = (k, t.ledger.reply.as_deref()) {
-            if !replies.contains(&r) {
-                replies.push(r);
-            }
-        }
-    }
-    let Some(first) = replies.first() else { return String::new() };
+    let Some(reply) = folds_into(events) else { return String::new() };
     format!(
-        "These show in your reply{} {} — its card already says how they ended. If they ended the way \
-         that reply said they would, write no new message: rewrite its lead to say where things stand \
-         now, in one or two lines (`mafold edit --lead {first} \"…\"` replaces only the words before its \
-         first card and keeps every card), and say nothing more about them. Write a new message \
-         only when one failed, was killed, or needs someone to decide — at most two lines — and still \
-         rewrite the lead so it no longer says it is running.\n",
-        if replies.len() > 1 { "s" } else { "" },
-        replies.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", "),
+        "These show in your reply `{reply}` — its card already says how they ended. Nothing this turn \
+         shows becomes a message of its own: the commands you run join that reply's work log, and what \
+         you write replaces its lead. So write only the lead as it should read now, one or two lines \
+         (\"#2111 merged, app@1.1.22 tagged — waiting for TestFlight\"), saying it if one failed, was \
+         killed or needs someone to decide. If its lead already says where things stand, reply \
+         `[[silent]]`.\n",
     )
 }
 
@@ -749,7 +749,7 @@ mod tests {
         let events = vec![(done.clone(), Kind::Exited(Exit { code: Some(1), timed_out: false })), (timed.clone(), Kind::Exited(Exit { code: Some(124), timed_out: true }))];
         let p = prompt(&events, &[&other], now, false);
         assert!(p.contains("exited 1 after 12m"), "{p}");
-        assert!(!p.contains("--lead"), "flag off: no lead note: {p}");
+        assert!(!p.contains("your reply"), "flag off: no lead note: {p}");
         assert!(p.contains("killed by its 1200s timeout after 20m"), "{p}");
         assert!(p.contains("Still running, nothing new: `cargo build` (40m)"), "{p}");
         assert!(p.contains("/r/c__ch__bot.1.log"), "{p}");
@@ -768,14 +768,16 @@ mod tests {
         done.life = Life::Exited(Exit { code: Some(0), timed_out: false });
         done.ledger.reply = Some("m-1".into());
         let p = prompt(&[(done.clone(), Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], now, true);
-        assert!(p.contains("your reply `m-1`") && p.contains("mafold edit --lead m-1"), "{p}");
+        assert!(p.contains("your reply `m-1`") && p.contains("replaces its lead"), "{p}");
+        assert_eq!(folds_into(&[(done.clone(), Kind::Exited(Exit { code: Some(0), timed_out: false }))]), Some("m-1".into()));
         assert!(p.trim_end().ends_with(UPDATE_TAIL), "{p}");
         assert!(only_updates(&p), "still only an update: {p}");
         let mut quiet = running(now - 12 * 60_000, 0);
         quiet.ledger.reply = Some("m-1".into());
-        assert!(!prompt(&[(quiet, Kind::Quiet)], &[], now, true).contains("--lead"));
+        assert!(!prompt(&[(quiet.clone(), Kind::Quiet)], &[], now, true).contains("your reply"));
+        assert_eq!(folds_into(&[(quiet, Kind::Quiet)]), None);
         done.ledger.reply = None;
-        assert!(!prompt(&[(done, Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], now, true).contains("--lead"));
+        assert!(!prompt(&[(done, Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], now, true).contains("your reply"));
     }
 
     /// No exit code: killed outright, for a task that leaves a receipt — but a

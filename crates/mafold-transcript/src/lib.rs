@@ -25,6 +25,7 @@ pub mod failure;
 pub mod fold;
 pub mod guide;
 pub mod lint;
+pub mod merge;
 pub mod mention;
 pub mod only;
 pub mod prose;
