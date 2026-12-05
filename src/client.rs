@@ -1729,6 +1729,14 @@ retry {attempt}/{} in {delay:?}…",
         Ok(())
     }
 
+    /// Take one of our own finished messages that is nothing but cards off
+    /// everyone's screen, with no «message deleted» left behind
+    /// (`/api/withdrawCard`). The server refuses a message with words or files.
+    pub async fn withdraw_card(&self, message_id: &str) -> Result<()> {
+        self.post_idempotent("withdrawCard", json!({ "message_id": message_id })).await?;
+        Ok(())
+    }
+
     /// Push a directed alert popup to a single user (Telegram answerCallbackQuery
     /// `show_alert` analog). Used to tell a non-allow-listed user their Stop
     /// request was denied. `level` ∈ {info, success, error}.

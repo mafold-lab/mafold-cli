@@ -2632,12 +2632,7 @@ async fn message_by_id(
 /// costs nothing and there is no pending-state file to go stale.
 async fn own_message(client: &Client, at: Dest<'_>, message_id: &str, me: &str) -> Option<String> {
     let msg = message_by_id(client, at, message_id, 50).await?;
-    let sender = msg.get("sender")?.get("username")?.as_str()?;
-    if !sender.eq_ignore_ascii_case(me) {
-        eprintln!("message {message_id} is @{sender}'s, not ours — refusing to act on it");
-        return None;
-    }
-    Some(msg.get("content")?.as_str()?.to_string())
+    own_content(&msg, message_id, me)
 }
 
 /// The draft a group introduction puts under review: the message the drafting
@@ -11517,9 +11512,9 @@ async fn handle(
     if !silent && clean_end && !is_held_draft(&msg_id) {
         if let Some(into) = update.as_ref().and_then(|u| u.folds.as_deref()) {
             let at = Dest::chat(chat_id).channel(channel_id).thread(thread_root);
-            if fold_into_reply(client, at, bot, into, &msg_id, &final_content).await {
-                println!("↧ update turn in chat {chat_id} folded into reply {into}");
-                msg_id = into.to_string();
+            if let Some(now) = fold_into_reply(client, at, bot, into, &msg_id, &final_content).await {
+                println!("↧ update turn in chat {chat_id} folded with reply {into} into {now}");
+                msg_id = now;
                 folded = true;
             }
         }
@@ -11769,25 +11764,96 @@ pub async fn current_draft(env_id: String) -> anyhow::Result<String> {
 }
 
 /// An update turn's finished reply (`draft`, still unfinalized) folded into
-/// `into`, the reply whose task it reports on: `into` takes both turns' work
-/// log, the newer words as its lead and the newer stamps
-/// (`mafold_transcript::merge::fold_reply`), and the draft goes without a
-/// trace — it was never a message (`discardDraft`). False, and nothing
-/// touched, when `into` can't be read as ours or won't take the edit: the
-/// draft is then finished as it is.
-async fn fold_into_reply(client: &Client, at: Dest<'_>, me: &str, into: &str, draft: &str, content: &str) -> bool {
-    let Some(older) = own_message(client, at, into, me).await else { return false };
+/// `into`, the reply whose task it reports on: both turns' work log, the newer
+/// words as the lead and the newer stamps (`mafold_transcript::merge::fold_reply`).
+///
+/// Where the fold lands (ops 12-05 「bump只需要cli修改也可以做到」): while `into`
+/// is still the last word on its surface, `into` takes it and the draft goes
+/// without a trace (`discardDraft`, it was never a message). Once anything was
+/// posted under `into`, a fold there is news nobody sees — it showed up as the
+/// working card at the bottom and then «vanished» up the timeline — so the
+/// draft at the bottom is finished with the fold instead and `into` is
+/// withdrawn: cut to its cards, then `withdrawCard`, which leaves no «deleted»
+/// line. Some(the message the reply now is); None, and nothing touched, when
+/// `into` can't be read as ours or won't take the edit: the draft is then
+/// finished as it is.
+async fn fold_into_reply(client: &Client, at: Dest<'_>, me: &str, into: &str, draft: &str, content: &str) -> Option<String> {
+    let older_msg = message_by_id(client, at, into, 50).await?;
+    let older = own_content(&older_msg, into, me)?;
     let merged = mafold_transcript::merge::fold_reply(&older, content);
+    if bump_wanted(client, at, &older_msg, into, draft).await {
+        match client.finish_draft(draft, &merged, None, None).await {
+            Ok(_) => {
+                withdraw_folded(client, into, &older).await;
+                return Some(draft.to_string());
+            }
+            Err(e) => eprintln!("could not finish {draft} with the fold of {into}: {e:#} — folding in place"),
+        }
+    }
     if let Err(e) = client.edit_draft(into, &merged).await {
         eprintln!("could not fold the update into reply {into}: {e:#} — posting it as its own");
-        return false;
+        return None;
     }
     if let Err(e) = client.discard_draft(draft).await {
         eprintln!("folded into {into}, but its own bubble {draft} wouldn't go: {e:#}");
         // Never left generating: finished as it was, beside the fold.
         let _ = client.finish_draft(draft, content, None, None).await;
     }
-    true
+    Some(into.to_string())
+}
+
+/// `msg`'s content when it is ours (`own_message` on a message already read).
+fn own_content(msg: &serde_json::Value, message_id: &str, me: &str) -> Option<String> {
+    let sender = msg.get("sender")?.get("username")?.as_str()?;
+    if !sender.eq_ignore_ascii_case(me) {
+        eprintln!("message {message_id} is @{sender}'s, not ours — refusing to act on it");
+        return None;
+    }
+    Some(msg.get("content")?.as_str()?.to_string())
+}
+
+/// Whether the fold should come down to the bottom (`fold_into_reply`): only
+/// when something besides the draft was posted under `into`, and only when
+/// nothing hangs on `into` that moving it would lose — files, a thread,
+/// reactions, card state, a reply quoting it. Unreadable surface ⇒ stay put.
+async fn bump_wanted(client: &Client, at: Dest<'_>, older: &serde_json::Value, into: &str, draft: &str) -> bool {
+    let hangs = |k: &str| older.get(k).is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+        _ => true,
+    });
+    if ["attachments", "thread_summary", "reactions", "sidecar"].into_iter().any(hangs) {
+        return false;
+    }
+    let Some(page) = surface_page(client, at, 30).await else { return false };
+    let Some(items) = page.get("items").and_then(|v| v.as_array()) else { return false };
+    let id = |m: &serde_json::Value| m.get("id").and_then(|v| v.as_str()).map(str::to_string);
+    let Some(pos) = items.iter().position(|m| id(m).as_deref() == Some(into)) else {
+        // Not among the last 30: far up the timeline, unless the page is empty.
+        return !items.is_empty();
+    };
+    let under: Vec<_> = items[pos + 1..].iter().filter(|m| id(m).as_deref() != Some(draft)).collect();
+    !under.is_empty() && !under.iter().any(|m| m.get("reply_to_id").and_then(|v| v.as_str()) == Some(into))
+}
+
+/// `into`, whose words and work log went down into the fold, off everyone's
+/// screen: cut to its last card (`withdrawCard` takes only a message of cards),
+/// then withdrawn. Refused ⇒ its own words go back, so nothing is lost — the
+/// fold then stands under it as a second copy.
+async fn withdraw_folded(client: &Client, into: &str, older: &str) {
+    let stub = "{% mafold/result /%}";
+    let withdrawn = match client.edit_draft(into, stub).await {
+        Ok(()) => client.withdraw_card(into).await,
+        Err(e) => Err(e),
+    };
+    match withdrawn {
+        Ok(()) => println!("↥ folded reply {into} withdrawn — the fold is at the bottom"),
+        Err(e) => {
+            eprintln!("could not withdraw {into} after folding it below: {e:#}");
+            let _ = client.edit_draft(into, older).await;
+        }
+    }
 }
 
 /// NON-DESTRUCTIVE scan of `~/.mafold/bgtasks` for this conversation's
@@ -19792,6 +19858,8 @@ mod bgtask_watch_tests {
         messages: HashMap<String, String>,
         /// What `getReplyCost` answers (a wallet reply's total); `{}` when unset.
         reply_cost: Option<Value>,
+        /// What `getChatHistory` answers as its items, oldest first; `{}` when unset.
+        history: Option<Vec<Value>>,
     }
 
     impl Api {
@@ -19866,6 +19934,10 @@ mod bgtask_watch_tests {
                                 None => serde_json::json!({}),
                             },
                             "getReplyCost" => api.reply_cost.clone().unwrap_or_else(|| serde_json::json!({})),
+                            "getChatHistory" => match &api.history {
+                                Some(items) => serde_json::json!({ "items": items }),
+                                None => serde_json::json!({}),
+                            },
                             _ => serde_json::json!({}),
                         }
                     };
@@ -20631,7 +20703,8 @@ mod bgtask_watch_tests {
         api.lock().unwrap().messages.insert("r-1".into(), older.into());
         let newer = "{% mafold/run summary=\"Ran 7 shell commands\" %}\n{% mafold/bash cmd=\"b\" /%}\n{% /mafold/run %}\n\n#2111 held: main red, rerunning.";
         let at = Dest::chat("c-1");
-        assert!(fold_into_reply(&client, at, BOT, "r-1", "d-1", newer).await);
+        api.lock().unwrap().history = Some(vec![serde_json::json!({ "id": "r-1" }), serde_json::json!({ "id": "d-1" })]);
+        assert_eq!(fold_into_reply(&client, at, BOT, "r-1", "d-1", newer).await.as_deref(), Some("r-1"));
         let now = api.lock().unwrap().messages["r-1"].clone();
         assert!(now.starts_with("{% mafold/run summary=\"Ran 10 shell commands\" %}"), "{now}");
         assert!(now.ends_with("#2111 held: main red, rerunning."), "{now}");
@@ -20639,8 +20712,57 @@ mod bgtask_watch_tests {
         let discards: Vec<_> = api_calls.iter().filter(|(m, _)| m == "discardDraft").collect();
         assert_eq!(discards.len(), 1);
         assert_eq!(discards[0].1["message_id"], "d-1");
-        assert!(!fold_into_reply(&client, at, BOT, "gone", "d-2", newer).await, "nothing to fold into");
+        assert!(fold_into_reply(&client, at, BOT, "gone", "d-2", newer).await.is_none(), "nothing to fold into");
         assert!(!api.lock().unwrap().calls.iter().any(|(m, b)| m == "discardDraft" && b["message_id"] == "d-2"));
+    }
+
+    /// ops 12-05 「为什么你发出来又没了」: the fold went into a reply that a
+    /// build notice and his «?» already sat under, so the working card at the
+    /// bottom went and the news landed up the timeline. With anything posted
+    /// under the reply, the fold is finished at the bottom and the reply is
+    /// withdrawn (cut to a card, then `withdrawCard`: no «deleted» line) —
+    /// unless someone quoted it, which a withdrawal would leave pointing nowhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fold_under_newer_messages_comes_down_to_the_bottom() {
+        let (base, api) = fake_api().await;
+        let client = Client::new(base, "test".into());
+        let older = "{% mafold/run summary=\"Ran 3 shell commands\" %}\n{% mafold/bash cmd=\"a\" /%}\n{% /mafold/run %}\n\nTagged app@1.1.23, waiting on TestFlight.";
+        let newer = "{% mafold/run summary=\"Ran 1 shell command\" %}\n{% mafold/bash cmd=\"b\" /%}\n{% /mafold/run %}\n\napp@1.1.23 is out on both platforms.";
+        let at = Dest::chat("c-1");
+        {
+            let mut a = api.lock().unwrap();
+            a.messages.insert("r-1".into(), older.into());
+            a.messages.insert("d-1".into(), String::new());
+            a.history = Some(vec![
+                serde_json::json!({ "id": "r-1" }),
+                serde_json::json!({ "id": "n-1" }),
+                serde_json::json!({ "id": "d-1" }),
+            ]);
+        }
+        assert_eq!(fold_into_reply(&client, at, BOT, "r-1", "d-1", newer).await.as_deref(), Some("d-1"));
+        let (msgs, calls) = { let a = api.lock().unwrap(); (a.messages.clone(), a.calls.clone()) };
+        assert!(msgs["d-1"].starts_with("{% mafold/run summary=\"Ran 4 shell commands\" %}"), "{}", msgs["d-1"]);
+        assert!(msgs["d-1"].ends_with("app@1.1.23 is out on both platforms."), "{}", msgs["d-1"]);
+        let withdrawn: Vec<_> = calls.iter().filter(|(m, _)| m == "withdrawCard").map(|(_, b)| b["message_id"].clone()).collect();
+        assert_eq!(withdrawn, [serde_json::json!("r-1")]);
+        assert!(!calls.iter().any(|(m, _)| m == "discardDraft"));
+        // What it was cut to is a message `withdrawCard` takes: cards, no words.
+        let stub = &msgs["r-1"];
+        assert!(!mafold_transcript::scopes::card_scopes(stub).is_empty());
+        assert!(mafold_transcript::fold::replace_cards(stub, |_| String::new()).trim().is_empty());
+
+        // Quoted by the message under it: the fold stays put.
+        {
+            let mut a = api.lock().unwrap();
+            a.messages.insert("r-2".into(), older.into());
+            a.history = Some(vec![
+                serde_json::json!({ "id": "r-2" }),
+                serde_json::json!({ "id": "n-2", "reply_to_id": "r-2" }),
+                serde_json::json!({ "id": "d-2" }),
+            ]);
+        }
+        assert_eq!(fold_into_reply(&client, at, BOT, "r-2", "d-2", newer).await.as_deref(), Some("r-2"));
+        assert!(!api.lock().unwrap().calls.iter().any(|(m, b)| m == "withdrawCard" && b["message_id"] == "r-2"));
     }
 
     /// At work past `QUIET_WORK` (1.5s in a test): the bubble shows what it is
