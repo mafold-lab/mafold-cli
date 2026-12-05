@@ -34,6 +34,11 @@ pub fn events_on() -> bool {
     crate::flags::enabled(FLAG)
 }
 
+/// The server switch for where an ended task's news goes (ops 12-05): into
+/// the lead of the reply whose card shows the task (`mafold edit --lead`), a
+/// new message only when it went wrong or needs someone.
+pub const LEAD_FLAG: &str = "bgtaskLead";
+
 /// The watcher tests run both watchers, one at a time, without touching the
 /// process-wide flags other tests read.
 #[cfg(test)]
@@ -226,12 +231,30 @@ pub struct Ledger {
     /// the files go once that turn has taken it (`agent::wrapup_claimed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed: Option<Handed>,
+    /// The reply whose `{% mafold/bgtasks %}` card shows this task — the one
+    /// that said what it was for ([`stamp_reply`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handed {
     pub mailbox: String,
     pub needle: String,
+}
+
+/// The turn that left these tasks running ended in `reply`, whose card shows
+/// them: written beside each task not yet tied to a reply. Tasks an earlier
+/// turn left were tied to that turn's reply when it ended, so what is untied
+/// now is this turn's.
+pub fn stamp_reply(tag: &str, reply: &str) {
+    for t in list(tag) {
+        if t.ledger.reply.is_none() {
+            let mut l = t.ledger.clone();
+            l.reply = Some(reply.to_string());
+            write_ledger(&t.pid_path, &l);
+        }
+    }
 }
 
 pub fn ledger(pid_path: &Path) -> Ledger {
@@ -438,7 +461,9 @@ const UPDATE_TAIL: &str = "Read the log(s) you need. Then it is your call: tell 
 /// What the agent is told: what happened to which task, what else is still
 /// running, and that the call on what to say is its own. (As a turn of its
 /// own, `agent::handle` adds how to say there is nothing — `agent::Quiet`.)
-pub fn prompt(events: &[(Task, Kind)], still: &[&Task], now: u64) -> String {
+/// `lead` ([`LEAD_FLAG`]): and that an end its reply already promised goes
+/// into that reply's lead, not a message of its own.
+pub fn prompt(events: &[(Task, Kind)], still: &[&Task], now: u64, lead: bool) -> String {
     let mut s = format!("{UPDATE_HEAD} Tasks you started in the background earlier:\n");
     for (t, k) in events {
         s.push_str(&describe(t, k, now));
@@ -458,8 +483,37 @@ pub fn prompt(events: &[(Task, Kind)], still: &[&Task], now: u64) -> String {
                 .join(", ")
         ));
     }
+    if lead {
+        s.push_str(&lead_note(events));
+    }
     s.push_str(UPDATE_TAIL);
     s
+}
+
+/// Where an ended task's news goes, for the replies whose cards show the
+/// tasks that ended: every message an update writes is one more under the
+/// reply that already said what was coming (ops 12-05 「如果有background
+/// tasks, 会导致内容长很多」).
+fn lead_note(events: &[(Task, Kind)]) -> String {
+    let mut replies: Vec<&str> = vec![];
+    for (t, k) in events {
+        if let (Kind::Exited(_), Some(r)) = (k, t.ledger.reply.as_deref()) {
+            if !replies.contains(&r) {
+                replies.push(r);
+            }
+        }
+    }
+    let Some(first) = replies.first() else { return String::new() };
+    format!(
+        "These show in your reply{} {} — its card already says how they ended. If they ended the way \
+         that reply said they would, write no new message: rewrite its lead to say where things stand \
+         now, in one or two lines (`mafold edit --lead {first} \"…\"` replaces only the words before its \
+         first card and keeps every card), and say nothing more about them. Write a new message \
+         only when one failed, was killed, or needs someone to decide — at most two lines — and still \
+         rewrite the lead so it no longer says it is running.\n",
+        if replies.len() > 1 { "s" } else { "" },
+        replies.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", "),
+    )
 }
 
 /// Is what a turn left in its mailbox nothing but background-task updates
@@ -623,7 +677,7 @@ mod tests {
         for ext in ["pid", "log", "sh", "exit"] {
             std::fs::write(p.with_extension(ext), "1").unwrap();
         }
-        let l = Ledger { quiet: true, long: false, handed: Some(Handed { mailbox: "m".into(), needle: "n".into() }) };
+        let l = Ledger { quiet: true, long: false, handed: Some(Handed { mailbox: "m".into(), needle: "n".into() }), reply: Some("m-1".into()) };
         write_ledger(&p, &l);
         assert_eq!(ledger(&p), l);
         cleanup(std::slice::from_ref(&p));
@@ -669,7 +723,7 @@ mod tests {
         use mafold_core::mafold_types::steer::mailbox;
         let mut t = running(10_000_000_000 - 60_000, 0);
         t.life = Life::Exited(Exit { code: Some(0), timed_out: false });
-        let update = prompt(&[(t.clone(), Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], 10_000_000_000);
+        let update = prompt(&[(t.clone(), Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], 10_000_000_000, false);
         let two = format!("{}\n{}\n", mailbox::said(&update), mailbox::said(&update));
         assert!(only_updates(&format!("{}\n", mailbox::said(&update))));
         assert!(only_updates(&two), "two updates");
@@ -693,14 +747,35 @@ mod tests {
         other.pid_path = PathBuf::from("/r/c__ch__bot.2.pid");
         other.meta.cmd = "cargo build".into();
         let events = vec![(done.clone(), Kind::Exited(Exit { code: Some(1), timed_out: false })), (timed.clone(), Kind::Exited(Exit { code: Some(124), timed_out: true }))];
-        let p = prompt(&events, &[&other], now);
+        let p = prompt(&events, &[&other], now, false);
         assert!(p.contains("exited 1 after 12m"), "{p}");
+        assert!(!p.contains("--lead"), "flag off: no lead note: {p}");
         assert!(p.contains("killed by its 1200s timeout after 20m"), "{p}");
         assert!(p.contains("Still running, nothing new: `cargo build` (40m)"), "{p}");
         assert!(p.contains("/r/c__ch__bot.1.log"), "{p}");
         assert!(!p.contains("2 小时") && !p.contains("2 hours"), "no deadline: {p}");
         assert_eq!(notice(&events), "2 个后台任务跑完了 —— 结果交给正在进行的这一轮。");
         assert_eq!(notice(&[(other, Kind::Quiet)]), "后台任务有新情况 —— 交给正在进行的这一轮。");
+    }
+
+    /// Flag on: an ended task tied to its reply sends the agent to that
+    /// reply's lead; a task that only went quiet does not, and the note sits
+    /// inside the update so a mailbox of only updates is still that.
+    #[test]
+    fn an_ended_task_sends_the_agent_to_its_replys_lead() {
+        let now = 10_000_000_000u64;
+        let mut done = running(now - 12 * 60_000, 0);
+        done.life = Life::Exited(Exit { code: Some(0), timed_out: false });
+        done.ledger.reply = Some("m-1".into());
+        let p = prompt(&[(done.clone(), Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], now, true);
+        assert!(p.contains("your reply `m-1`") && p.contains("mafold edit --lead m-1"), "{p}");
+        assert!(p.trim_end().ends_with(UPDATE_TAIL), "{p}");
+        assert!(only_updates(&p), "still only an update: {p}");
+        let mut quiet = running(now - 12 * 60_000, 0);
+        quiet.ledger.reply = Some("m-1".into());
+        assert!(!prompt(&[(quiet, Kind::Quiet)], &[], now, true).contains("--lead"));
+        done.ledger.reply = None;
+        assert!(!prompt(&[(done, Kind::Exited(Exit { code: Some(0), timed_out: false }))], &[], now, true).contains("--lead"));
     }
 
     /// No exit code: killed outright, for a task that leaves a receipt — but a

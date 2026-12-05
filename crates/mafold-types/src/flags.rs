@@ -2350,6 +2350,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Daemon],
         server: NotRead,
     },
+    // ops 12-05 「如果有background tasks, 会导致内容长很多, 但是很多时候 这个
+    // background tasks 可以直接修改/更新最主要的那段文字」, demo «Build it».
+    // Read by the daemon as the bot, like `quietTurns`.
+    FlagMeta {
+        key: "bgtaskLead",
+        default: false,
+        dev_default: false,
+        label: "Agents: background tasks update the reply they started from",
+        description: "When a background task ends the way the agent's reply said it would, the \
+                      agent rewrites that reply's lead in place (`mafold edit --lead`, which keeps \
+                      every card) instead of posting a new message. A new message is kept for a \
+                      task that failed, was killed or needs someone to decide. Off = each ended \
+                      task's news comes as a reply of its own, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
+    },
     // ops 12-03 「我需要一个群space 然后替换Scheduled和Connections」, demo round 2,
     // «Build it»: a group gets a Space (its drive `group:<id>`): `scheduled/`,
     // one .toml per routine that IS the routine (`group_space.rs`), and

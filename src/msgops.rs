@@ -44,14 +44,65 @@ pub async fn pin(client: &Client, message: Option<&str>, chat: Option<&str>, unp
     Ok(())
 }
 
-pub async fn edit(client: &Client, message: &str, text: Option<&str>, file: Option<&str>) -> Result<()> {
-    let body = body_from(text, file, std::io::stdin())?;
+pub async fn edit(client: &Client, message: &str, text: Option<&str>, file: Option<&str>, lead: bool) -> Result<()> {
+    let mut body = body_from(text, file, std::io::stdin())?;
+    if lead {
+        let current = client.get_message(message).await.context("reading the message to rewrite its lead")?;
+        let content = current["content"].as_str().context("that message has no text to rewrite")?;
+        body = replace_lead(content, &body);
+    }
     client
         .call("editMessage", json!({ "message_id": message, "text": body }))
         .await
         .context("editMessage failed (only messages you sent can be edited)")?;
     println!("✓ edited {message} · {}", receipt(&body));
     Ok(())
+}
+
+/// The cards a reply opens with to show the work behind it, before its first
+/// words: what `--lead` steps over.
+const WORK_LOGS: [&str; 2] = ["mafold/run", "mafold/brain"];
+
+/// `content` with its LEAD — the words a reply opens with, after its work log
+/// and before its first card — replaced by `lead`; every card stays as it was.
+/// A background task that ended as its reply said it would rewrites that
+/// reply's lead in place (`mafold edit --lead`, flag `bgtaskLead`) instead of
+/// posting a second reply under it (ops 12-05 「这个background tasks 可以直接
+/// 修改/更新最主要的那段文字」). A reply with no words yet gets them there.
+pub(crate) fn replace_lead(content: &str, lead: &str) -> String {
+    let lead = lead.trim();
+    let trimmed = content.trim_start();
+    let log_end = WORK_LOGS
+        .iter()
+        .find(|tag| trimmed.starts_with(&format!("{{% {tag}")))
+        .and_then(|tag| {
+            let close = format!("{{% /{tag} %}}");
+            trimmed.find(&close).map(|at| at + close.len())
+        })
+        .map_or(0, |end| content.len() - trimmed.len() + end);
+    let (head, rest) = content.split_at(log_end);
+    // The lead ends where the next card opens: a tag at the start of a line.
+    let mut cut = rest.len();
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_start().starts_with("{%") {
+            cut = at;
+            break;
+        }
+        at += line.len();
+    }
+    let tail = rest[cut..].trim_start();
+    let mut out = head.trim_end().to_string();
+    for part in [lead, tail] {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// The text of a message, from what the command was given: the text itself,
@@ -122,6 +173,28 @@ pub(crate) fn receipt(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lead_is_replaced_and_every_card_stays() {
+        let reply = "{% mafold/run summary=\"Ran 2\" %}\n{% mafold/tool name=\"Bash\" %}\nx\n{% /mafold/tool %}\n{% /mafold/run %}\n\n\
+                     Building api@ + cli@.\n\nOnce it lands I restart.\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}\n\
+                     {% mafold/bgtasks n=1 %}\nt|1|done|x\n{% /mafold/bgtasks %}\n\n{% mafold/result duration=\"9s\" %}\n{}\n{% /mafold/result %}";
+        let out = replace_lead(reply, "  ✓ api@0.0.313 live, restarted.\n");
+        assert!(out.starts_with("{% mafold/run summary=\"Ran 2\" %}"), "{out}");
+        assert!(out.contains("{% /mafold/run %}\n\n✓ api@0.0.313 live, restarted.\n\n{% mafold/fold %}"), "{out}");
+        assert!(!out.contains("Building") && !out.contains("restart."), "the whole old lead goes: {out}");
+        assert!(out.ends_with("{% /mafold/result %}") && out.contains("{% mafold/bgtasks n=1 %}"), "{out}");
+    }
+
+    #[test]
+    fn a_lead_without_a_work_log_or_cards() {
+        assert_eq!(replace_lead("Waiting on CI.", "Merged."), "Merged.");
+        assert_eq!(replace_lead("Waiting on CI {% mafold/cite src=\"x\" /%}.\n\n{% mafold/ask %}\nq|a|0|b\n{% /mafold/ask %}", "Merged."),
+            "Merged.\n\n{% mafold/ask %}\nq|a|0|b\n{% /mafold/ask %}");
+        // A brain log, and no words yet: they go after it.
+        assert_eq!(replace_lead("{% mafold/brain steps=\"2\" %}\nlog\n{% /mafold/brain %}\n{% mafold/result %}\n{% /mafold/result %}", "Done."),
+            "{% mafold/brain steps=\"2\" %}\nlog\n{% /mafold/brain %}\n\nDone.\n\n{% mafold/result %}\n{% /mafold/result %}");
+    }
 
     /// A receipt that only named where a message went is how six lone "-"
     /// went unnoticed (2026-10-19/20): it has to say what went out.

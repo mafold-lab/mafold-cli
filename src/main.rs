@@ -474,6 +474,10 @@ enum Cmd {
         /// Read the full new text from a file instead.
         #[arg(long)]
         file: Option<String>,
+        /// Replace only the reply's lead — its words after the work log and
+        /// before its first card — and keep every card as it is.
+        #[arg(long)]
+        lead: bool,
     },
     /// Video generation (agent tool surface): models / submit / status / cancel.
     /// Prices are list prices for the estimate; the bill is the vendor's own
@@ -1196,8 +1200,8 @@ async fn main() -> Result<()> {
         Cmd::Pin { message, chat, unpin } => {
             msgops::pin(&Client::new(cli.base, token?), message.as_deref(), chat.as_deref(), unpin).await?
         }
-        Cmd::Edit { message, text, file } => {
-            msgops::edit(&Client::new(cli.base, token?), &message, text.as_deref(), file.as_deref()).await?
+        Cmd::Edit { message, text, file, lead } => {
+            msgops::edit(&Client::new(cli.base, token?), &message, text.as_deref(), file.as_deref(), lead).await?
         }
         Cmd::Wallet { cmd } => wallet::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Mail { cmd } => mail::run(cmd, &Client::new(cli.base, token?)).await?,

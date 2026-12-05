@@ -8924,6 +8924,12 @@ cannot be kept and the user is left waiting. Run the work to completion in the F
 it means a long single turn; if it genuinely cannot finish in one turn, say so plainly and tell the \
 user to ask you again later."
     });
+    // ops 12-05 (flag `bgtaskLead`): an ended task's news goes into the lead
+    // of the reply that started it (`bgtasks::prompt`), so that reply needn't
+    // promise a report its task card already promises.
+    if crate::bash_hook::bg_detach_supported() && crate::bgtasks::events_on() && crate::flags::enabled(crate::bgtasks::LEAD_FLAG) {
+        s.push_str(BG_LEAD_ADVICE);
+    }
     // Connections used to be deliberately left OUT of this preamble, on the
     // grounds that a granted agent calls `mafold connection call` and what it may
     // reach is answered by the grant check server-side — so a prompt block would
@@ -11588,6 +11594,13 @@ pub fn draft_ptr_path(origin_id: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("mafold-draft-{safe}.txt"))
 }
 
+/// How a reply that leaves tasks running is written, where their news goes
+/// into its lead (flag `bgtaskLead`).
+const BG_LEAD_ADVICE: &str = " When a task you leave running ends the way you said it would, you \
+will rewrite this reply's lead with what came of it rather than post another message — so write \
+the lead as where things stand (\"#2107 waiting on CI\"), and don't add \"I'll report back here\": \
+the task card under it already says so.";
+
 /// What the agent writes, alone, when a background-task update leaves it
 /// nothing worth telling the people here (`bgtasks::prompt`). A turn that says
 /// only this, and was not at work for long, leaves no message (`Quiet`).
@@ -12621,6 +12634,7 @@ fn watched_cards() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
 fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)>) {
     let tag = guest_tag(surface_tag(&wake.bot, &wake.chat_id, wake.channel_id.as_deref()), wake.guest.as_deref());
     if let Some((mid, _)) = live_msg {
+        crate::bgtasks::stamp_reply(&tag, &mid);
         watched_cards().lock().unwrap().entry(tag.clone()).or_default().push(mid);
     }
     let slot = {
@@ -12826,7 +12840,7 @@ async fn deliver_update(
     use crate::bgtasks::{Handed, Kind};
     let now = crate::bgtasks::now_ms();
     let still: Vec<&crate::bgtasks::Task> = tasks.iter().filter(|t| t.running()).collect();
-    let prompt = crate::bgtasks::prompt(&events, &still, now);
+    let prompt = crate::bgtasks::prompt(&events, &still, now, crate::flags::enabled(crate::bgtasks::LEAD_FLAG));
     println!(
         "✓ {} background-task update(s) in {tag} ({}) — to the agent",
         events.len(),
