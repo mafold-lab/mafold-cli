@@ -490,6 +490,15 @@ fn plain(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         }
                     }
                     ChatEvent::Pulse => yield Ok(Frame::append(String::new())),
+                    ChatEvent::Ran(ev) => {
+                        if before_step.is_none() {
+                            before_step = Some((tx.clone(), out_chars));
+                        }
+                        draw_thought(&mut tx, &mut thought);
+                        tx.push(&ev);
+                        tx.seal();
+                        yield Ok(Frame::append(tx.take_committed()));
+                    }
                     ChatEvent::Failed(e) => {
                         failed = Some(e);
                         break;
@@ -766,6 +775,17 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                             }
                         }
                         ChatEvent::Pulse => yield Ok(Frame::append(String::new())),
+                        // At once, as the kernel's own calls are painted.
+                        ChatEvent::Ran(ev) => {
+                            if before_step.is_none() {
+                                before_step = Some(tx.clone());
+                            }
+                            draw_thought(&mut tx, &mut thought);
+                            tx.push(&ev);
+                            if let Some(d) = catch_up(&mut sent, tx.snapshot()) {
+                                yield Ok(Frame { immediate: true, ..d });
+                            }
+                        }
                         ChatEvent::Failed(e) => {
                             failed = Some(e);
                             break 'rounds;
@@ -1263,6 +1283,32 @@ mod tap_tests {
         let events = heard(script, vec![]).await;
         assert_eq!(texts(&events), ["text:Hel", "text:lo th", "rewind:Hello th", "text:Hello there."]);
         assert!(matches!(events.last(), Some(AgentEvent::Done { .. })), "ends on Done: {events:?}");
+    }
+
+    /// A search the provider ran inside the step is drawn where it ran, on
+    /// both paths, and the kernel keeps no call for it.
+    #[tokio::test]
+    async fn a_providers_own_search_is_drawn_in_place() {
+        let ran = |id: &str| {
+            vec![
+                ChatEvent::Ran(AgentEvent::ToolCall { id: id.into(), name: "WebSearch".into(), input: json!({ "query": "q" }) }),
+                ChatEvent::Ran(AgentEvent::ToolResult { id: id.into(), text: String::new() }),
+            ]
+        };
+        let step = || {
+            let mut step = ran("ws_1");
+            step.extend([ChatEvent::Text("Found it.".into()), done("Found it.", vec![])]);
+            step
+        };
+        for plugins in [vec![], vec![Arc::new(Lookup) as Arc<dyn HarnessPlugin>]] {
+            let events = heard(vec![step()], plugins.clone()).await;
+            let call_at = events.iter().position(|e| matches!(e, AgentEvent::ToolCall { id, .. } if id == "ws_1"));
+            let result_at = events.iter().position(|e| matches!(e, AgentEvent::ToolResult { id, .. } if id == "ws_1"));
+            let answer_at = events.iter().position(|e| matches!(e, AgentEvent::Text(t) if t == "Found it."));
+            assert!(call_at.is_some() && call_at < result_at && result_at < answer_at, "{events:?}");
+            let (_, kept) = heard_and_kept(vec![step()], plugins).await;
+            assert_eq!(roles(&kept), ["user", "assistant:Found it."]);
+        }
     }
 
     #[tokio::test]

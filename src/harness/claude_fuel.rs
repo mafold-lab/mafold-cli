@@ -11,8 +11,9 @@
 //!
 //! One turn:
 //! - The first step starts `claude -p` (stream-json both ways) with the
-//!   kernel's system prompt, none of Claude Code's own tools (`--tools ""`),
-//!   and the kernel's tools offered as an MCP server of ours: `claude` starts
+//!   kernel's system prompt, none of Claude Code's own tools but its web
+//!   search and fetch ([`OWN_TOOLS`]: searching on the owner's plan, ops
+//!   12-05), and the kernel's tools offered as an MCP server of ours: `claude` starts
 //!   `mafold harness-bridge` ([`bridge_main`]), a pipe back to this process
 //!   over a loopback socket ([`Bridge`]).
 //! - Claude calling one of those tools ends the step with that call. The
@@ -35,7 +36,7 @@ use std::time::Duration;
 
 use futures_util::stream::BoxStream;
 use mafold_harness::{ChatEvent, ModelRuntime, ToolCall, TurnMsg};
-use mafold_transcript::RunStats;
+use mafold_transcript::{AgentEvent, RunStats};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -51,6 +52,12 @@ const SERVER: &str = "mafold";
 pub const BRIDGE_COMMAND: &str = "harness-bridge";
 const ADDR_ENV: &str = "MAFOLD_BRIDGE_ADDR";
 const TOKEN_ENV: &str = "MAFOLD_BRIDGE_TOKEN";
+
+/// Claude Code's own tools it keeps: searching the web and reading a page,
+/// on its owner's plan rather than the server's search on a wallet (ops
+/// 12-05: 「用codex的web search, claude同理」). `claude` runs them itself
+/// inside the step; the reply draws them as they go ([`ChatEvent::Ran`]).
+const OWN_TOOLS: &str = "WebSearch,WebFetch";
 
 /// How long Claude Code waits on one of the kernel's tools, in ms. Its own
 /// default would end a long build; a person's Stop ends the turn instead.
@@ -86,6 +93,10 @@ pub struct Spawn {
     pub history: Range<usize>,
     /// This program, which `claude` starts as the bridge.
     pub exe: PathBuf,
+    /// Claude Code's own web search and fetch ([`OWN_TOOLS`]) — for the
+    /// owner's circle only, as the computer is: a guest's turn fetches
+    /// nothing from this computer's network.
+    pub web: bool,
 }
 
 /// The turn's model, as `claude --model` takes it: a Claude id or one of its
@@ -411,6 +422,11 @@ struct Step {
     rejected: Option<(String, Option<i64>)>,
     /// An API error `claude` put in a message of its own.
     error: Option<String>,
+    /// The step's requests before the one under way: `claude` running one of
+    /// its own tools asks again inside the same step.
+    earlier: Option<RunStats>,
+    /// Claude Code's own tool uses ([`OWN_TOOLS`]) awaiting their results.
+    own: Vec<String>,
 }
 
 enum Out {
@@ -438,8 +454,18 @@ impl Step {
             "assistant" => {
                 let m = &v["message"];
                 let synthetic = m["model"].as_str() == Some("<synthetic>");
+                let mut out = Vec::new();
                 for block in m["content"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     match block["type"].as_str() {
+                        Some("tool_use") if OWN_TOOLS.split(',').any(|t| block["name"] == t) => {
+                            let id = block["id"].as_str().unwrap_or("").to_string();
+                            self.own.push(id.clone());
+                            out.push(Out::Event(ChatEvent::Ran(AgentEvent::ToolCall {
+                                id,
+                                name: block["name"].as_str().unwrap_or("").to_string(),
+                                input: block["input"].clone(),
+                            })));
+                        }
                         Some("tool_use") => {
                             let name = block["name"].as_str().unwrap_or("");
                             uses.push(Use {
@@ -452,7 +478,27 @@ impl Step {
                         _ => {}
                     }
                 }
-                Vec::new()
+                out
+            }
+            // What one of Claude Code's own tools gave back, from the
+            // `claude` that ran it.
+            "user" => {
+                let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let mut out = Vec::new();
+                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    let id = b["tool_use_id"].as_str().unwrap_or("");
+                    let Some(at) = self.own.iter().position(|o| o == id) else { continue };
+                    let id = self.own.remove(at);
+                    let text = match &b["content"] {
+                        Value::String(t) => t.clone(),
+                        c => c.as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    };
+                    out.push(Out::Event(ChatEvent::Ran(AgentEvent::ToolResult { id: id.clone(), text })));
+                    if b["is_error"].as_bool() == Some(true) {
+                        out.push(Out::Event(ChatEvent::Ran(AgentEvent::ToolStatus { id, failed: true })));
+                    }
+                }
+                out
             }
             "rate_limit_event" => {
                 let info = &v["rate_limit_info"];
@@ -476,6 +522,9 @@ impl Step {
         match e["type"].as_str().unwrap_or("") {
             "message_start" => {
                 let m = &e["message"];
+                if self.requested {
+                    self.earlier.get_or_insert_with(RunStats::default).add_request(&self.stats);
+                }
                 self.stats = usage_stats(&m["usage"]);
                 self.stats.model = m["model"].as_str().map(str::to_string);
                 self.requested = true;
@@ -539,6 +588,9 @@ impl Step {
         // an unknown that blanks the reply's total (`RunStats::add_request`).
         if !self.requested {
             self.stats.model_requests = Some(0);
+        } else if let Some(mut all) = self.earlier.take() {
+            all.add_request(&self.stats);
+            self.stats = all;
         }
         TurnMsg {
             tokens: self.stats.output_tokens.unwrap_or(0),
@@ -703,14 +755,23 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         // starts a session that carries it.
         .arg("--system-prompt-file")
         .arg(system_file)
-        // None of Claude Code's own tools, skills or settings: what it can do
-        // is what the kernel offers, as on every other fuel.
-        .args(["--tools", ""])
+        // None of Claude Code's own tools, skills or settings but its web
+        // search and fetch: what else it can do is what the kernel offers,
+        // as on every other fuel.
+        .args(["--tools", if spawn.web { OWN_TOOLS } else { "" }])
         .arg("--disable-slash-commands")
         .args(["--setting-sources", ""])
         .arg("--strict-mcp-config");
+    let mut allowed: Vec<String> = Vec::new();
     if let Some(f) = mcp_file {
-        cmd.arg("--mcp-config").arg(f).arg("--allowedTools").arg(format!("mcp__{SERVER}"));
+        cmd.arg("--mcp-config").arg(f);
+        allowed.push(format!("mcp__{SERVER}"));
+    }
+    if spawn.web {
+        allowed.push(OWN_TOOLS.into());
+    }
+    if !allowed.is_empty() {
+        cmd.arg("--allowedTools").arg(allowed.join(","));
     }
     if let Some(m) = &spawn.model {
         cmd.arg("--model").arg(m);
@@ -1214,6 +1275,71 @@ mod tests {
         assert_eq!(uses.len(), 1);
         assert_eq!(uses[0].name, "Bash");
         assert_eq!(uses[0].id, "toolu_1");
+    }
+
+    /// Claude Code's own search runs inside the step: drawn as a call and its
+    /// result, never handed to the kernel, and the request after it counted
+    /// with the one before.
+    #[test]
+    fn its_own_search_is_drawn_and_both_requests_counted() {
+        let session = Mutex::new(None);
+        let mut uses = Vec::new();
+        let mut step = Step::default();
+        let mut events = Vec::new();
+        for l in [
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_ws","name":"WebSearch","input":{"query":"nvda close"}}]}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":24}}}"#,
+            r#"{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"tool_use_id":"toolu_ws","type":"tool_result","content":"Web search results"}]}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":20,"output_tokens":1}}}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"138.81"}}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s-1","result":"138.81"}"#,
+        ] {
+            events.extend(step.read(&line(l), &mut uses, &session));
+        }
+        assert!(uses.is_empty(), "nothing for the bridge to wait on");
+        let Some(Out::End(ChatEvent::Done(m))) = events.pop() else { panic!("ends on Done") };
+        assert_eq!((m.content.as_str(), m.stop_reason.as_deref()), ("138.81", Some("end_turn")));
+        assert!(m.calls.is_empty());
+        assert_eq!((m.input_tokens, m.tokens, m.stats.model_requests), (30, 31, Some(2)));
+        let shown: Vec<String> = events
+            .iter()
+            .map(|o| match o {
+                Out::Event(ChatEvent::Ran(AgentEvent::ToolCall { id, name, input })) => format!("call:{id}:{name}:{}", input["query"]),
+                Out::Event(ChatEvent::Ran(AgentEvent::ToolResult { id, text })) => format!("result:{id}:{text}"),
+                Out::Event(ChatEvent::Text(t)) => format!("text:{t}"),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(shown, ["call:toolu_ws:WebSearch:\"nvda close\"", "result:toolu_ws:Web search results", "text:138.81"]);
+    }
+
+    /// The owner's circle gets Claude Code's search and fetch beside the
+    /// kernel's tools; a guest's turn gets none of Claude Code's own.
+    #[test]
+    fn web_tools_only_for_the_owners_circle() {
+        let args = |web: bool| -> Vec<String> {
+            let spawn = Spawn {
+                workdir: PathBuf::from("."),
+                env: Vec::new(),
+                model: None,
+                effort: None,
+                resume: None,
+                history: 0..0,
+                exe: PathBuf::from("mafold"),
+                web,
+            };
+            let cmd = command(&spawn, Path::new("p"), Some(Path::new("m.json")), None);
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let after = |a: &[String], flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].clone());
+        let on = args(true);
+        assert_eq!(after(&on, "--tools").as_deref(), Some("WebSearch,WebFetch"));
+        assert_eq!(after(&on, "--allowedTools").as_deref(), Some("mcp__mafold,WebSearch,WebFetch"));
+        let off = args(false);
+        assert_eq!(after(&off, "--tools").as_deref(), Some(""));
+        assert_eq!(after(&off, "--allowedTools").as_deref(), Some("mcp__mafold"));
     }
 
     /// A refused turn says which window refused it, so the seat can move on.

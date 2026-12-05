@@ -51,8 +51,10 @@ pub struct ServerTools {
 impl ServerTools {
     /// What the server adds to the turn writing `draft`, asked over the
     /// agent's own token. `None` when it adds nothing, or can't say.
-    pub async fn ask(client: &Client, draft: &str, copies: PathBuf) -> Option<Self> {
-        let offered = match client.call("turnTools", json!({ "draft": draft, "memory": true })).await {
+    /// `search`: whether the turn wants the server's search — not when its
+    /// model searches on its owner's plan.
+    pub async fn ask(client: &Client, draft: &str, search: bool, copies: PathBuf) -> Option<Self> {
+        let offered = match client.call("turnTools", json!({ "draft": draft, "memory": true, "search": search })).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("server tools: none for reply {draft} — {}", crate::logfile::one_line(&format!("{e:#}")));

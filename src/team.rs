@@ -33,6 +33,98 @@ use std::time::{Duration, Instant};
 /// What an agent says, alone, in its deciding turn when it leads this round.
 pub const LEAD: &str = "[[lead]]";
 
+/// The second version of a round (ops 12-05, #agent team 协作, flag `teamRound`):
+/// every agent a PERSON @-s decides, team file or not, whether it leads, waits
+/// for the lead's @, or was only mentioned (「有时候 我@他们 并不是要他们工作 …
+/// 他们完全不应该参与」, 「所有@ 都应该wake … 你不能立如此如此多的规矩教育用户」).
+/// The round is handed on in the main chat, three lines a turn with the rest
+/// in `mafold/fold`, and the lead closes it with a conclusion and folds what
+/// came between into a capsule (「在mainchat进行交接 … 最后需要一个最终结语 …
+/// create capsule 把中间过程折叠起来」, «Only the lead»).
+pub const FLAG: &str = "teamRound";
+
+/// A deciding turn's answer: part of the work, waiting for the lead's @.
+pub const WAIT: &str = "[[wait]]";
+
+/// A deciding turn's answer: only mentioned, nothing asked of it.
+pub const OUT: &str = "[[out]]";
+
+/// What a deciding turn said (`FLAG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Lead,
+    Wait,
+    Out,
+}
+
+/// Read a deciding turn's ANSWER (its thinking already stripped). Exactly one
+/// marker decides; none, or more than one, is `Wait` — the safe middle: it
+/// says nothing unless the lead calls it or nobody leads at all.
+pub fn verdict(answer: &str) -> Verdict {
+    let lead = answer.contains(LEAD);
+    let out = answer.contains(OUT);
+    let wait = answer.contains(WAIT) || answer.contains("[[silent]]");
+    match (lead, wait, out) {
+        (true, false, false) => Verdict::Lead,
+        (false, false, true) => Verdict::Out,
+        _ => Verdict::Wait,
+    }
+}
+
+/// A round of the second version, as this daemon saw it start: who a
+/// person's message called, so the hand-offs inside it stay in the main chat
+/// and each turn is told it is in one. In memory: a restarted daemon forgets
+/// a round, and its turns in it go back to the ordinary rules.
+#[derive(Debug, Clone)]
+pub struct Live {
+    /// Everyone it called, in @ order, lowercased.
+    pub seats: Vec<String>,
+    /// This agent leads it.
+    pub leading: bool,
+    at: Instant,
+}
+
+/// How long a round counts as going on after it started.
+const ROUND_LIFE: Duration = Duration::from_secs(2 * 3600);
+
+fn rounds() -> &'static Mutex<HashMap<String, Live>> {
+    static R: OnceLock<Mutex<HashMap<String, Live>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn surface(conv: &str, channel: Option<&str>) -> String {
+    format!("{conv}#{}", channel.unwrap_or(""))
+}
+
+/// A person's message called several agents, this one among them: a round
+/// starts on this surface (the last one there ends).
+pub fn begin(conv: &str, channel: Option<&str>, seats: &[String]) {
+    let live = Live {
+        seats: seats.iter().map(|s| s.to_lowercase()).collect(),
+        leading: false,
+        at: Instant::now(),
+    };
+    let mut r = rounds().lock().unwrap_or_else(|e| e.into_inner());
+    r.retain(|_, l| l.at.elapsed() < ROUND_LIFE);
+    r.insert(surface(conv, channel), live);
+}
+
+/// This agent took the lead of the round on this surface.
+pub fn lead(conv: &str, channel: Option<&str>) {
+    if let Some(l) = rounds().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&surface(conv, channel)) {
+        l.leading = true;
+    }
+}
+
+/// The round going on on this surface, when `sender` (lowercased) sits in it:
+/// its message is a hand-off inside the round.
+pub fn handed_in(conv: &str, channel: Option<&str>, sender: &str) -> Option<Live> {
+    let r = rounds().lock().unwrap_or_else(|e| e.into_inner());
+    r.get(&surface(conv, channel))
+        .filter(|l| l.at.elapsed() < ROUND_LIFE && l.seats.iter().any(|s| s.eq_ignore_ascii_case(sender)))
+        .cloned()
+}
+
 /// How long a group whose Space this agent may not reach is left alone before
 /// asking again (the flag may open, the agent may be let in).
 const RECHECK: Duration = Duration::from_secs(600);
@@ -222,6 +314,50 @@ pub fn decide_frame(me: &str, seats: &[Seat], team: &str) -> String {
     )
 }
 
+/// The deciding turn of the second version (`FLAG`): lead, wait or out. The
+/// team file is read when there is one; without it the first @ that is asked
+/// to do something leads.
+pub fn decide_frame_v2(me: &str, seats: &[Seat], team: Option<&str>) -> String {
+    let order = seats.iter().map(named).collect::<Vec<_>>().join(" → ");
+    let pos = seats.iter().position(|s| s.handle.eq_ignore_ascii_case(me)).map_or(0, |i| i + 1);
+    let team = match team.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("这个群的 Space 里 memory/team.md 写着这个团队怎么协作:\n---\n{t}\n---\n"),
+        None => String::new(),
+    };
+    format!(
+        "[团队分工 —— 这一步不会出现在聊天里。下面这条消息里 @ 了这几位,按出现的顺序:{order};你是第 {pos} 个。\
+{team}被 @ 不一定是叫你干活:人常常只是在交代任务时提到某个 agent(「照 @x 的做法」「@x 不用管」)。\
+读完整条消息,只判断你自己是哪一种,只回复一个标记:\n\
+`{LEAD}` —— 这条消息主要是要你来做,或 team.md 把这类事交给了你;一轮只有一位牵头,拿不准时让给要干活的人里最先被 @ 的那位;\n\
+`{WAIT}` —— 要你做其中一部分,等牵头的 @ 你再开口;\n\
+`{OUT}` —— 你只是被提到,没让你做任何事,这一轮你不开口。\n\
+别回答这条消息、别用任何工具、别写别的字。]"
+    )
+}
+
+/// How the second version's round is run (`FLAG`), told to every turn in it.
+/// `lead`: this agent leads it, and closes it.
+pub fn round_frame(conv: &str, lead: bool, others: &[String]) -> String {
+    let others = others.iter().map(|u| format!("@{u}")).collect::<Vec<_>>().join(" ");
+    let mut s = format!(
+        "[团队一轮 —— 一起被叫的还有 {others}。整轮在主聊天里接力,不开 thread,你的回复就落在主聊天。\
+① 回复正文最多手机三行(约 110 个字母 / 55 个汉字):这一步的结论;证据、数字、步骤、来源都放进它下面的 \
+`{{% mafold/fold %}}` 卡(每行 `row|标题|几个字的摘要`,下面几行是这一行的细节,最多 8 行,`{{% /mafold/fold %}}` 收尾)。\
+② 要谁接着做,就在回复最后另起一行、以 @他 开头写给他(写在句中的 @ 叫不醒);只叫真要干活的,只是被提到的 agent 别叫。\
+③ 你这一步做完、不需要任何人接,就别 @ 任何 AI。"
+    );
+    if lead {
+        s.push_str(&format!(
+            "\n④ 你牵头,也由你收尾:等需要的人都做完,写这一轮的最终结语 —— 三行结论 + mafold/fold,不 @ 任何 AI。\
+结语发出之前,先把从你的第一条交接到最后一步的中间消息折叠成一个胶囊(不含最开始的提问,也不含结语):\
+`mafold capsule {conv} <消息id> <消息id> … --summary \"一句话:怎么走到这个结论的\"`(`mafold read` 能看到 id)。\
+只有一条中间消息、或这一轮你一个人就做完了,就不用折叠。"
+        ));
+    }
+    s.push(']');
+    s
+}
+
 /// What the agent that leads is told about the team, inside the floor's frame.
 pub fn lead_note(team: &str, by_default: bool) -> String {
     let why = if by_default { "没有别人接这一轮;你是第一个被 @ 的,你来牵头。" } else { "这一轮由你牵头。" };
@@ -264,6 +400,46 @@ mod tests {
         assert_eq!(round(Some("- 安卓归 opus48"), &two), Round::Decide);
         let cjk = [seat("fei_pota:claude-code", "脆脆"), seat("eons:deepseek", "DeepSeek")];
         assert_eq!(round(Some("- 文案让脆脆来"), &cjk), Round::Decide);
+    }
+
+    #[test]
+    fn a_deciding_answer_counts_only_when_it_is_one_marker() {
+        assert_eq!(verdict("[[lead]]"), Verdict::Lead);
+        assert_eq!(verdict(" [[out]]\n"), Verdict::Out);
+        assert_eq!(verdict("[[wait]]"), Verdict::Wait);
+        assert_eq!(verdict("[[silent]]"), Verdict::Wait, "the first version's answer still waits");
+        assert_eq!(verdict(""), Verdict::Wait, "no answer: wait, never lead");
+        assert_eq!(verdict("[[lead]] or [[out]]"), Verdict::Wait, "two answers say nothing");
+        assert_eq!(verdict("[[out]] [[wait]]"), Verdict::Wait);
+    }
+
+    #[test]
+    fn the_second_deciding_frame_offers_three_answers_and_reads_the_file_when_there_is_one() {
+        let s = [seat("opsdu:claude-code", "ops"), seat("claude", "Claude")];
+        let f = decide_frame_v2("claude", &s, None);
+        assert!(f.contains("你是第 2 个") && f.contains(LEAD) && f.contains(WAIT) && f.contains(OUT));
+        assert!(!f.contains("team.md 写着"), "no file, no file section");
+        assert!(decide_frame_v2("claude", &s, Some("- 安卓 Rei 牵头")).contains("- 安卓 Rei 牵头"));
+    }
+
+    #[test]
+    fn only_the_lead_is_told_to_close_and_fold() {
+        let others = ["claude".to_string()];
+        let lead = round_frame("c1", true, &others);
+        assert!(lead.contains("mafold capsule c1") && lead.contains("@claude"));
+        assert!(!round_frame("c1", false, &others).contains("mafold capsule"));
+    }
+
+    #[test]
+    fn a_round_is_found_for_its_seats_on_its_surface_only() {
+        let seats = ["Scout".to_string(), "analyst".to_string()];
+        begin("conv-r", Some("ch"), &seats);
+        assert!(handed_in("conv-r", Some("ch"), "scout").is_some());
+        assert!(handed_in("conv-r", Some("ch"), "eons:x").is_none(), "not a seat");
+        assert!(handed_in("conv-r", None, "scout").is_none(), "another surface");
+        assert!(!handed_in("conv-r", Some("ch"), "analyst").unwrap().leading);
+        lead("conv-r", Some("ch"));
+        assert!(handed_in("conv-r", Some("ch"), "analyst").unwrap().leading);
     }
 
     #[test]

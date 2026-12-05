@@ -21,6 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use mafold_transcript::AgentEvent;
 use mafold_types::connections::codex;
 use serde_json::{json, Value};
 
@@ -260,6 +261,10 @@ pub enum Event {
     /// still lie about them, which is why the caller cross-checks the
     /// reported output against the text it actually received.
     Completed(Option<TokenUsage>),
+    /// A web search the endpoint ran of its own, off its finished
+    /// `web_search_call` item: the call and its result, as the reply draws
+    /// them ([`searched`]).
+    Searched([AgentEvent; 2]),
 }
 
 /// Incremental SSE reader. The device guarantees complete LINES per chunk,
@@ -305,6 +310,9 @@ impl SseParser {
                 }
                 "response.output_item.done" => {
                     if let Some(item) = v.get("item") {
+                        if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+                            out.push(Event::Searched(searched(item)));
+                        }
                         if item.get("type").and_then(Value::as_str) == Some("function_call") {
                             out.push(Event::Call {
                                 call_id: item
@@ -355,6 +363,30 @@ impl SseParser {
     pub fn take_progress(&mut self) -> bool {
         std::mem::take(&mut self.progressed)
     }
+}
+
+/// One finished `web_search_call` as the reply draws it: a search by its
+/// query, or a page it opened (or looked through) by its address — the cards
+/// Claude Code's WebSearch and WebFetch draw. The endpoint hands back no
+/// results of it, only that it ran; the model read them.
+fn searched(item: &Value) -> [AgentEvent; 2] {
+    let id = item["id"].as_str().unwrap_or_default().to_string();
+    let a = &item["action"];
+    let (name, input) = match a["type"].as_str().unwrap_or("search") {
+        "open_page" | "find_in_page" => ("WebFetch", json!({ "url": a["url"], "pattern": a["pattern"] })),
+        _ => {
+            let query = a["query"].as_str().map(str::to_string).or_else(|| {
+                let all: Vec<&str> = a["queries"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                (!all.is_empty()).then(|| all.join(" · "))
+            });
+            ("WebSearch", json!({ "query": query.unwrap_or_default() }))
+        }
+    };
+    let failed = item["status"].as_str().is_some_and(|s| s == "failed");
+    [
+        AgentEvent::ToolCall { id: id.clone(), name: name.into(), input },
+        AgentEvent::ToolResult { id, text: if failed { "failed".into() } else { String::new() } },
+    ]
 }
 
 /// The priced usage out of a `response.completed` frame.
@@ -512,6 +544,9 @@ pub struct CodexResponsesRuntime {
     /// prompt cache is held under.
     session: String,
     reasoning_effort: Option<String>,
+    /// The endpoint's own web search goes with the turn's tools: searching
+    /// on the owner's plan, not on anybody's wallet (ops 12-05).
+    web_search: bool,
 }
 
 impl CodexResponsesRuntime {
@@ -525,6 +560,7 @@ impl CodexResponsesRuntime {
             model,
             session,
             reasoning_effort: None,
+            web_search: false,
         }
     }
 
@@ -536,6 +572,13 @@ impl CodexResponsesRuntime {
 
     pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
         self.reasoning_effort = effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+        self
+    }
+
+    /// Offer the endpoint's own web search (`{"type":"web_search"}`, as
+    /// Codex itself does) alongside the turn's tools.
+    pub fn with_web_search(mut self, on: bool) -> Self {
+        self.web_search = on;
         self
     }
 
@@ -572,6 +615,11 @@ impl CodexResponsesRuntime {
     fn body(&self, messages: &[Value], tools: Option<&Value>, model: &str) -> Value {
         let mut body = build_request_from_chat(model, messages, tools);
         body["prompt_cache_key"] = json!(self.session);
+        if self.web_search {
+            if let Some(tools) = body["tools"].as_array_mut() {
+                tools.push(json!({ "type": "web_search" }));
+            }
+        }
         let mut reasoning = json!({ "summary": "auto" });
         if let Some(e) = effort_for(self.reasoning_effort.as_deref(), model) {
             reasoning["effort"] = json!(e);
@@ -699,6 +747,11 @@ pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: S
                     // not a broken stream, so not asked again.
                     Event::Failed(why) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {why}"))); return; }
                     Event::Completed(u) => { usage = u; completed = true; }
+                    Event::Searched(drawn) => {
+                        for ev in drawn {
+                            yield Attempt::Event(ChatEvent::Ran(ev));
+                        }
+                    }
                 }
             }
             if parser.take_progress() && last_pulse.elapsed() >= PULSE_EVERY {
@@ -1231,6 +1284,44 @@ mod tests {
         assert_eq!(body["prompt_cache_key"], "sess-1");
         assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(body["tools"][0]["name"], "Read");
+    }
+
+    /// On the owner's plan the step offers Codex's own web search beside the
+    /// turn's tools, and each search it ran is drawn as it finishes — a query
+    /// as a search, a page it opened by its address — before the answer.
+    #[tokio::test]
+    async fn the_plans_own_web_search_is_offered_and_drawn() {
+        let (url, seen) = upstream(vec![sse(&[
+            r#"{"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"nvda close"}}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://example.com/q"}}}"#,
+            r#"{"type":"response.output_text.delta","delta":"It closed at 138.81."}"#,
+            r#"{"type":"response.completed","response":{"model":"gpt-5.6-sol","usage":{"input_tokens":50,"output_tokens":7}}}"#,
+        ])])
+        .await;
+        let rt = CodexResponsesRuntime::new(Logins::new(&["at-fake-1"]), "gpt-5.6-sol".into(), "s".into()).with_url(url).with_web_search(true);
+        let events = run(rt).await;
+        let ran: Vec<&AgentEvent> = events.iter().filter_map(|e| match e { ChatEvent::Ran(ev) => Some(ev), _ => None }).collect();
+        assert!(matches!(ran[0], AgentEvent::ToolCall { id, name, input } if id == "ws_1" && name == "WebSearch" && input["query"] == "nvda close"), "{ran:?}");
+        assert!(matches!(ran[1], AgentEvent::ToolResult { id, .. } if id == "ws_1"));
+        assert!(matches!(ran[2], AgentEvent::ToolCall { name, input, .. } if name == "WebFetch" && input["url"] == "https://example.com/q"), "{ran:?}");
+        assert_eq!(ran.len(), 4);
+        let said = events.iter().position(|e| matches!(e, ChatEvent::Text(_))).unwrap();
+        assert!(events.iter().position(|e| matches!(e, ChatEvent::Ran(_))).unwrap() < said, "drawn before the answer");
+        let Some(ChatEvent::Done(m)) = events.last() else { panic!("no step") };
+        assert!(m.calls.is_empty(), "nothing for the kernel to run");
+        let body: Value = serde_json::from_str(seen.lock().unwrap()[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["tools"][0]["name"], "Read");
+        assert_eq!(body["tools"][1], json!({ "type": "web_search" }));
+    }
+
+    /// Off by default: the API-key door and a guest's turn search nothing on it.
+    #[tokio::test]
+    async fn without_it_no_web_search_is_offered() {
+        let (url, seen) = upstream(vec![sse(STEP)]).await;
+        run(CodexResponsesRuntime::new(Logins::new(&["at-fake-1"]), "gpt-5.6-sol".into(), "s".into()).with_url(url)).await;
+        let body: Value = serde_json::from_str(seen.lock().unwrap()[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     }
 
     /// A refused login is renewed once, and the step asked again on the new

@@ -514,9 +514,12 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         extra.push(("MAFOLD_SURFACE".into(), surface.clone()));
         plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), computer::shell_env(&env, extra), proc.clone())));
         // …and what the server adds: searching the web and reading a page, on
-        // the owner's wallet (`server_tools`).
+        // the owner's wallet (`server_tools`) — but on a plan that searches
+        // of its own (Codex's web search, Claude Code's WebSearch), the
+        // plan's search, which nobody's wallet pays for (ops 12-05).
+        let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_));
         if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
-            if let Some(server) = server_tools::ServerTools::ask(client, &draft, copies.to_path_buf()).await {
+            if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, copies.to_path_buf()).await {
                 plugins.push(Arc::new(server));
             }
         }
@@ -552,7 +555,9 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         Engine::Anthropic(runtime) => Arc::new(runtime),
         // The conversation's session keys Codex's prompt cache.
         Engine::Codex(login, model) => Arc::new(
-            mafold_harness::CodexResponsesRuntime::new(login, model, session.clone()).with_reasoning_effort(effort.clone()),
+            mafold_harness::CodexResponsesRuntime::new(login, model, session.clone())
+                .with_reasoning_effort(effort.clone())
+                .with_web_search(!mount.guest),
         ),
         Engine::Claude(model) => {
             let engine = Arc::new(ClaudeEngine::new(claude_fuel::Spawn {
@@ -563,6 +568,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
                 resume: claude_session(&dir, &session, &print),
                 history: kept,
                 exe: claude_fuel::bridge_exe(&env),
+                web: !mount.guest,
             }));
             on_claude = Some(engine.clone());
             engine
@@ -1135,8 +1141,8 @@ sys.stdin.read()
         let lines: Vec<Value> = std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let argv: Vec<&str> = lines[0]["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let flag = |name: &str| argv.iter().position(|a| *a == name).and_then(|i| argv.get(i + 1)).copied();
-        assert_eq!(flag("--tools"), Some(""), "none of Claude Code's own tools: {argv:?}");
-        assert_eq!(flag("--allowedTools"), Some("mcp__mafold"));
+        assert_eq!(flag("--tools"), Some("WebSearch,WebFetch"), "of Claude Code's own tools, its web search and fetch alone: {argv:?}");
+        assert_eq!(flag("--allowedTools"), Some("mcp__mafold,WebSearch,WebFetch"));
         assert_eq!(flag("--setting-sources"), Some(""));
         assert_eq!(flag("--model"), Some("opus"));
         assert!(argv.contains(&"--strict-mcp-config") && argv.contains(&"--disable-slash-commands") && !argv.contains(&"--resume"), "{argv:?}");
@@ -1492,7 +1498,7 @@ sys.stdin.read()
         assert!(answered["content"].as_str().unwrap().contains("https://mafold.com"), "{answered}");
         let calls = calls.lock().unwrap();
         assert_eq!(calls[0].0, "turnTools");
-        assert_eq!(calls[0].1, json!({ "draft": draft, "memory": true }));
+        assert_eq!(calls[0].1, json!({ "draft": draft, "memory": true, "search": true }));
         assert_eq!(calls[1].0, "turnToolCall");
         assert_eq!(calls[1].1["draft"], json!(draft));
         assert_eq!(calls[1].1["name"], "web_search");

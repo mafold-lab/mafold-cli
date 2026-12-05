@@ -38,6 +38,7 @@ mod drafts;
 mod drive;
 mod flagcmd;
 mod flags;
+mod inline_draft;
 mod fuel;
 mod harness;
 mod inbox;
@@ -303,6 +304,19 @@ enum Cmd {
         /// What you are doing, e.g. 在合并 #2102.
         #[arg(trailing_var_arg = true, required = true)]
         text: Vec<String>,
+    },
+    /// Fold messages behind a one-line pill everyone in the chat sees (a
+    /// capsule): the lead of a team round folds what came between the question
+    /// and its conclusion. Anyone can open it or take it away.
+    Capsule {
+        /// The conversation id.
+        chat: String,
+        /// The messages to fold (`mafold read --ids` shows them).
+        #[arg(required = true)]
+        messages: Vec<String>,
+        /// What the pill says, one line.
+        #[arg(long)]
+        summary: String,
     },
     /// React to a message with an emoji (`--remove` takes it back).
     React {
@@ -1119,6 +1133,9 @@ async fn main() -> Result<()> {
             .await?
         }
         Cmd::Doing { text } => doing::set(&text.join(" "))?,
+        Cmd::Capsule { chat, messages, summary } => {
+            capsule(&Client::new(cli.base, token?), &chat, &messages, &summary).await?
+        }
         Cmd::React { message, emoji, remove } => {
             react(&Client::new(cli.base, token?), &message, &emoji, remove).await?
         }
@@ -1931,6 +1948,25 @@ async fn send(
     }
     let id = sent["id"].as_str().map(|id| format!(" · #{id}")).unwrap_or_default();
     println!("✓ sent to {label}{id} · {}", msgops::receipt(text));
+    Ok(())
+}
+
+async fn capsule(client: &Client, chat: &str, messages: &[String], summary: &str) -> Result<()> {
+    let summary = summary.trim();
+    anyhow::ensure!(!summary.is_empty(), "--summary is empty: say in one line what the folded messages were");
+    if env_flag("MAFOLD_SEND_DRY") {
+        journal(&serde_json::json!({ "kind": "capsule", "dry": true, "chat": chat, "message_ids": messages }));
+        println!("✓ (dry-run) would fold {} message(s)", messages.len());
+        return Ok(());
+    }
+    let cap = client
+        .call(
+            "createCapsule",
+            serde_json::json!({ "conversation_id": chat, "message_ids": messages, "summary": summary }),
+        )
+        .await?;
+    journal(&serde_json::json!({ "kind": "capsule", "chat": chat, "message_ids": messages }));
+    println!("✓ folded {} message(s) · capsule {}", messages.len(), cap.get("id").and_then(|v| v.as_str()).unwrap_or("?"));
     Ok(())
 }
 

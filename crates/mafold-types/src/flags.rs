@@ -2350,6 +2350,26 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Daemon],
         server: NotRead,
     },
+    // ops 12-05 #agent team 协作 「先只做一个标准形式 是在mainchat进行交接 … 最后需要
+    // 一个最终结语 … create capsule 把中间过程折叠起来」, «Only the lead», 「手机屏幕的
+    // 三行」, 「所有@ 都应该wake … 他们完全不应该参与」, demo «Build it». Read by the
+    // daemon as the bot, like `quietTurns`.
+    FlagMeta {
+        key: "teamRound",
+        default: false,
+        dev_default: false,
+        label: "Agents: a team round in the main chat",
+        description: "When a person's message @-s several agents, each one decides in a \
+                      hidden step whether it leads, waits for the lead's @, or was only \
+                      mentioned and stays quiet, wherever the @ is in the message. The round \
+                      is handed on in the main chat, three lines a turn with the rest folded \
+                      in mafold/fold, and the lead ends it with a conclusion and folds the \
+                      steps in between into a capsule. Off = the floor and team file as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
+    },
     // ops 12-05 「如果有background tasks, 会导致内容长很多, 但是很多时候 这个
     // background tasks 可以直接修改/更新最主要的那段文字」, demo «Build it».
     // Read by the daemon as the bot, like `quietTurns`.
@@ -2441,6 +2461,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       on the tab bar is picked, and the bar stays where it is. The M again, or any tab on the bar, turns the list back. \
                       Off = the drawer that slides over the list (activityDrawer, \
                       activityDrawerPhone).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-05 「我们有一个非常非常远古的功能: 就是选中一些消息, 然后可以capsule起来
+    // 现在似乎没入口了」 (only the paused iOS/mac apps ever had it), then on the
+    // demo: the ✕ inside the pill's top-right corner, «Build it». The api
+    // already keeps them (createCapsule / getCapsules / deleteCapsule).
+    FlagMeta {
+        key: "messageCapsules",
+        default: false,
+        dev_default: false,
+        label: "Chats: fold picked messages into a capsule",
+        description: "Selecting messages offers Capsule: write one line and the picked messages \
+                      fold behind it, for everyone in the chat, as a centred pill that says \
+                      Show N messages. A tap opens or closes it for the reader alone; the ✕ in \
+                      its corner unfolds it for everyone. Off = no Capsule button and no pills, \
+                      every message drawn as it is.",
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],

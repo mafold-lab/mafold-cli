@@ -517,6 +517,11 @@ pub enum ChatEvent {
     /// `resets_at` (unix seconds) when the gateway said when it lifts —
     /// mafold-router puts it in the 429 body; a bare `retry-after` works too.
     QuotaExhausted { kind: String, resets_at: Option<i64>, detail: String },
+    /// A tool the provider ran inside the step, of its own (Codex's web
+    /// search, Claude Code's WebSearch and WebFetch): drawn on the reply as it
+    /// happens — a call, then its result. The kernel runs nothing for it and
+    /// hands nothing back; the provider already has.
+    Ran(mafold_transcript::AgentEvent),
     /// The step's stream broke after it had shown some text or thinking, and
     /// the runtime is asking again from the top ([`STREAM_RETRY_AFTER`]):
     /// everything this step yielded so far is void. The kernel takes it back
