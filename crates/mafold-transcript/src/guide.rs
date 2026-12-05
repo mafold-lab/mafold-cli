@@ -25,9 +25,11 @@ pub enum Reader {
 }
 
 /// How to write cards, with `cards` (the agent's own menu,
-/// [`catalog::offer`]) listed in the middle.
+/// [`catalog::offer`]) listed in the middle — after how a reply is shaped,
+/// when a card on the menu says ([`catalog::reply_shape`]).
 pub fn cards(cards: &[OfferedCard], reader: Reader) -> String {
-    let mut s = String::from(
+    let mut s = catalog::reply_shape(cards);
+    s.push_str(
         "You can embed CARDS in your reply: write a Markdoc tag inline and Mafold renders it as a \
 native card. Write the tag directly — do NOT wrap it in a code fence or escape it. \
 A card reference is ALWAYS `owner/slug` — a bare name renders as \"Unsupported card\":\n  \
@@ -220,8 +222,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reply_rule_opens_the_guide() {
+        let menu = vec![OfferedCard { id: "mafold/fold".into(), doc: Some("Rows.".into()), reply: Some("Lead first.".into()), ..Default::default() }];
+        let s = cards(&menu, Reader::Computer);
+        assert!(s.starts_with("HOW YOUR REPLY IS SHAPED"), "{s}");
+        assert!(s.find("Lead first.").unwrap() < s.find("You can embed CARDS").unwrap());
+    }
+
+    #[test]
     fn both_readers_get_the_same_card_teaching_and_their_own_state_tool() {
-        let menu = vec![OfferedCard { id: "mafold/media".into(), doc: Some("Pictures.".into()), example: None }];
+        let menu = vec![OfferedCard { id: "mafold/media".into(), doc: Some("Pictures.".into()), ..Default::default() }];
         let computer = cards(&menu, Reader::Computer);
         let token = cards(&menu, Reader::Token);
         for s in [&computer, &token] {

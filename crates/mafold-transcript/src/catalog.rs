@@ -23,12 +23,13 @@
 //!     told about a card whose service is shut for this reader writes one that
 //!     renders empty;
 //!   * everything else is on offer, with its `doc` and `example` when the
-//!     manifest has them.
+//!     manifest has them, and its `reply` / `remind` when it shapes the whole
+//!     reply rather than one part of it.
 
 use serde_json::Value;
 
 /// One card an agent may write this turn, with what its manifest tells agents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OfferedCard {
     /// Fully qualified `owner/slug` — a bare slug renders as "Unsupported card".
     pub id: String,
@@ -36,6 +37,14 @@ pub struct OfferedCard {
     pub doc: Option<String>,
     /// `agent.example`: the card written out, ready to copy.
     pub example: Option<String>,
+    /// `agent.reply`: how a whole reply is shaped while this card is on offer
+    /// — said at the TOP of the guide, not among the cards. ops 12-05: the
+    /// fold card's length rule sat in its notes, deep in the prompt, and a
+    /// 34-step turn wrote a 590-letter lead with the rule in hand.
+    pub reply: Option<String>,
+    /// `agent.remind`: that rule in one line, said again at the end of every
+    /// turn's message — the last thing the model reads before it starts.
+    pub remind: Option<String>,
 }
 
 /// Is `id` on offer to an agent, given its manifest's `agent` block and
@@ -62,7 +71,13 @@ pub fn offer(id: &str, agent: Option<&Value>, flag_on: impl Fn(&str) -> bool) ->
             .filter(|t| !t.is_empty())
             .map(str::to_string)
     };
-    Some(OfferedCard { id: id.to_string(), doc: text("doc"), example: text("example") })
+    Some(OfferedCard {
+        id: id.to_string(),
+        doc: text("doc"),
+        example: text("example"),
+        reply: text("reply"),
+        remind: text("remind"),
+    })
 }
 
 /// The catalog as prompt text: every card with notes, each followed by its
@@ -91,6 +106,23 @@ pub fn render(cards: &[OfferedCard]) -> String {
         s.push('.');
     }
     s.trim_end().to_string()
+}
+
+/// The `reply` rules of the cards on offer, as the guide's opening section —
+/// empty when no card brings one.
+pub fn reply_shape(cards: &[OfferedCard]) -> String {
+    let rules: Vec<&str> = cards.iter().filter_map(|c| c.reply.as_deref()).collect();
+    if rules.is_empty() {
+        return String::new();
+    }
+    format!("HOW YOUR REPLY IS SHAPED — read this again before you write your final reply:\n{}\n\n", rules.join("\n"))
+}
+
+/// The `remind` lines of the cards on offer, for the end of a turn's message
+/// — `None` when no card brings one.
+pub fn reply_reminder(cards: &[OfferedCard]) -> Option<String> {
+    let lines: Vec<&str> = cards.iter().filter_map(|c| c.remind.as_deref()).collect();
+    (!lines.is_empty()).then(|| format!("\n\n[Before your final reply: {}]", lines.join(" ")))
 }
 
 /// What a `mafold/html` page can reach — one sentence for every runtime. The
@@ -131,6 +163,26 @@ pub fn noted_cards_beat_html(cards: &[OfferedCard]) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_card_that_shapes_the_reply_says_so_first_and_last() {
+        let fold = offer(
+            "mafold/fold",
+            Some(&json!({ "flag": "foldReplies", "doc": "Folded rows.", "reply": "Lead: 1–2 sentences.", "remind": "lead in 1–2 sentences." })),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(fold.reply.as_deref(), Some("Lead: 1–2 sentences."));
+        let menu = vec![fold, offer("mafold/ask", Some(&json!({ "doc": "Questions." })), |_| true).unwrap()];
+        assert!(reply_shape(&menu).starts_with("HOW YOUR REPLY IS SHAPED"));
+        assert!(reply_shape(&menu).contains("Lead: 1–2 sentences.\n\n"));
+        assert_eq!(reply_reminder(&menu).as_deref(), Some("\n\n[Before your final reply: lead in 1–2 sentences.]"));
+        // Flag off ⇒ the card is not on offer ⇒ neither rule is said.
+        let off: Vec<OfferedCard> =
+            offer("mafold/fold", Some(&json!({ "flag": "foldReplies", "doc": "d", "reply": "r", "remind": "m" })), |_| false).into_iter().collect();
+        assert_eq!(reply_shape(&off), "");
+        assert_eq!(reply_reminder(&off), None);
+    }
 
     fn media() -> Value {
         json!({

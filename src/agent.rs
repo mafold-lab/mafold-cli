@@ -10666,7 +10666,17 @@ async fn handle(
             // records — on disk and named by local path. It lives in `attach_context`
             // because a mid-turn correction (`steer_turn`) must travel the same road:
             // a picture sent while the bot is working is still a picture it was sent.
-            attach_context(client, full_prompt, attachments, lookback_photos).await
+            let mut full_prompt = attach_context(client, full_prompt, attachments, lookback_photos).await;
+            // How the reply is shaped, once more at the very end (`agent.remind`
+            // of a card on offer): ops 12-05, a 34-step turn wrote a 590-letter
+            // lead with the rule only at the top of the prompt. Never after a
+            // slash command, whose words are its arguments.
+            if !full_prompt.trim_start().starts_with('/') {
+                if let Some(line) = mafold_transcript::catalog::reply_reminder(&crate::cardtags::held_menu()) {
+                    full_prompt.push_str(&line);
+                }
+            }
+            full_prompt
         }
     }})
     .await;
