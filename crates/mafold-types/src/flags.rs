@@ -2364,11 +2364,13 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       mentioned and stays quiet, wherever the @ is in the message. The round \
                       is handed on in the main chat, three lines a turn with the rest folded \
                       in mafold/fold, and the lead ends it with a conclusion and folds the \
-                      steps in between into a capsule. Off = the floor and team file as before.",
+                      steps in between into a capsule. Off = the floor and team file as before. \
+                      The api reads it for the person who @-s: the agents it runs (Cloud, @claude, \
+                      @mafold) sit in the same round, and it folds a round one of them leads.",
         owner: "ops",
         added: "2026-12",
         clients: &[Daemon],
-        server: NotRead,
+        server: ClosedWithoutRecord,
     },
     // ops 12-05 「如果有background tasks, 会导致内容长很多, 但是很多时候 这个
     // background tasks 可以直接修改/更新最主要的那段文字」, demo «Build it».

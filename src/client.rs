@@ -767,9 +767,12 @@ impl Client {
     }
 
     /// Per-group bot dispatch settings (`{ items: [{ bot, always_on }] }`) —
-    /// tells the daemon whether it's set to always-on in this group.
+    /// tells the daemon whether it's set to always-on in this group. In a team
+    /// round (`crate::team::FLAG`) the agents the api runs on a person's
+    /// account (@claude, @mafold) are seats too, so they're asked for as well.
     pub async fn group_bots(&self, chat_id: &str) -> Result<Value> {
-        self.post("getGroupBots", json!({ "chat_id": chat_id }))
+        let brains = crate::flags::enabled(crate::team::FLAG);
+        self.post("getGroupBots", json!({ "chat_id": chat_id, "brains": brains }))
             .await
     }
 

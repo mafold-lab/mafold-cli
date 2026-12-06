@@ -1635,7 +1635,7 @@ async fn should_respond(
 /// finished: a daemon opens its draft at the top of its turn, so this asks "is
 /// anyone home", not "is the model fast" — the distinction a 180s slot timeout
 /// got wrong in the round-table e2e by firing on a live agent.
-const FLOOR_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+const FLOOR_GRACE: std::time::Duration = crate::team::FLOOR_GRACE;
 
 /// What a bot puts on a message it folded into a turn already running — the
 /// api's `rpc::methods::STEER_ACK`, one sign for both bot families.
@@ -1653,11 +1653,12 @@ const STEER_ACK: &str = "👀";
 /// clock, no hash, no negotiation — the order someone typed IS the order they
 /// meant, and that is the whole consensus.
 ///
-/// ⚠️ `agents` comes from `getGroupBots`, which lists `kind == bot` accounts.
-/// A brain-backed HUMAN-kind account (@claude, the official-AI matrix) is
-/// therefore invisible here and does not take part: a message naming it plus one
-/// real bot reads as a single-agent mention and both answer, exactly as they did
-/// before this existed.
+/// ⚠️ `agents` comes from `getGroupBots`, which lists `kind == bot` accounts —
+/// and, in a team round (`crate::team::FLAG`), the brain-backed HUMAN-kind ones
+/// too (@claude, the official-AI matrix), which the api seats in the same
+/// round. Without the flag they stay invisible here: a message naming one plus
+/// one real bot reads as a single-agent mention and both answer, exactly as
+/// they did before this existed.
 ///
 /// `ai`: the sender is an AI, so only the handles opening a line are seats
 /// (`mafold_transcript::mention`) — the same ones the gate lets wake.
@@ -6153,11 +6154,11 @@ async fn connect_and_run(
             // The second version's frame, for the turn that opens a round (it
             // leads it) and for every turn handed on inside one.
             let floor_frame = if v2_round {
-                Some(crate::team::round_frame(&chat_id, true, &floor_peers))
+                Some(crate::team::round_frame(&chat_id, true, &floor_peers, crate::team::Fold::Command))
             } else if let Some(live) = &in_round {
                 let others: Vec<String> =
                     live.seats.iter().filter(|u| !u.eq_ignore_ascii_case(&me_user)).cloned().collect();
-                Some(crate::team::round_frame(&chat_id, live.leading, &others))
+                Some(crate::team::round_frame(&chat_id, live.leading, &others, crate::team::Fold::Command))
             } else if floor_peers.is_empty() {
                 None
             } else {
@@ -6199,9 +6200,9 @@ async fn connect_and_run(
             if team_round == crate::team::Round::Decide {
                 let md = team_md.as_deref().unwrap_or_default();
                 let frame = if v2_round {
-                    crate::team::decide_frame_v2(&me_user, &seats, team_md.as_deref())
+                    crate::team::decide_frame(&me_user, &seats, team_md.as_deref())
                 } else {
-                    crate::team::decide_frame(&me_user, &seats, md)
+                    crate::team::decide_frame_v1(&me_user, &seats, md)
                 };
                 let ask = format!("{frame}\n{prompt}");
                 let led = match handle(
@@ -6259,9 +6260,9 @@ async fn connect_and_run(
                     // Waiting for the lead's @. Nobody led at all ⇒ the first of
                     // those who wait takes it, one slot after another, so two
                     // never open together.
-                    let slot = floor_slot.unwrap_or(0) as u32;
+                    let slot = floor_slot.unwrap_or(0);
                     println!("  (团队: 等牵头的 @ {trigger_id})");
-                    tokio::time::sleep(FLOOR_GRACE * (2 * seats.len() as u32 + slot)).await;
+                    tokio::time::sleep(crate::team::lead_after(seats.len(), slot)).await;
                     if taken(client.clone()).await {
                         return;
                     }
@@ -6281,9 +6282,11 @@ async fn connect_and_run(
                     return;
                 }
             }
+            // A round's turn ends on its length rule (`team::length_tail`).
+            let tail = if v2_round || in_round.is_some() { format!("\n{}", crate::team::length_tail()) } else { String::new() };
             let prompt = match (floor_frame, lead_note) {
-                (Some(f), Some(n)) => format!("{f}\n[{n}]\n{prompt}"),
-                (Some(f), None) => format!("{f}\n{prompt}"),
+                (Some(f), Some(n)) => format!("{f}\n[{n}]\n{prompt}{tail}"),
+                (Some(f), None) => format!("{f}\n{prompt}{tail}"),
                 (None, _) => prompt,
             };
             // Every turn in a group whose Space is here is told where it is.

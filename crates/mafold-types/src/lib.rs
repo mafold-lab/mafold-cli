@@ -48,6 +48,9 @@ pub mod net;
 /// Mid-turn words: which running turn takes them, and how they are framed —
 /// one rule for the daemon and the hosted brains (`steer.rs`).
 pub mod steer;
+/// A team round: the deciding turn's frame and answers, the round's rules —
+/// one text for the daemon and the hosted dispatcher (`team.rs`).
+pub mod team;
 /// How a number reads — durations, counts, dollars, sizes, "how long ago" —
 /// the Rust half of `client-shared/units.ts`, tested against the same table
 /// (`units.rs`).
