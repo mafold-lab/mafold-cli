@@ -1591,7 +1591,7 @@ async fn should_respond(
             return on;
         }
     }
-    let (always_on, bots) = match client.group_bots(conv_id).await {
+    let (always_on, bots) = match client.group_bots(conv_id, None).await {
         Ok(r) => {
             let items = r.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
             let name = |e: &serde_json::Value| {
@@ -1758,14 +1758,21 @@ async fn conv_is_group(client: &Client, conv_id: &str, chat_states: &ChatStates)
 /// always-on bit it also carries. A cold cache learns the room's KIND first
 /// (`getChat`), never guesses it: writing `is_group: true` for a DM would make
 /// the DM stop answering unaddressed messages.
+///
+/// In a team round (`crate::team::FLAG`) the roster is asked for `asker`, who
+/// sent the message, and not kept: an agent the api runs that doesn't answer
+/// them (@mafold for someone it has stopped answering) is no seat of theirs,
+/// and another sender's roster may differ.
 async fn room_agents(
     client: &Client,
     conv_id: &str,
     my_username: &str,
+    asker: &str,
     chat_states: &ChatStates,
 ) -> Vec<String> {
     let cached = chat_states.lock().await.get(conv_id).and_then(|s| s.gate.clone());
-    if let Some(g) = cached.as_ref() {
+    let per_asker = crate::flags::enabled(crate::team::FLAG);
+    if let Some(g) = cached.as_ref().filter(|_| !per_asker) {
         if let Some((_, at)) = g.always_on {
             if at.elapsed() < std::time::Duration::from_secs(60) && !g.bots.is_empty() {
                 return g.bots.clone();
@@ -1783,7 +1790,7 @@ async fn room_agents(
     if !is_group {
         return Vec::new(); // a DM holds one bot; there is nothing to seat
     }
-    let Ok(r) = client.group_bots(conv_id).await else {
+    let Ok(r) = client.group_bots(conv_id, Some(asker)).await else {
         return cached.map(|g| g.bots).unwrap_or_default();
     };
     let items = r.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
@@ -1798,6 +1805,9 @@ async fn room_agents(
             && e.get("always_on").and_then(|a| a.as_bool()).unwrap_or(false)
     });
     let bots: Vec<String> = items.iter().filter_map(name).collect();
+    if per_asker {
+        return bots;
+    }
     remember_gate(
         chat_states,
         conv_id,
@@ -5672,7 +5682,7 @@ async fn connect_and_run(
             None
         };
         let floor = if in_round.is_none() && !is_forward && mafold_transcript::mention::summoned(&m.content, agent_wrote).len() >= 2 {
-            let agents = room_agents(client, &m.conversation_id, my_username, chat_states).await;
+            let agents = room_agents(client, &m.conversation_id, my_username, &sender_lc, chat_states).await;
             floor_roster(&m.content, is_forward, &sender_lc, &agents, agent_wrote)
         } else {
             Vec::new()

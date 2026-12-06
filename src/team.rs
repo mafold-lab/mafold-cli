@@ -180,7 +180,7 @@ fn local(dir: &Path, path: &str) -> PathBuf {
 /// display names from the room.
 pub async fn seats(client: &Client, conv: &str, roster: &[String]) -> Vec<Seat> {
     let names: HashMap<String, String> = client
-        .group_bots(conv)
+        .group_bots(conv, None)
         .await
         .ok()
         .and_then(|r| r.get("items").and_then(|i| i.as_array()).cloned())
