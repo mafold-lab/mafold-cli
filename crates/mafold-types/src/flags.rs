@@ -2523,6 +2523,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // ops 12-07 「把Mafold的markdoc渲染器做成一个公共组件 能够同时在: 消息bubble /
+    // moments正文 / 文档预览里面使用」: the bubble, a Moments post and a .md file
+    // now draw through one MarkdocView; this is the part that changes what a
+    // reader sees — a file's card tags become cards.
+    FlagMeta {
+        key: "docCards",
+        default: false,
+        dev_default: false,
+        label: "Files: card tags in a .md file are cards",
+        description: "Opening a Markdown file draws its {% owner/card %} tags as the real cards, \
+                      through the same renderer as a message, where the tag stands. A tag in a \
+                      code block or a backtick span stays text. A file has no message behind it, \
+                      so its cards are read-only: nothing they do is sent and they keep no state. \
+                      Off = every tag in a file shows as the text it was written as.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
 ];
 
 pub fn meta(key: &str) -> Option<&'static FlagMeta> {

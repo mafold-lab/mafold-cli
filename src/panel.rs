@@ -72,6 +72,12 @@ pub fn turns(active: usize, since: Option<i64>) {
     }
 }
 
+/// The owner changed the agent's config (`botConfigUpdated`): a model picked
+/// on the area's chips shows there now, not after the next turn or 5 minutes.
+pub fn config_changed() {
+    kick().notify_one();
+}
+
 /// A turn's stats named the model it ran.
 pub fn saw_model(model: &str) {
     let model = model.trim();

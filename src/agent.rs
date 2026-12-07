@@ -5192,6 +5192,7 @@ async fn connect_and_run(
                 *allow.write().await = rebuilt;
             }
             *owner.write().await = fresh;
+            crate::panel::config_changed();
             println!("↻ config updated live — model={model} · effort={effort}");
             continue;
         }

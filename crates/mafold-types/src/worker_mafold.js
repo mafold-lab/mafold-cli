@@ -15,6 +15,10 @@
 //     app open that something changed (`appPublish`); they reload what moved.
 //   · roster(request, env, conv) — who is in a conversation, with ids and
 //     roles (the app declares `roster`).
+//   · space(request, env, conv) — a group's Space, read only: `.list(path?)`,
+//     `.get(path)` (text), `.ask({ areas?, why?, days? })`. The app declares
+//     `space`; it reads only the areas someone in the group allowed on the
+//     card `.ask()` posts there (`docs` unless it asks for more).
 //   · idsOf(env, usernames) — the ids of names rows were keyed on before
 //     tokens carried one (`appUserIds`), to move those rows to.
 
@@ -164,6 +168,43 @@ export async function roster(request, env, conv) {
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || !data.ok) throw new HttpError(res.status === 401 ? 401 : 502, "couldn't read the conversation's members");
   return data.result.members;
+}
+
+/** A group's Space, read with the caller's own launch token (the app declares
+ *  `space`). Read only. Nothing is readable until someone in the group lets the
+ *  app on the card `ask()` posts there; `list()` then says which areas.
+ *
+ *    const sp = space(request, env, me.conv);
+ *    const { areas, entries, asked } = await sp.list("docs");  // areas [] → not allowed yet
+ *    if (!areas.length && !asked) await sp.ask({ why: "To show this group's docs" });
+ *    const text = await sp.get("docs/q1-plan.md");
+ */
+export function space(request, env, conv) {
+  const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const call = async (what, body) => {
+    const res = await fetch(`${apiBase(env)}/api/appSpace${what}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": UA },
+      body: JSON.stringify({ conv, init_data: token, ...body }),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 401) throw new HttpError(401, "the launch token didn't check out");
+    if (res.status === 403) throw new HttpError(403, (data && data.description) || "not allowed to read that");
+    if (!res.ok || !data || !data.ok) throw new HttpError(502, "couldn't read the group's Space");
+    return data.result;
+  };
+  return {
+    /** `{ areas, entries: [{ path, rev, sha, size, mime, author, … }], asked? }` */
+    list: (path) => call("List", path ? { path } : {}),
+    /** The file's text (UTF-8). */
+    get: async (path, rev) => {
+      const f = await call("Get", rev ? { path, rev } : { path });
+      const bin = atob(f.content_b64);
+      return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+    },
+    /** `{ granted: true, areas }` or `{ pending: true, message_id }`. */
+    ask: ({ areas, why, days } = {}) => call("Ask", { areas, why, days }),
+  };
 }
 
 /** `{ <username>: <id> | null }` for names this app keyed rows on before launch
