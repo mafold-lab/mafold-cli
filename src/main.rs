@@ -57,6 +57,7 @@ mod permission_mcp;
 mod platform;
 mod runtime_login;
 mod sandbox;
+mod panel;
 mod seat_usage;
 mod seat_watch;
 mod session;
@@ -429,6 +430,16 @@ enum Cmd {
         #[arg(long, conflicts_with = "card")]
         clear: bool,
     },
+    /// An agent's panel card: the fixed full-width × 208px area at the top of
+    /// the chat's ☰ menu in a DM with you. The card gets `agent` (you), `conv`
+    /// (the chat) and `data` (a JSON object you set, 8 KB at most). No
+    /// subcommand: what is set now; `--clear` takes the area away.
+    Panel {
+        #[command(subcommand)]
+        cmd: Option<PanelCmd>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Manage a forum's channels (list/create/rename/close/pin/delete).
     Channels {
         #[command(subcommand)]
@@ -765,6 +776,39 @@ enum Cmd {
         #[arg(long)]
         chat: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum PanelCmd {
+    /// Show this published card in the area (`owner/slug`).
+    Set {
+        card: String,
+        /// The card's data: a JSON object.
+        #[arg(long, conflicts_with = "data_file")]
+        data: Option<String>,
+        /// The card's data, read from a JSON file.
+        #[arg(long)]
+        data_file: Option<std::path::PathBuf>,
+        /// What only your owner is handed (the card gets it as `own`): a JSON
+        /// object — your plan, your usage.
+        #[arg(long, conflicts_with = "own_file")]
+        own: Option<String>,
+        /// The owner-only object, read from a JSON file.
+        #[arg(long)]
+        own_file: Option<std::path::PathBuf>,
+    },
+    /// Replace the data of the card already set, keeping the card.
+    Data {
+        /// A JSON object.
+        json: String,
+    },
+}
+
+/// A panel's data as given: a JSON object, or the error that says why not.
+fn panel_data(text: &str) -> anyhow::Result<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("the data is not JSON: {e}"))?;
+    anyhow::ensure!(v.is_object(), "the data is a JSON object ({{…}})");
+    Ok(v)
 }
 
 #[derive(Subcommand)]
@@ -1192,6 +1236,57 @@ async fn main() -> Result<()> {
                 match card {
                     Some(c) => println!("✓ typing @you now shows {c}"),
                     None => println!("✓ inline card cleared: no panel"),
+                }
+            }
+        }
+        Cmd::Panel { cmd, clear } => {
+            let client = Client::new(cli.base, token?);
+            let me = client.me().await?;
+            let username = me["username"].as_str().unwrap_or_default().to_string();
+            match (cmd, clear) {
+                (Some(_), true) => anyhow::bail!("--clear takes no subcommand"),
+                (None, true) => {
+                    client.call("setBotPanel", serde_json::json!({ "panel": null })).await?;
+                    println!("✓ panel card cleared: no area in the ☰ menu");
+                }
+                (None, false) => {
+                    let got = client.call("getBotPanel", serde_json::json!({ "username": username })).await?;
+                    match got["panel"]["card"].as_str() {
+                        Some(c) => {
+                            println!("{c}");
+                            if let Some(d) = got["panel"].get("data").filter(|d| !d.is_null()) {
+                                println!("{}", serde_json::to_string_pretty(d)?);
+                            }
+                            if let Some(o) = got["panel"].get("own").filter(|o| !o.is_null()) {
+                                println!("own (your owner only):\n{}", serde_json::to_string_pretty(o)?);
+                            }
+                        }
+                        None => println!("no panel card: the ☰ menu in a DM with @{username} has no area"),
+                    }
+                }
+                (Some(PanelCmd::Set { card, data, data_file, own, own_file }), false) => {
+                    let read = |text: Option<String>, file: Option<std::path::PathBuf>| -> anyhow::Result<Option<serde_json::Value>> {
+                        Ok(match (text, file) {
+                            (Some(d), _) => Some(panel_data(&d)?),
+                            (None, Some(f)) => Some(panel_data(&std::fs::read_to_string(&f)?)?),
+                            (None, None) => None,
+                        })
+                    };
+                    let data = read(data, data_file)?;
+                    let own = read(own, own_file)?;
+                    client.call("setBotPanel", serde_json::json!({ "panel": { "card": card, "data": data, "own": own } })).await?;
+                    println!("✓ the ☰ menu in a DM with you now shows {card}");
+                }
+                (Some(PanelCmd::Data { json }), false) => {
+                    let data = panel_data(&json)?;
+                    let got = client.call("getBotPanel", serde_json::json!({ "username": username })).await?;
+                    let card = got["panel"]["card"].as_str()
+                        .ok_or_else(|| anyhow::anyhow!("no panel card set yet: `mafold panel set <owner/slug>` first"))?
+                        .to_string();
+                    // The owner-only half stays as it was.
+                    let own = got["panel"].get("own").cloned().unwrap_or(serde_json::Value::Null);
+                    client.call("setBotPanel", serde_json::json!({ "panel": { "card": card, "data": data, "own": own } })).await?;
+                    println!("✓ {card} has its new data");
                 }
             }
         }

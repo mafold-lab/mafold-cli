@@ -317,6 +317,29 @@ pub struct BotInline {
     pub hint: Option<String>,
 }
 
+/// What an agent shows at the top of the chat's ☰ menu in a DM with it: its
+/// own card, in a fixed full-width × 208px area, and the data that card draws
+/// (its model, its usage, whatever the agent chooses to say about itself).
+///
+/// Set BY THE AGENT (`setBotPanel`, its own token) — never the host's guess,
+/// so no client branches on which agent this is. An agent with none gets no
+/// area at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotPanel {
+    /// `owner/slug` of the card. It is mounted with `{agent, conv, data}`:
+    /// whose area it is, the chat it is drawn in, and `data` below.
+    pub card: String,
+    /// A JSON object the card draws; the agent replaces it whenever what it
+    /// says changes. At most `BOT_PANEL_DATA_BYTES` serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// What only the agent's OWNER is handed (`getBotPanel` strips it for
+    /// anyone else): its plan, its usage, what's wrong with its sign-in. The
+    /// card gets it as `own`. Same rules as `data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<serde_json::Value>,
+}
+
 
 /// What picking an inline result does to the composer. Declared BY THE RESULT,
 /// so no client ever branches on which bot produced it: a gif bot's row sends,

@@ -2487,6 +2487,42 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // ops 12-06 「将#channel picker 和 27members / online的位置进行对调」, then on
+    // the demo 「typing其实也可以放在第二行, 因为typing是channel内的typing」.
+    FlagMeta {
+        key: "headerChannelLine",
+        default: false,
+        dev_default: false,
+        label: "Chats: the # picker on its own line under the title",
+        description: "In a chat with channels, the header's first line is the room: its name, \
+                      then 27 members (or online, or N channels while the picker is open). The \
+                      line under it is where you are in it: the # picker with its unread badge, \
+                      and who is typing in that channel after it. Off = the # picker beside the \
+                      name and the members, online or typing line under it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-06 「点击头像可以出来 (信息胶囊 需要包含username) [ ] 他们自己的
+    // hellocard publication bg cover [@ mention (message的icon) (profile的icon)]」,
+    // then on the demo 「要原地打开 类似home右上角的+」「右上角放一个关闭」, «Build it»;
+    // 12-07 「应该要类似图中这样的布局 然后原来头像位置换X」.
+    FlagMeta {
+        key: "avatarPeek",
+        default: false,
+        dev_default: false,
+        label: "Chats: a tapped avatar grows in place",
+        description: "Tapping a face beside a message grows it in place, the way the chat \
+                      list's + opens, laid out like their page: a close where the face was, \
+                      name, @username and whether they're online, their avatar; their own \
+                      cover; Mention · Message · Profile tiles. Off = the tap opens their \
+                      profile, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
 ];
 
 pub fn meta(key: &str) -> Option<&'static FlagMeta> {

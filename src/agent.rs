@@ -1216,6 +1216,7 @@ impl ExecCoord {
             let n = self.active.load(std::sync::atomic::Ordering::SeqCst);
             let _ = std::fs::write(p, n.to_string());
             let starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+            crate::panel::turns(starts.len(), starts.values().copied().min());
             crate::lifecycle::write_turns(
                 &p.with_file_name("turns.json"),
                 &crate::lifecycle::Turns {
@@ -1976,6 +1977,19 @@ async fn codex_from() -> Option<String> {
         Some(c) => c.read().await.fuel_from.clone(),
         None => None,
     }
+}
+
+/// What the ☰ menu's agent area says about this agent's settings, as they
+/// are now (`crate::panel`).
+async fn panel_settings(runtime: String) -> crate::panel::Settings {
+    let (model, fuel, account) = match OWNER_CONFIG.get() {
+        Some(c) => {
+            let c = c.read().await;
+            (c.model.clone(), c.fuel.clone(), c.account.clone())
+        }
+        None => (None, None, None),
+    };
+    crate::panel::Settings { runtime, model, fuel, account }
 }
 
 /// A turn's env on Claude Code: the seat's, and the word that tells Mafold
@@ -3000,6 +3014,17 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
     }
     let owner = Arc::new(RwLock::new(owner));
     let _ = OWNER_CONFIG.set(owner.clone());
+    // The ☰ menu's agent area (`crate::panel`): what this agent runs, where,
+    // and — for its owner — how full its plan is. Behind `headerMenuV2`.
+    {
+        let (client, runtime) = (client.clone(), harness.id().to_string());
+        let place = crate::session::all().first().map_or_else(crate::session::device_name, |s| s.device_name.clone());
+        let name = me["display_name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&my_username).trim().to_string();
+        tokio::spawn(crate::panel::keep(client, name, place, move || {
+            let runtime = runtime.clone();
+            Box::pin(panel_settings(runtime))
+        }));
+    }
     let sessions: Sessions = Arc::new(Mutex::new(load_sessions()));
     let workdirs: Workdirs = Arc::new(Mutex::new(load_workdirs()));
     // The memory folder Claude Code keeps for each workdir this agent runs
@@ -5004,6 +5029,27 @@ async fn connect_and_run(
             };
             let card_seat = card_seat.or_else(|| owner.try_read().ok().and_then(|o| o.account.clone()));
             let oc = owner.read().await.clone();
+            // Sign in, from the ☰ menu's agent area (`crate::panel`): `login`,
+            // or `login|<seat>` for a named one — exactly what `/login [seat]`
+            // typed in this DM does, asked of the same `Who`.
+            if inline && (action == "login" || action.starts_with("login|")) {
+                let may = control_command("login").is_some_and(|c| standing.is_some_and(|s| s.may(c.who)));
+                let result = if may {
+                    let arg = action.strip_prefix("login|").unwrap_or("").trim().to_string();
+                    let (chat_states, harness) = (chat_states.clone(), harness.clone());
+                    let owner_name = allow.read().await.owner.clone();
+                    let (c, conv, who) = (client.clone(), conv_id.clone(), from.to_lowercase());
+                    tokio::spawn(async move { login_flow(c, conv, None, arg, chat_states, who, harness, me, owner_name).await });
+                    serde_json::json!({ "kind": "ok" })
+                } else {
+                    serde_json::json!({ "kind": "error", "message": not_yours("login", Who::Owner) })
+                };
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let _ = client.answer_card_action(&action_id, result).await;
+                });
+                continue;
+            }
             // ALWAYS answer — the tapper's request is parked on this id. Staying
             // silent buys them the full timeout and then an "unavailable" that
             // blames the daemon for being offline when it was right here saying no.
@@ -13983,6 +14029,9 @@ async fn render_loop(
                 if let AgentEvent::Stats(s) = &ev {
                     if let Some(n) = s.context_used_tokens {
                         context_seen.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let Some(m) = &s.model {
+                        crate::panel::saw_model(m);
                     }
                 }
                 // What a held bubble waits on: the agent's own words (the
