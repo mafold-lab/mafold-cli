@@ -19,11 +19,13 @@
 //! server won't take (it holds a key or password, or its name can't live on
 //! every computer) stays here and isn't offered again until it changes.
 //!
-//! The same three-way sync keeps two other folders whole: a group's Space
-//! (`crate::team`) and an agent's settings files (`crate::settings`).
+//! The same three-way sync keeps two other folders: a group's Space
+//! (`crate::team`) — all of it but the pictures, videos and sounds this
+//! computer doesn't have, which come down when the agent asks for one — and
+//! an agent's settings files (`crate::settings`).
 
 use super::{hold, mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mafold_core::mafold_types::drive::{self as wire, DriveChange, DriveListing};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +43,23 @@ const BATCH: usize = 200;
 /// What the server refuses a bot's upload with when the bytes hold a
 /// credential (`mafold-api` drive_api.rs `HOLDS_SECRET`).
 const HOLDS_SECRET: &str = "holds_secret";
+/// Pictures, videos and sounds, by extension. A group's Space doesn't bring
+/// one here until the agent asks for it ([`MemorySync::fetch_group`]; ops
+/// 12-09: a group was about to hold 4.5 GB of pictures, and every computer
+/// one of its agents runs on would have downloaded them all before its next
+/// reply there). SVG and PDF are read like documents: they come down as ever.
+const MEDIA: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "ico", // pictures
+    "mp4", "m4v", "mov", "webm", "mkv", "avi", // videos
+    "mp3", "m4a", "wav", "ogg", "flac", "aac", "opus", // sounds
+];
+
+/// Is this file a picture, a video or a sound ([`MEDIA`])? Its name's
+/// extension decides, in any case.
+pub(crate) fn is_media(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, ext)| MEDIA.iter().any(|m| m.eq_ignore_ascii_case(ext)))
+}
 
 /// The workdirs whose memory folders this daemon keeps. Filled only when the
 /// agent runs on Claude Code (`enable`): another harness keeps its memory
@@ -90,7 +109,9 @@ enum Scope {
     Memory,
     /// A group's whole Space (ops 12-04, agent team; `crate::team`), the same
     /// way: anyone in the group may change it, so there is no switch — the
-    /// server answering at all is the agent being let in.
+    /// server answering at all is the agent being let in. A picture, video or
+    /// sound not here yet stays in Space until the agent asks for it
+    /// ([`MemorySync::fetch_group`]).
     Group,
     /// The agent's settings files in its own drive (ops 12-09, flag
     /// `spaceConfig`; `crate::settings`): `mafold.toml`, `prompt.md` and
@@ -116,6 +137,15 @@ impl Synced {
     fn any(&self) -> bool {
         self.up + self.down + self.deleted_here + self.deleted_there > 0
     }
+}
+
+/// A file [`MemorySync::fetch_group`] was asked for.
+#[derive(Debug, PartialEq)]
+pub struct Fetched {
+    /// Where it is on this computer.
+    pub file: PathBuf,
+    /// It was here already, and was left as it is.
+    pub already: bool,
 }
 
 /// A local file: sha and size.
@@ -164,9 +194,9 @@ impl MemorySync {
         Self { api, state_path, state: tokio::sync::Mutex::new(state), scope: Scope::Memory }
     }
 
-    /// A group's Space, mirrored whole at `dir` (`crate::team`). The state
-    /// file sits in the folder itself: a dotfile, which the walk never takes
-    /// for a file of the group's.
+    /// A group's Space, mirrored at `dir` (`crate::team`). The state file
+    /// sits in the folder itself: a dotfile, which the walk never takes for a
+    /// file of the group's.
     pub fn open_group(api: Arc<dyn DriveApi>, dir: &Path) -> Self {
         let state_path = dir.join(GROUP_STATE);
         let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -193,6 +223,37 @@ impl MemorySync {
     /// `Synced::refused`; one it can't delete comes back down.
     pub async fn sync_settings(&self, dir: &Path) -> Result<Synced> {
         self.sync_whole(dir, "settings").await
+    }
+
+    /// Bring one file of a group's Space here now, as `mafold space get`
+    /// asks — a picture, video or sound a round leaves in Space. It is written
+    /// and agreed as a round's download is, so from then on it is kept both
+    /// ways like any file here: deleted here, it is deleted in Space. A file
+    /// already here is left as it is.
+    pub async fn fetch_group(&self, dir: &Path, path: &str) -> Result<Fetched> {
+        let path = wire::normalize(path);
+        wire::validate_path(&path).map_err(|e| anyhow::anyhow!("`{path}`: {e}"))?;
+        // A round never brings one here, and would never look at it here.
+        anyhow::ensure!(!path.split('/').any(|seg| seg.starts_with('.')), "`{path}`: a name starting with a dot stays in Space");
+        let file = path.split('/').fold(dir.to_path_buf(), |p, seg| p.join(seg));
+        // One at a time with every agent's round here, starting from what the
+        // last one agreed (`sync_whole`).
+        let mut s = self.state.lock().await;
+        let _held = hold(dir.join(GROUP_LOCK)).await?;
+        if file.is_file() {
+            return Ok(Fetched { file, already: true });
+        }
+        if let Some(saved) = std::fs::read(&self.state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            *s = saved;
+        }
+        self.read_remote(&mut s).await?;
+        let (rev, sha) = s.remote.get(&path).cloned().with_context(|| format!("`{path}` isn't in this group's Space"))?;
+        let bytes = self.api.get(&path).await?;
+        anyhow::ensure!(sha_hex(&bytes) == sha, "`{path}` changed in Space as it came down — ask for it again");
+        write_atomic(&file, &bytes)?;
+        s.known.insert(path, Known { rev, sha, size: bytes.len() as u64, mtime_ms: mtime_ms(&file) });
+        self.save(&s)?;
+        Ok(Fetched { file, already: false })
     }
 
     async fn sync_whole(&self, dir: &Path, what: &str) -> Result<Synced> {
@@ -385,6 +446,19 @@ impl MemorySync {
                 (None, None) => false,
                 _ => true,
             };
+            // A picture, video or sound of a group's that isn't here comes
+            // down only when the agent asks for it (`fetch_group`): what would
+            // bring it here below is skipped, and not being here never reads
+            // as "deleted here". One that never was here is left in Space as
+            // it is; one deleted here but changed in Space since stays there,
+            // changed, and is forgotten here. One that is here, or was deleted
+            // here with Space's copy untouched, goes on as any file does.
+            if l.is_none() && there_changed && self.scope == Scope::Group && is_media(path) {
+                if k.is_some() {
+                    steps.push(Step::Forget { path: path.clone() });
+                }
+                continue;
+            }
             let expected = r.map(|(rev, _)| *rev);
             match (here_changed, there_changed, l, r) {
                 // A change here wins (a both-sides edit included: Space keeps

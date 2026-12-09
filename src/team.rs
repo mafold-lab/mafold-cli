@@ -20,10 +20,13 @@
 //! To read and change the file, an agent in a group whose Space is open to it
 //! gets the whole Space on its computer — `~/.mafold/drives/groups/<id>/` — kept
 //! both ways around each of its turns there (`drive::memory`, group scope).
+//! Its pictures, videos and sounds come down only when the agent asks for one
+//! (`mafold space get`, ops 12-09).
 
 use crate::client::Client;
 use crate::drive::memory::MemorySync;
 use crate::drive::GroupRemote;
+use anyhow::Context;
 use mafold_core::mafold_types::drive as wire;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -127,12 +130,16 @@ pub fn dir(conv: &str) -> PathBuf {
     crate::drive::drives_dir().join("groups").join(conv)
 }
 
+/// A conversation id, and only that, names a folder here.
+fn names_a_folder(conv: &str) -> bool {
+    !conv.is_empty() && conv.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 /// Bring this group's Space on this computer up to date, both ways. `None`
 /// when it isn't open to this agent (not a group, the flag off, not a member)
 /// — then nothing is made on disk.
 pub async fn sync(client: &Client, conv: &str) -> Option<Space> {
-    // A conversation id, and only that, names a folder here.
-    if conv.is_empty() || !conv.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    if !names_a_folder(conv) {
         return None;
     }
     let known = {
@@ -174,6 +181,65 @@ pub async fn sync(client: &Client, conv: &str) -> Option<Space> {
 
 fn local(dir: &Path, path: &str) -> PathBuf {
     path.split('/').fold(dir.to_path_buf(), |p, seg| p.join(seg))
+}
+
+/// `mafold space …` — the group's Space on this computer.
+#[derive(clap::Subcommand)]
+pub enum SpaceCmd {
+    /// Bring a file of the group's Space to this computer — its pictures,
+    /// videos and sounds aren't copied here with the rest — and print where it
+    /// landed. From then on it is kept both ways like any file there: deleted
+    /// here, it is deleted in Space.
+    Get {
+        /// Its path in the Space (`docs/trip/_media/a.png`), or where it would
+        /// be in the folder here. Several at once are fine.
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// The group, by its conversation id. Defaults to this turn's.
+        #[arg(long)]
+        group: Option<String>,
+    },
+}
+
+pub async fn run(cmd: SpaceCmd, client: &Client) -> anyhow::Result<()> {
+    match cmd {
+        SpaceCmd::Get { paths, group } => {
+            let conv = group
+                .or_else(|| std::env::var("MAFOLD_CONV").ok())
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .context("which group? Run it inside a turn there, or pass --group <conversation id>")?;
+            anyhow::ensure!(names_a_folder(&conv), "`{conv}` isn't a conversation id");
+            let dir = dir(&conv);
+            let api = Arc::new(GroupRemote { client: client.clone(), account: format!("group:{conv}") });
+            // As a round does (`sync`): no folder is made for a Space this
+            // agent can't reach.
+            if !dir.is_dir() {
+                crate::drive::DriveApi::list(&*api, None).await.context("this group's Space isn't open to you")?;
+            }
+            let space = MemorySync::open_group(api, &dir);
+            let mut fetched = false;
+            for p in &paths {
+                let got = space.fetch_group(&dir, &space_path(&dir, p)).await?;
+                let file = crate::commands::strip_extended_prefix(&got.file.to_string_lossy()).to_string();
+                println!("{}{file}", if got.already { "already here: " } else { "✓ " });
+                fetched |= !got.already;
+            }
+            if fetched {
+                println!("(kept both ways from now on, like every file there: deleting it here deletes it in Space)");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A path in the group's Space from what the agent gave: the path itself
+/// (`docs/a.png`), or where the file would be in the folder here.
+fn space_path(dir: &Path, given: &str) -> String {
+    match Path::new(given).strip_prefix(dir) {
+        Ok(rel) => rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+        Err(_) => given.trim_start_matches("./").to_string(),
+    }
 }
 
 /// The agents of `roster` (handles, in the order they were @-ed), with their
@@ -245,7 +311,8 @@ pub fn space_note(dir: &Path) -> String {
     format!(
         "[这个群的 Space 在你这台电脑上:{}。scheduled/ 是群里的定时任务,一个 .toml 就是一个(改文件就是改它);\
 docs/ 放群里留的东西;memory/team.md 写着这个团队怎么协作 —— 一条消息同时 @ 了几个 agent 时,\
-每个都先读它来定谁牵头。要改就直接改这些文件,你这一轮结束后会同步上去;服务器不收的文件会留在你这儿。]",
+每个都先读它来定谁牵头。要改就直接改这些文件,你这一轮结束后会同步上去;服务器不收的文件会留在你这儿。\
+图片、视频、音频不会拷到你这儿,要用哪个就 `mafold space get <它在 Space 里的路径>` 取下来。]",
         crate::commands::strip_extended_prefix(&dir.to_string_lossy())
     )
 }
@@ -325,6 +392,28 @@ mod tests {
         assert!(!handed_in("conv-r", Some("ch"), "analyst").unwrap().leading);
         lead("conv-r", Some("ch"));
         assert!(handed_in("conv-r", Some("ch"), "analyst").unwrap().leading);
+    }
+
+    /// `mafold space get <path>… [--group <id>]`: the path in the Space, or
+    /// where the file would be in the folder here; the group defaults to the
+    /// turn's. The turn's note says how.
+    #[test]
+    fn space_get_takes_a_path_in_the_space_or_in_the_folder_here() {
+        use clap::Parser;
+        const CONV: &str = "72355ef4-c43f-44ba-a0d5-b2c061026cd6";
+        let parsed = crate::Cli::try_parse_from(["mafold", "space", "get", "docs/a.png", "docs/b.mp4", "--group", CONV]).unwrap();
+        let crate::Cmd::Space { cmd: SpaceCmd::Get { paths, group } } = parsed.cmd else { panic!("not `space get`") };
+        assert_eq!((paths, group.as_deref()), (vec!["docs/a.png".to_string(), "docs/b.mp4".to_string()], Some(CONV)));
+        assert!(crate::Cli::try_parse_from(["mafold", "space", "get"]).is_err(), "a path is needed");
+
+        let d = dir(CONV);
+        assert_eq!(space_path(&d, "docs/trip/_media/a.png"), "docs/trip/_media/a.png");
+        assert_eq!(space_path(&d, "./docs/a.png"), "docs/a.png");
+        assert_eq!(space_path(&d, &d.join("docs").join("trip").join("a.png").to_string_lossy()), "docs/trip/a.png");
+        assert_eq!(space_path(&d, "/elsewhere/docs/a.png"), "/elsewhere/docs/a.png", "outside the folder: the path rule refuses it");
+        assert!(names_a_folder(CONV) && !names_a_folder("") && !names_a_folder("../x") && !names_a_folder("@ops"));
+
+        assert!(space_note(&d).contains("`mafold space get <它在 Space 里的路径>`"));
     }
 
     #[test]

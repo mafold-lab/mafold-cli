@@ -446,6 +446,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: channels::ChannelsCmd,
     },
+    /// A group's Space on this computer (`~/.mafold/drives/groups/<id>/`,
+    /// kept both ways around your turns there): `get` brings one of its
+    /// pictures, videos or sounds, which aren't copied here with the rest.
+    Space {
+        #[command(subcommand)]
+        cmd: team::SpaceCmd,
+    },
     /// Your D1 databases (list/create/info/rename/execute/bookmark/restore/
     /// delete/undelete) — shaped like `wrangler d1`. A bot works in its
     /// owner's account.
@@ -1306,6 +1313,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Channels { cmd } => channels::run(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Space { cmd } => team::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::D1 { cmd } => d1::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Sites { cmd } => sites::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Video { cmd } => video::run(cmd, &Client::new(cli.base, token?)).await?,

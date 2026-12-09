@@ -77,6 +77,7 @@ pub static KNOWN_METHODS: &[&str] = &[
     "appBinaryRegister",
     "appBundleCheck",
     "appBundleDownload",
+    "appBundleLanes",
     "appBundlePublish",
     "appLatestApk",
     "appLaunchToken",

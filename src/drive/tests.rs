@@ -551,6 +551,163 @@ async fn two_agents_on_one_computer_share_a_groups_space() {
     assert!(there(&f, "docs/notes.md").is_none(), "not put back");
 }
 
+// ── A group's pictures, videos and sounds come down when asked for (ops 12-09) ──
+
+#[test]
+fn pictures_videos_and_sounds_go_by_their_extension() {
+    for m in ["docs/a.png", "docs/a.JPG", "docs/a.jpeg", "docs/x/_media/clip.MOV", "docs/v.webm", "docs/s.m4a", "docs/s.opus", "docs/p.heic", "memory/f.ico"] {
+        assert!(memory::is_media(m), "{m}");
+    }
+    for d in ["docs/logo.svg", "docs/plan.pdf", "docs/page.md", "docs/a.png.md", "docs/x.png/readme", "docs/png", "scheduled/standup.toml"] {
+        assert!(!memory::is_media(d), "{d}");
+    }
+}
+
+/// A picture, a video or a sound in a group's Space isn't brought here with
+/// the rest; an SVG and a PDF are, as documents. Not being here is never
+/// "deleted here": round after round — from a full listing, after an edit in
+/// Space — nothing of them comes down and nothing is deleted in Space.
+#[tokio::test]
+async fn a_groups_pictures_stay_in_space_until_asked_for() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("docs/trip/page.md", "![](_media/a.png)");
+    f.put("docs/trip/_media/a.png", "png-1");
+    f.put("docs/trip/_media/B.JPG", "jpg");
+    f.put("docs/trip/_media/clip.mp4", "mp4");
+    f.put("docs/trip/_media/voice.opus", "opus");
+    f.put("docs/trip/_media/logo.svg", "<svg/>");
+    f.put("docs/trip/plan.pdf", "%PDF");
+    let dir = tmp("group-media");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.down, r.up, r.deleted_there), (3, 0, 0), "{r:?}");
+    assert_eq!(f.gets(), 3, "only the page, the svg and the pdf were fetched");
+    for doc in ["page.md", "_media/logo.svg", "plan.pdf"] {
+        assert!(dir.join("docs/trip").join(doc).exists(), "{doc}");
+    }
+    for media in ["a.png", "B.JPG", "clip.mp4", "voice.opus"] {
+        assert!(!dir.join("docs/trip/_media").join(media).exists(), "{media} came down");
+    }
+
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default(), "again: nothing to do");
+    f.s.lock().unwrap().reset_next = true;
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default(), "a full listing: nothing to do");
+    f.put("docs/trip/_media/a.png", "png-2");
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default(), "changed in Space: still left there");
+    assert_eq!(f.gets(), 3);
+    for (path, body) in [
+        ("docs/trip/_media/a.png", "png-2"),
+        ("docs/trip/_media/B.JPG", "jpg"),
+        ("docs/trip/_media/clip.mp4", "mp4"),
+        ("docs/trip/_media/voice.opus", "opus"),
+    ] {
+        assert_eq!(there(&f, path).as_deref(), Some(body), "{path} is still in Space");
+    }
+}
+
+/// A picture this computer already has — brought down before (here: the
+/// same bytes as Space's, which a round agrees on) — is kept both ways as it
+/// always was: an edit in Space comes down, an edit here goes up, a delete in
+/// Space deletes it here, a delete here deletes it in Space. A picture made
+/// here goes up.
+#[tokio::test]
+async fn a_picture_already_here_or_made_here_is_kept_both_ways() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    let dir = tmp("group-media-here");
+    for (name, body) in [("a.png", "a1"), ("b.png", "b1"), ("c.png", "c1")] {
+        f.put(&format!("docs/_media/{name}"), body);
+        mem_file(&dir, &format!("docs/_media/{name}"), body);
+    }
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default(), "the same bytes: agreed, nothing moved");
+
+    f.put("docs/_media/a.png", "a2");
+    mem_file(&dir, "docs/_media/b.png", "b2");
+    f.del("docs/_media/c.png");
+    mem_file(&dir, "docs/_media/new.png", "new");
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.down, r.up, r.deleted_here, r.deleted_there), (1, 2, 1, 0), "{r:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("docs/_media/a.png")).unwrap(), "a2", "edited in Space, brought here");
+    assert_eq!(there(&f, "docs/_media/b.png").as_deref(), Some("b2"), "edited here, sent up");
+    assert!(!dir.join("docs/_media/c.png").exists(), "deleted in Space, deleted here");
+    assert_eq!(there(&f, "docs/_media/new.png").as_deref(), Some("new"), "made here, sent up");
+
+    std::fs::remove_file(dir.join("docs/_media/a.png")).unwrap();
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.deleted_there, r.down), (1, 0), "{r:?}");
+    assert!(there(&f, "docs/_media/a.png").is_none(), "deleted here, deleted in Space");
+}
+
+/// `mafold space get` (its own process: its own `MemorySync` on the folder)
+/// brings the picture down where the rest of the Space is, and from then on
+/// it is a file like any other here: the daemon's next round has nothing to
+/// do, and deleting it here deletes it in Space. One already here is left as
+/// it is; one not in Space, a dotfile, or a path out of the folder is refused.
+#[tokio::test]
+async fn a_picture_asked_for_comes_down_and_is_kept_from_then_on() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("docs/trip/page.md", "![](_media/a.png)");
+    f.put("docs/trip/_media/a.png", "png");
+    f.put("docs/trip/_media/b.png", "b");
+    f.put("docs/specs/.keep", "");
+    let dir = tmp("group-media-get");
+    let daemon = memory::MemorySync::open_group(f.clone(), &dir);
+    daemon.sync_group(&dir).await.unwrap();
+    assert!(!dir.join("docs/trip/_media/a.png").exists());
+
+    let cli = memory::MemorySync::open_group(f.clone(), &dir);
+    let got = cli.fetch_group(&dir, "docs/trip/_media/a.png").await.unwrap();
+    assert_eq!(got, memory::Fetched { file: dir.join("docs/trip/_media/a.png"), already: false });
+    assert_eq!(std::fs::read_to_string(&got.file).unwrap(), "png");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(".mafold-space.json")).unwrap()).unwrap();
+    assert_eq!(state["known"]["docs/trip/_media/a.png"]["sha"], json!(sha_hex(b"png")), "agreed, as a round's download is");
+    assert_eq!(daemon.sync_group(&dir).await.unwrap(), memory::Synced::default(), "an ordinary file here now");
+    let gets = f.gets();
+    assert!(cli.fetch_group(&dir, "docs/trip/_media/a.png").await.unwrap().already);
+    assert_eq!(f.gets(), gets, "already here: nothing fetched");
+
+    std::fs::remove_file(&got.file).unwrap();
+    let r = daemon.sync_group(&dir).await.unwrap();
+    assert_eq!((r.deleted_there, r.down), (1, 0), "{r:?}");
+    assert!(there(&f, "docs/trip/_media/a.png").is_none(), "deleted here, deleted in Space");
+    assert_eq!(there(&f, "docs/trip/_media/b.png").as_deref(), Some("b"), "the one never asked for is still there");
+
+    for bad in ["docs/trip/_media/gone.png", "docs/specs/.keep", "../escape.png", "docs/../../escape.png", "/etc/passwd"] {
+        assert!(cli.fetch_group(&dir, bad).await.is_err(), "{bad}");
+    }
+    assert!(!dir.join("docs/specs/.keep").exists());
+    assert!(!dir.parent().unwrap().join("escape.png").exists());
+}
+
+/// A picture deleted here that someone changed in Space meanwhile: the change
+/// wins, as it would for any file — but it isn't brought back here. It stays
+/// in Space, changed, and is forgotten here, so even Space going back to the
+/// bytes this computer once had never reads as "deleted here".
+#[tokio::test]
+async fn a_picture_deleted_here_but_changed_in_space_stays_there() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("docs/_media/a.png", "v1");
+    let dir = tmp("group-media-both");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    sync.sync_group(&dir).await.unwrap();
+    sync.fetch_group(&dir, "docs/_media/a.png").await.unwrap();
+    std::fs::remove_file(dir.join("docs/_media/a.png")).unwrap();
+    f.put("docs/_media/a.png", "v2");
+    let gets = f.gets();
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default());
+    assert_eq!(f.gets(), gets, "not brought back");
+    assert!(!dir.join("docs/_media/a.png").exists());
+    assert_eq!(there(&f, "docs/_media/a.png").as_deref(), Some("v2"), "the change stays in Space");
+
+    f.put("docs/_media/a.png", "v1");
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default());
+    assert_eq!(there(&f, "docs/_media/a.png").as_deref(), Some("v1"), "never deleted for not being here");
+}
+
 /// Many writes of one file at once each get their own temp file.
 #[test]
 fn writes_of_one_file_at_once_all_land() {
