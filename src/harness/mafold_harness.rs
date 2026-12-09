@@ -186,9 +186,11 @@ fn go_model(wanted: Option<&str>) -> String {
 /// of the key's own models, picked when it was made — never a guess.
 fn key_model(wanted: Option<&str>) -> std::result::Result<String, String> {
     wanted.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string).ok_or_else(|| {
-        "This agent runs on your own key, and no model is picked for it. Pick one of the key's models \
-         (Customize ▸ Model), then send this again."
-            .to_string()
+        format!(
+            "This agent runs on your own key, and no model is picked for it. Pick one of the key's models \
+             ({}), then send this again.",
+            crate::settings::where_set(crate::settings::on(), "Model", "model")
+        )
     })
 }
 
@@ -268,8 +270,9 @@ fn pick_model(wanted: Option<&str>, models: &[String]) -> std::result::Result<St
         Some(m) => Ok(m.clone()),
         None => Err(format!(
             "This agent is set to `{w}`, which the wallet doesn't run — it runs {}. \
-             Pick one of those (Customize ▸ Model, or `/model` in this chat); nothing ran on another model.",
-            models.join(", ")
+             Pick one of those ({}, or `/model` in this chat); nothing ran on another model.",
+            models.join(", "),
+            crate::settings::where_set(crate::settings::on(), "Model", "model")
         )),
     }
 }

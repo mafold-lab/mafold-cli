@@ -7,6 +7,9 @@
 //! work log now holds both turns' steps, its lead says where things stand now
 //! (the newer turn's words, when it said any), and its stamps — the task card
 //! and the result — are the newer ones, the result counting both turns.
+//! Its fold is one fold too (ops 12-08 «Merge rows by title»): a row the newer
+//! turn wrote again takes the older row's place, new rows go under — never a
+//! fold per round, each telling its own stale «merging again».
 
 use crate::render::{brain_done_card, run_card, run_summary, summary_counts, trace_card, BRAIN};
 use crate::RunStats;
@@ -14,6 +17,9 @@ use std::collections::HashMap;
 
 const LOGS: [&str; 3] = ["mafold/run", BRAIN, "mafold/trace"];
 const STAMPS: [&str; 2] = ["mafold/bgtasks", "mafold/result"];
+const FOLD: &str = "mafold/fold";
+/// Where the merged fold goes back in, while the rest is put together.
+const MARK: &str = "\u{0}fold\u{0}";
 
 /// A card at the top level of a reply, with where it stands in the text.
 struct Span<'a> {
@@ -168,20 +174,94 @@ fn merged_result(old: Option<&Span>, new: Option<&Span>, md_new: &str) -> Option
     Some(crate::render::result_with_stats(&b).trim().to_string())
 }
 
+/// `md` with its fold cards taken out, each one's attributes and body in
+/// order, and `MARK` where the first one stood.
+fn take_folds(md: &str) -> (String, Vec<(&str, &str)>) {
+    let mut out = String::new();
+    let mut folds = Vec::new();
+    let mut at = 0;
+    for s in spans(md).into_iter().filter(|s| s.name == FOLD) {
+        out.push_str(&md[at..s.whole.start]);
+        if folds.is_empty() {
+            out.push_str(MARK);
+        }
+        at = s.whole.end;
+        folds.push((s.attrs, s.body));
+    }
+    out.push_str(&md[at..]);
+    (out, folds)
+}
+
+/// Folds as one, rows keyed by title: a title seen again takes the earlier
+/// row's place with its newer words, a new title goes at the end. The last
+/// fold's attributes, and its words before the first row (else the last
+/// that had some).
+fn merge_folds(folds: &[(&str, &str)]) -> String {
+    let mut head = String::new();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for (_, body) in folds {
+        let mut pre = Vec::new();
+        let mut row: Option<Vec<&str>> = None;
+        let mut put = |lines: Vec<&str>| {
+            let title = lines[0].split('|').nth(1).unwrap_or("").trim().to_lowercase();
+            let text = lines.join("\n").trim_end().to_string();
+            match rows.iter_mut().find(|(t, _)| *t == title) {
+                Some(r) => r.1 = text,
+                None => rows.push((title, text)),
+            }
+        };
+        for line in body.trim_matches('\n').lines() {
+            if line.starts_with("row|") {
+                if let Some(r) = row.take() {
+                    put(r);
+                }
+                row = Some(vec![line]);
+            } else if let Some(r) = row.as_mut() {
+                r.push(line);
+            } else {
+                pre.push(line);
+            }
+        }
+        if let Some(r) = row {
+            put(r);
+        }
+        let pre = pre.join("\n").trim().to_string();
+        if !pre.is_empty() {
+            head = pre;
+        }
+    }
+    let attrs = folds.last().map(|(a, _)| *a).unwrap_or("");
+    let open = if attrs.is_empty() { format!("{{% {FOLD} %}}") } else { format!("{{% {FOLD} {attrs} %}}") };
+    let body: Vec<&str> = std::iter::once(head.as_str()).filter(|h| !h.is_empty()).chain(rows.iter().map(|(_, t)| t.as_str())).collect();
+    format!("{open}\n{}\n{{% /{FOLD} %}}", body.join("\n"))
+}
+
 /// `newer` (an update turn's finished reply) folded into `older` (the reply
 /// whose task it reports on): one work log with both turns' steps; the newer
 /// words as the lead, or the older lead if the newer turn said none; the
-/// older reply's other cards and words, then the newer one's; the newer task
-/// card (else the older); one result for both.
+/// older reply's other cards and words, then the newer one's; one fold with
+/// both turns' rows by title, where the newer fold stood (else the older);
+/// the newer task card (else the older); one result for both.
 pub fn fold_reply(older: &str, newer: &str) -> String {
     let o = parts(older);
     let n = parts(newer);
     let lead = if n.lead.is_empty() { &o.lead } else { &n.lead };
+    let (o_rest, o_folds) = take_folds(&o.rest);
+    let (n_rest, n_folds) = take_folds(&n.rest);
+    let fold = (!o_folds.is_empty() || !n_folds.is_empty()).then(|| merge_folds(&[o_folds.as_slice(), n_folds.as_slice()].concat()));
+    let place = |rest: String, here: bool| {
+        let rest = rest.replacen(MARK, if here { fold.as_deref().unwrap_or("") } else { "" }, 1);
+        let mut rest = rest.trim().to_string();
+        while rest.contains("\n\n\n") {
+            rest = rest.replace("\n\n\n", "\n\n");
+        }
+        rest
+    };
     let pieces = [
         merged_log(o.log.as_ref(), n.log.as_ref(), older, newer),
         lead.to_string(),
-        o.rest.clone(),
-        n.rest.clone(),
+        place(o_rest, n_folds.is_empty()),
+        place(n_rest, true),
         n.bgtasks.or(o.bgtasks).unwrap_or("").trim().to_string(),
         merged_result(o.result.as_ref(), n.result.as_ref(), newer)
             .or_else(|| o.result.as_ref().map(|r| older[r.whole.clone()].trim().to_string()))
@@ -236,6 +316,37 @@ mod tests {
         assert!(out.contains("{% /mafold/brain %}\n\n#2111 held: main red, rerunning.\n\n{% mafold/html %}"), "{out}");
         assert!(!out.contains("Waiting on CI"), "{out}");
         assert!(out.contains("I'd go with B.\n\n{% mafold/ask answered=\"B\" %}") && out.ends_with("{% /mafold/fold %}"), "{out}");
+    }
+
+    /// The 12-07 #2161/#2162 reply (cf7f5d5b): three rounds, three folds, the
+    /// first still saying «merging again» under a lead that said merged. Now
+    /// one fold: a title written again takes its old row's place, new titles
+    /// go under, and another round adds no second card.
+    #[test]
+    fn folds_merge_rows_by_title() {
+        let older = "Merging #2161.\n\n{% mafold/fold %}\nrow|#2161 status|conflict fixed, merging again\n- rebased on main\nrow|Tests|passing\n{% /mafold/fold %}\n\n\
+                     {% mafold/fold %}\nrow|Why #2162 failed|new data kind not listed\n{% /mafold/fold %}";
+        let newer = "#2162 is merged.\n\n{% mafold/fold %}\nrow|#2161 Status|merged a7b2356b6\nrow|Merge|2cb5f9ec4\n{% /mafold/fold %}";
+        let out = fold_reply(older, newer);
+        assert_eq!(
+            out,
+            "#2162 is merged.\n\n{% mafold/fold %}\nrow|#2161 Status|merged a7b2356b6\nrow|Tests|passing\nrow|Why #2162 failed|new data kind not listed\nrow|Merge|2cb5f9ec4\n{% /mafold/fold %}"
+        );
+        let again = fold_reply(&out, "Live.\n\n{% mafold/fold %}\nrow|Merge|2cb5f9ec4, shipped\n{% /mafold/fold %}");
+        assert_eq!(again.matches("{% mafold/fold").count(), 1, "{again}");
+        assert!(again.contains("row|Why #2162 failed|new data kind not listed\nrow|Merge|2cb5f9ec4, shipped\n{% /mafold/fold %}"), "{again}");
+    }
+
+    /// A newer turn with no fold leaves the older fold where it stood, the
+    /// cards around it untouched.
+    #[test]
+    fn a_fold_stays_put_when_the_newer_turn_has_none() {
+        let older = "Waiting.\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}\n\n{% mafold/ask answered=\"B\" %}\nq|x|0|y\n{% /mafold/ask %}";
+        let newer = "Done.\n\n{% mafold/html %}\n<b>x</b>\n{% /mafold/html %}";
+        assert_eq!(
+            fold_reply(older, newer),
+            "Done.\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}\n\n{% mafold/ask answered=\"B\" %}\nq|x|0|y\n{% /mafold/ask %}\n\n{% mafold/html %}\n<b>x</b>\n{% /mafold/html %}"
+        );
     }
 
     /// A result stamp that can't be read back: the newer one as it was.

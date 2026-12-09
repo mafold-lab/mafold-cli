@@ -62,6 +62,7 @@ mod seat_usage;
 mod seat_watch;
 mod session;
 mod session_life;
+mod settings;
 mod sites;
 mod steer_hook;
 mod supervisor;

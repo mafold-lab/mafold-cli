@@ -18,6 +18,9 @@
 //! version wins and the one in Space stays in that file's history. A file the
 //! server won't take (it holds a key or password, or its name can't live on
 //! every computer) stays here and isn't offered again until it changes.
+//!
+//! The same three-way sync keeps two other folders whole: a group's Space
+//! (`crate::team`) and an agent's settings files (`crate::settings`).
 
 use super::{hold, mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
 use anyhow::Result;
@@ -29,6 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const STATE: &str = ".mafold-memory.json";
 const GROUP_STATE: &str = ".mafold-space.json";
+const SETTINGS_STATE: &str = ".mafold-settings.json";
 /// Held while one agent on this computer syncs a group's Space.
 const GROUP_LOCK: &str = ".mafold-space.lock";
 /// Changes per commit — one upload batch is committed before the next starts,
@@ -88,6 +92,11 @@ enum Scope {
     /// way: anyone in the group may change it, so there is no switch — the
     /// server answering at all is the agent being let in.
     Group,
+    /// The agent's settings files in its own drive (ops 12-09, flag
+    /// `spaceConfig`; `crate::settings`): `mafold.toml`, `prompt.md` and
+    /// `people/<id>/mafold.toml`, read by the server as each lands. The server
+    /// handing them out is the owner having them on.
+    Settings,
 }
 
 /// What one round did, for the log line and the tests.
@@ -98,6 +107,9 @@ pub struct Synced {
     pub deleted_here: usize,
     pub deleted_there: usize,
     pub kept_here: usize,
+    /// Why the server said no, in its words (`<path>: <reason>`) — kept for
+    /// a settings file, which the agent is told about on its next turn.
+    pub refused: Vec<String>,
 }
 
 impl Synced {
@@ -161,15 +173,36 @@ impl MemorySync {
         Self { api, state_path, state: tokio::sync::Mutex::new(state), scope: Scope::Group }
     }
 
+    /// An agent's settings files, kept at `dir` (`crate::settings`), the
+    /// state file beside them as a group's is.
+    pub fn open_settings(api: Arc<dyn DriveApi>, dir: &Path) -> Self {
+        let state_path = dir.join(SETTINGS_STATE);
+        let state = std::fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { api, state_path, state: tokio::sync::Mutex::new(state), scope: Scope::Settings }
+    }
+
     /// One round over a group's Space: what changed here goes up, what
     /// changed there comes down. A file the server refuses (a routine that
     /// doesn't read) stays here, named in the log, until it changes.
     pub async fn sync_group(&self, dir: &Path) -> Result<Synced> {
+        self.sync_whole(dir, "group Space").await
+    }
+
+    /// One round over an agent's settings files, the same way. A file the
+    /// server refuses stays here as the agent left it, and why is in
+    /// `Synced::refused`; one it can't delete comes back down.
+    pub async fn sync_settings(&self, dir: &Path) -> Result<Synced> {
+        self.sync_whole(dir, "settings").await
+    }
+
+    async fn sync_whole(&self, dir: &Path, what: &str) -> Result<Synced> {
         let mut s = self.state.lock().await;
         // Every agent on this computer in the group keeps this one folder: one
         // sync at a time, each starting from what the last one agreed — an
         // agent going by what IT last saw would take a file another agent just
         // brought down for new here, and put back what was deleted in Space.
+        // (An agent's settings are its own, but two of its turns, or a second
+        // daemon of it, may sync at once.)
         let _held = hold(dir.join(GROUP_LOCK)).await?;
         if let Some(saved) = std::fs::read(&self.state_path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             *s = saved;
@@ -181,7 +214,7 @@ impl MemorySync {
         self.save(&s)?;
         if out.any() {
             println!(
-                "☁ group Space: {} up, {} down, {} deleted here, {} deleted in Space{}",
+                "☁ {what}: {} up, {} down, {} deleted here, {} deleted in Space{}",
                 out.up,
                 out.down,
                 out.deleted_here,
@@ -207,6 +240,11 @@ impl MemorySync {
             if self.scope == Scope::Memory && wire::area(&e.path) != Some(wire::AREA_MEMORY) {
                 continue;
             }
+            // Only settings files are ever brought here, whatever a server
+            // from before the settings listing answers.
+            if self.scope == Scope::Settings && !crate::settings::is_settings_path(&e.path) {
+                continue;
+            }
             match &e.sha {
                 Some(sha) => {
                     s.remote.insert(e.path.clone(), (e.rev, sha.clone()));
@@ -220,7 +258,7 @@ impl MemorySync {
             s.remote.remove(p);
         }
         s.rev = l.rev;
-        Ok(self.scope == Scope::Group || l.memory_sync)
+        Ok(self.scope != Scope::Memory || l.memory_sync)
     }
 
     /// One round over every memory folder this agent keeps.
@@ -398,7 +436,20 @@ impl MemorySync {
                     changes.push((DriveChange { path, sha: None, expected_rev: Some(expected), mime: None }, None));
                 }
                 Step::Push { path, file, sha, size, expected } => {
-                    if wire::validate_path(&path).is_err() || size > super::MAX_FILE_BYTES {
+                    let fits = match self.scope {
+                        Scope::Settings => crate::settings::is_settings_path(&path),
+                        _ => wire::validate_path(&path).is_ok(),
+                    };
+                    if !fits || size > super::MAX_FILE_BYTES {
+                        if self.scope == Scope::Settings {
+                            out.refused.push(if fits {
+                                format!("{path}: too big to be a settings file")
+                            } else {
+                                format!(
+                                    "{path}: not a settings file — only mafold.toml, prompt.md and people/<person id>/mafold.toml are kept; it stays on this computer"
+                                )
+                            });
+                        }
                         s.refused.insert(path, sha);
                         out.kept_here += 1;
                         continue;
@@ -410,8 +461,8 @@ impl MemorySync {
         }
         // A group's routines are read when they land, and one that doesn't
         // read refuses its whole commit: one file a commit there, so it holds
-        // up only itself.
-        let batch_size = if self.scope == Scope::Group { 1 } else { BATCH };
+        // up only itself. Settings files are read the same way.
+        let batch_size = if self.scope == Scope::Memory { BATCH } else { 1 };
         for batch in changes.chunks(batch_size) {
             self.push_batch(s, batch, out).await?;
         }
@@ -437,6 +488,16 @@ impl MemorySync {
                             sent.insert(sha.clone());
                         }
                         Err(e) if format!("{e:#}").contains(HOLDS_SECRET) => {
+                            if self.scope == Scope::Settings {
+                                out.refused.push(format!("{}: holds what looks like a key or password, so it stays on this computer", c.path));
+                            }
+                            s.refused.insert(c.path.clone(), sha.clone());
+                            out.kept_here += 1;
+                            continue;
+                        }
+                        // The server answered no to the upload itself.
+                        Err(e) if self.scope == Scope::Settings && verdict(&e).is_some() => {
+                            out.refused.push(said_of(&c.path, &e));
                             s.refused.insert(c.path.clone(), sha.clone());
                             out.kept_here += 1;
                             continue;
@@ -460,6 +521,26 @@ impl MemorySync {
                     if let Some(sha) = &c.sha {
                         s.refused.insert(c.path.clone(), sha.clone());
                         out.kept_here += 1;
+                    }
+                }
+                return Ok(());
+            }
+            // A settings file the server read and said no to: it stays here as
+            // the agent left it, and why goes back to the agent. One it won't
+            // delete is brought back down next round. Anything short of an
+            // answer (the network) is tried again next round instead.
+            Err(e) if self.scope == Scope::Settings && verdict(&e).is_some() => {
+                for (c, _) in &ready {
+                    eprintln!("settings: {} not taken — {}", c.path, crate::logfile::one_line(&format!("{e:#}")));
+                    out.refused.push(said_of(&c.path, &e));
+                    match &c.sha {
+                        Some(sha) => {
+                            s.refused.insert(c.path.clone(), sha.clone());
+                            out.kept_here += 1;
+                        }
+                        None => {
+                            s.known.remove(&c.path);
+                        }
                     }
                 }
                 return Ok(());
@@ -489,4 +570,20 @@ impl MemorySync {
         }
         Ok(())
     }
+}
+
+/// The server's answer, when `e` is one (`{ok:false}`), in its own words —
+/// not a request that never got there.
+fn verdict(e: &anyhow::Error) -> Option<String> {
+    match e.downcast_ref::<mafold_core::RpcError>() {
+        Some(re @ mafold_core::RpcError::Api(_)) => Some(re.to_string()),
+        _ => None,
+    }
+}
+
+/// `<path>: <reason>` — the server names the file itself; one that didn't
+/// gets it put in front.
+fn said_of(path: &str, e: &anyhow::Error) -> String {
+    let said = verdict(e).unwrap_or_else(|| format!("{e:#}"));
+    if said.starts_with(path) { said } else { format!("{path}: {said}") }
 }

@@ -445,6 +445,25 @@ pub struct DriveFile {
     pub content_b64: String,
 }
 
+/// `docLink`'s answer: the id `mafold.com/p/<id>` opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocLink {
+    pub id: String,
+}
+
+/// `getDoc`'s answer: one doc in a group's Space, read through its link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocPage {
+    pub id: String,
+    /// The drive it's in (`group:<conversation id>`).
+    pub account: String,
+    /// The group it belongs to, and its name as the reader sees it.
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_title: Option<String>,
+    pub file: DriveFile,
+}
+
 /// Payload of `events.driveChanged`: fetch `listDrive { since_rev }` to catch up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriveChanged {

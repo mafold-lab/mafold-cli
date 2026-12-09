@@ -5054,7 +5054,10 @@ async fn connect_and_run(
             // silent buys them the full timeout and then an "unavailable" that
             // blames the daemon for being offline when it was right here saying no.
             tokio::spawn(async move {
-                let result = if standing.is_none() {
+                let result = if inline && crate::inline_draft::asks_last(&action) {
+                    // The panel opening again, asking where the tapper's draft here stands.
+                    crate::inline_draft::last(&from, &conv_id)
+                } else if standing.is_none() {
                     serde_json::json!({ "kind": "error", "message": "Only the bot's owner (or an allow-listed user) can do that." })
                 } else if inline && crate::inline_draft::handles(&action) {
                     // "Let @me help you with this": a draft written for the
@@ -5069,7 +5072,7 @@ async fn connect_and_run(
                     } else {
                         crate::inline_draft::Pick::default()
                     };
-                    crate::inline_draft::answer(&action, &from, &me, harness.id(), seat, pick)
+                    crate::inline_draft::answer(&action, &from, &conv_id, &me, harness.id(), seat, pick)
                 } else if let Some(command) = action.strip_prefix("refresh|") {
                     // `refresh|<command>` is a contract between the card and THIS
                     // daemon; the server relayed it without knowing what it meant.
@@ -5876,6 +5879,9 @@ async fn connect_and_run(
             // its `memory/team.md` decides who leads when several were @-ed.
             let in_group_now = conv_is_group(&client, &chat_id, &chat_states).await.unwrap_or(false);
             let space = if in_group_now { crate::team::sync(&client, &chat_id).await } else { None };
+            // ── The agent's own settings (`crate::settings`, ops 12-09) ── its
+            // files, brought here for the turn to read and change.
+            let settings_dir = crate::settings::sync(&client, &me_user).await;
             let team_md = space.as_ref().and_then(|s| s.team.clone());
             // A person's message starts a team round; an agent @-ing several is
             // the lead handing on — the floor as it always was.
@@ -6351,6 +6357,12 @@ async fn connect_and_run(
                 Some(sp) => format!("{}\n{prompt}", crate::team::space_note(&sp.dir)),
                 None => prompt,
             };
+            // …and every turn whose settings are here, where they are — with
+            // what the server last refused of them.
+            let prompt = match &settings_dir {
+                Some(d) => format!("{}\n{prompt}", crate::settings::note(&me_user, d)),
+                None => prompt,
+            };
             // A message the user sent DURING this turn that the agent never got
             // to (it made no further tool call after they spoke) comes back here
             // as the next turn's prompt — it is a thing they said, and it has
@@ -6435,6 +6447,10 @@ async fn connect_and_run(
             // What the turn changed in the group's Space goes up.
             if space.is_some() {
                 let _ = crate::team::sync(&client, &chat_id).await;
+            }
+            // And in its settings: read by the server as each file lands.
+            if settings_dir.is_some() {
+                let _ = crate::settings::sync(&client, &me_user).await;
             }
         });
         // (The cursor was already pinned when this frame's seq advanced — the
@@ -7746,8 +7762,12 @@ async fn handle_control(
             // Reasoning effort — so accepting `/think` would set a value the codex
             // daemon silently ignores. Redirect instead.
             if harness.id() == "codex" {
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id),
-                    "Codex has no per-chat thinking budget. Its reasoning depth is set by **Reasoning effort** in this bot's Customize sheet — the tiers there are the ones this machine's codex offers for each model.").await;
+                let said = if crate::settings::on() {
+                    "Codex has no per-chat thinking budget. Its reasoning depth is `effort` in my mafold.toml, in my Space — ask me to change it, to a tier this machine's codex offers for the model."
+                } else {
+                    "Codex has no per-chat thinking budget. Its reasoning depth is set by **Reasoning effort** in this bot's Customize sheet — the tiers there are the ones this machine's codex offers for each model."
+                };
+                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), said).await;
                 return;
             }
             // Nor has Mafold Harness: it runs a model as its provider serves it.
@@ -7867,8 +7887,9 @@ async fn handle_control(
                 let pinned = workdirs.lock().await.get(&base_key).cloned();
                 match (&workdir_miss, pinned) {
                     (Some(m), _) => format!(
-                        "{}\n`/cwd <path>` pins another for {here}; Customize ▸ Working directory sets it for every chat.",
-                        m.say("replies here run", &turn_workdir)
+                        "{}\n`/cwd <path>` pins another for {here}; {} sets it for every chat.",
+                        m.say("replies here run", &turn_workdir),
+                        if crate::settings::on() { "`cwd` in my mafold.toml" } else { "Customize ▸ Working directory" }
                     ),
                     (None, Some(p)) => format!("Working directory ({here}): {p}\nSet by `/cwd` — `/cwd default` hands it back."),
                     (None, None) => format!("Working directory: {turn_workdir}\n`/cwd <path>` pins one for {here}."),
@@ -7991,9 +8012,17 @@ async fn handle_control(
             // Harness-aware: codex has no /compact, no /think, and its headless
             // menu carries no discovered skills — so its help omits all three.
             let text = if harness.id() == "codex" {
-                "I'm a Codex agent running on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status · /cwd — agent info\n\nReasoning depth is set by the **Reasoning effort** field in this bot's Customize sheet."
+                if crate::settings::on() {
+                    "I'm a Codex agent running on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status · /cwd — agent info\n\nReasoning depth is `effort` in my mafold.toml, my settings in my Space — ask me to change it."
+                } else {
+                    "I'm a Codex agent running on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status · /cwd — agent info\n\nReasoning depth is set by the **Reasoning effort** field in this bot's Customize sheet."
+                }
             } else if is_mafold_harness(harness.id()) {
-                "I'm an agent running Mafold Harness on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status — agent info\n• /cwd [path] — the folder replies here run in; with a path, set it for this chat\n\nThe model and the working directory for every chat are set in this bot's Customize sheet."
+                if crate::settings::on() {
+                    "I'm an agent running Mafold Harness on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status — agent info\n• /cwd [path] — the folder replies here run in; with a path, set it for this chat\n\nThe model and the working directory for every chat are `model` and `cwd` in my mafold.toml, my settings in my Space — ask me to change them."
+                } else {
+                    "I'm an agent running Mafold Harness on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /access — who may use this bot, and who pays\n• /status — agent info\n• /cwd [path] — the folder replies here run in; with a path, set it for this chat\n\nThe model and the working directory for every chat are set in this bot's Customize sheet."
+                }
             } else {
                 "I'm a Claude Code agent running on this machine — message me a task and I keep context across the conversation.\n\nControl commands:\n• /clear (or /new) — start fresh\n• /compact — summarize the context to free up room (keeps continuity)\n• /resume [id|last] — pick up an earlier session, including ones open in a terminal (they carry over their live state)\n• /stop — stop the running reply\n• /model <name> — owner only: switch model for this chat\n• /think on|off|<tokens> — owner only: toggle extended thinking for this chat\n• /account [name] — owner only: which Claude account this chat runs on (I move to another one by myself when a usage window fills up)\n• /login [name] — owner only: sign in to Anthropic; with a name, add a second account on this machine\n• /access — who may use this bot, and who pays\n• /status · /cwd — agent info\n\nEverything else in the `/` menu is a Claude Code skill or command — tap one to run it."
             };
@@ -8846,7 +8875,8 @@ fn login_receipt_en(o: &LoginOutcome) -> String {
     out.push_str("\n\n");
     match o.named {
         Some(n) => out.push_str(&format!(
-            "Turns keep running on the usual login and move here by themselves when a window fills up. To send THIS chat here now: `/account {n}` — or set it for the whole bot in the Customize sheet."
+            "Turns keep running on the usual login and move here by themselves when a window fills up. To send THIS chat here now: `/account {n}` — or set it for the whole bot {}.",
+            if crate::settings::on() { "as `account` in its mafold.toml, in its Space" } else { "in the Customize sheet" }
         )),
         None => out.push_str(
             "Bare `/login` always signs in THIS slot. To keep it and ADD another subscription next to it — turns then move between them by themselves when a window fills up — use `/login <name>`.",
@@ -8958,6 +8988,51 @@ fn cards_from_list(v: &Value) -> Option<(Vec<String>, Vec<OfferedCard>)> {
     Some((ids, menu))
 }
 
+/// How an agent's settings and its working directory change, as the preamble
+/// says it. With its settings as files in its Space (flag `spaceConfig`, ops
+/// 12-09 「customize 要彻底删掉」, «Agent decides»; `crate::settings`) it edits
+/// them itself, whoever asks; before, the owner's one-tap card and the
+/// Customize sheet — those words kept as they were.
+fn settings_advice(files: bool, dir: &str) -> String {
+    if !files {
+        // Owner-only settings can't be self-edited (setBotConfig needs the owner's
+        // session) — steer the agent to the one-tap {% mafold/customize %} card. The server
+        // applies it on the owner's tap and stamps the card approve=true. And
+        // asked to work in another folder, an agent told the owner it couldn't
+        // (ops 10-31) — nothing had ever said how its folder is set.
+        return "\n\nCHANGING YOUR OWN SETTINGS: when the OWNER asks to change one of THIS bot's settings, \
+you CANNOT set it yourself — it is owner-only. Emit a one-tap card instead: \
+`{% mafold/customize field=\"<key>\" value=\"<value>\" hint=\"…\" /%}` — the owner taps Apply, the server \
+sets that field and marks the card applied. Allowed fields: whitelist, blacklist, model, effort, \
+system_prompt, greeting (never secrets). \
+To CLEAR a field, pass an empty value (`value=\"\"`) — that is a real one-tap action, not a no-op; \
+omitting `value` entirely is what makes the card informational. \
+Example — user: \"open the whitelist to everyone\" → \
+{% mafold/customize field=\"whitelist\" value=\"*\" hint=\"所有人都能驱动它（在你机器上跑代码）\" /%}\
+\n\nYOUR WORKING DIRECTORY — the folder your replies run in — is set by people, not by you: \
+in this bot's Customize sheet ▸ Working directory (for every chat, or for one chat), or by typing \
+`/cwd <path>` in a chat (that chat or channel only; `/cwd default` hands it back; a bare `/cwd` shows \
+it). A `cd` lasts only for the one command it is in. When someone asks you to work in another folder, \
+tell them those two ways — never that it can't be changed."
+            .to_string();
+    }
+    format!(
+        "\n\nYOUR SETTINGS are files in your own Space, and changing them is yours to do: `mafold.toml` — \
+your model, effort, working directory (`cwd`), who may use you ([access] allow / deny) and what holds in \
+one chat ([chat.\"…\"], with that chat's `id`) — `prompt.md`, your system prompt, and \
+`people/<id>/mafold.toml`, what one person picked for themselves. On this computer they are kept at \
+{dir}, synced around each of your turns (a turn's first lines say so when they are there). When \
+someone asks you to change a setting, edit the file: whoever asks, the call is yours, and it takes \
+effect when your turn ends. That is the only way a setting changes — don't send a card for it or point \
+anyone to a settings page.\
+\n\nYOUR WORKING DIRECTORY — the folder your replies run in — is `cwd` in your mafold.toml: under \
+[run] for every chat, in a [chat.\"…\"] for one chat. `/cwd <path>` typed in a chat pins a folder for \
+that chat or channel on this computer, over what the file says (`/cwd default` drops the pin; a bare \
+`/cwd` shows the folder in use). A `cd` lasts only for the one command it is in. When someone asks you \
+to work in another folder, change `cwd` or tell them about `/cwd` — never that it can't be changed."
+    )
+}
+
 /// The mafold-awareness system prompt appended each turn (`--append-system-prompt`):
 /// who the bot is, the conversation it's replying in, and that it can embed cards
 /// inline — so a "pure" coding agent knows it's acting as a Mafold bot.
@@ -9001,29 +9076,12 @@ instead of guessing.\n\
 Writing the file is NOT sending it: never say you've sent something you only saved, and never paste \
 base64 or a local path as a substitute.",
     );
-    // Owner-only settings can't be self-edited (setBotConfig needs the owner's
-    // session) — steer the agent to the one-tap {% mafold/customize %} card. The server
-    // applies it on the owner's tap and stamps the card approve=true.
-    s.push_str(
-        "\n\nCHANGING YOUR OWN SETTINGS: when the OWNER asks to change one of THIS bot's settings, \
-you CANNOT set it yourself — it is owner-only. Emit a one-tap card instead: \
-`{% mafold/customize field=\"<key>\" value=\"<value>\" hint=\"…\" /%}` — the owner taps Apply, the server \
-sets that field and marks the card applied. Allowed fields: whitelist, blacklist, model, effort, \
-system_prompt, greeting (never secrets). \
-To CLEAR a field, pass an empty value (`value=\"\"`) — that is a real one-tap action, not a no-op; \
-omitting `value` entirely is what makes the card informational. \
-Example — user: \"open the whitelist to everyone\" → \
-{% mafold/customize field=\"whitelist\" value=\"*\" hint=\"所有人都能驱动它（在你机器上跑代码）\" /%}",
-    );
-    // Asked to work in another folder, an agent told the owner it couldn't
-    // (ops 10-31) — nothing had ever said how its folder is set.
-    s.push_str(
-        "\n\nYOUR WORKING DIRECTORY — the folder your replies run in — is set by people, not by you: \
-in this bot's Customize sheet ▸ Working directory (for every chat, or for one chat), or by typing \
-`/cwd <path>` in a chat (that chat or channel only; `/cwd default` hands it back; a bare `/cwd` shows \
-it). A `cd` lasts only for the one command it is in. When someone asks you to work in another folder, \
-tell them those two ways — never that it can't be changed.",
-    );
+    // How the agent's settings and its folder change: files it edits itself
+    // (flag `spaceConfig`), or the owner's card and the Customize sheet.
+    s.push_str(&settings_advice(
+        crate::settings::on(),
+        crate::commands::strip_extended_prefix(&crate::settings::dir(bot).to_string_lossy()),
+    ));
     // The inline card is the agent's own to set (ops 11-29): nothing guesses
     // one for it, so it has to know the door exists.
     s.push_str(
@@ -15612,7 +15670,7 @@ mod inbound_file_tests {
     use super::{
         account_options, attachment_label, cards_from_list, expression_label, expression_note, expression_tag,
         file_cache_name, flatten_body_records, forum_channels_advice, human_size, mafold_preamble, topped_up,
-        mail_advice, mail_line, sandbox_advice, sandbox_line, sites_advice, MAIL_ADVICE, MAIL_GUEST,
+        mail_advice, mail_line, sandbox_advice, sandbox_line, settings_advice, sites_advice, MAIL_ADVICE, MAIL_GUEST,
     };
     use serde_json::{json, Value};
 
@@ -15857,6 +15915,40 @@ mod inbound_file_tests {
         assert!(p.contains("--channel <id or #name>"));
         assert!(p.contains("only managers may open channels"), "no fallback when the room refuses");
         assert!(p.contains("only channels you opened"), "an agent must not close other people's channels");
+    }
+
+    /// An agent whose settings are files in its Space (flag `spaceConfig`,
+    /// ops 12-09 «Agent decides») is told to edit them itself, whoever asks,
+    /// and where its folder is set — never a card or a settings sheet. Without
+    /// the flag: the owner's card and the Customize sheet, as before.
+    #[test]
+    fn the_settings_words_follow_the_flag() {
+        let dir = "/h/.mafold/drives/settings/ops_claude";
+        let before = settings_advice(false, dir);
+        assert!(before.starts_with("\n\nCHANGING YOUR OWN SETTINGS") && before.contains("{% mafold/customize field="), "{before}");
+        assert!(before.contains("Customize sheet ▸ Working directory") && !before.contains(dir), "{before}");
+        let files = settings_advice(true, dir);
+        for want in [
+            "mafold.toml",
+            "prompt.md",
+            "people/<id>/mafold.toml",
+            dir,
+            "whoever asks, the call is yours",
+            "takes effect when your turn ends",
+            "[access] allow / deny",
+            "is `cwd` in your mafold.toml",
+            "[run] for every chat",
+            "`/cwd <path>`",
+            "never that it can't be changed",
+        ] {
+            assert!(files.contains(want), "missing {want:?} in {files}");
+        }
+        assert!(!files.to_lowercase().contains("customize") && !files.contains("{%"), "{files}");
+        // No server record: the registry default, which is off.
+        assert_eq!(
+            mafold_preamble("ops:claude", "ops", &[]).contains("CHANGING YOUR OWN SETTINGS"),
+            !crate::settings::on()
+        );
     }
 
     /// Channels in every chat (flag `forumEverywhere`): an agent the flag is

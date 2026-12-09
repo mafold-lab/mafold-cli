@@ -2036,6 +2036,26 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Phone],
         server: NotRead,
     },
+    // The phone's send flight takes off at the tap (ops 12-08 「send delay和网络有
+    // 什么关系? 动画优先学不明白?」): tplog's iPhone held the words a second and drew
+    // the bubble 3.5 s after the tap, its row late. The copy is drawn from the
+    // words and flies at once; the row joins it whenever it comes. Seen on the iOS
+    // simulator only, so it starts behind this. Client only.
+    FlagMeta {
+        key: "sendFlightTap",
+        default: false,
+        dev_default: false,
+        label: "Phone: the send flies at the tap",
+        description: "With the phone's send motion on, the bubble leaves the text field the moment \
+                      you tap send and lands where your message will be, the messages above \
+                      making room, however long the chat takes to draw the message itself; the \
+                      message takes its place when it comes. Off = the flight waits for the \
+                      message to be drawn, and skips it when that takes more than a second.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Phone],
+        server: NotRead,
+    },
     // Appearance stays on the device; a chat gets its own (ops 11-20: "appearance的
     // 选项 全部保留本地 … 「使用其他设备的壁纸」 需要其他设备在线 … 新增群组内的
     // appearance选项(wallpaper和color)", then "照这个做" on the demo). The
@@ -2299,16 +2319,19 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         default: false,
         dev_default: false,
         label: "Space: agents' settings as mafold.toml",
-        description: "In the Space tab, each of your agents' folders gets mafold.toml (its \
-                      model, working folder, access and per-chat settings), prompt.md (its \
-                      system prompt) and, under people, a mafold.toml for what each person \
-                      picked for it; about me shows what you picked for other people's agents. \
-                      Written from the agent's current settings each time you open Space, with \
-                      history. Read-only: the agent still runs on the old settings. Off = no \
-                      settings files.",
+        description: "Each of your agents' settings are files in its Space, and the files are \
+                      the truth: mafold.toml (model, effort, working folder, access, per-chat \
+                      settings), prompt.md (its system prompt) and, under people, a mafold.toml \
+                      for what each person picked for themselves. Saving one changes the agent \
+                      at once, checked first (a model it can't run is refused with the reason); \
+                      the agent edits its own — on its computer as files on disk, in Mafold \
+                      Cloud with a read/save tool — whoever asked it (ops 12-09 «Agent decides»). \
+                      Customize goes: its ☰ rows, the profile's taps into it and the sheet; a \
+                      customize card's Apply is refused. Model chips, /model and the rest still \
+                      work and rewrite the file. Off = Customize as before, no settings files.",
         owner: "ops",
         added: "2026-12",
-        clients: &[],
+        clients: &[Web, Phone, Daemon],
         server: ClosedWithoutRecord,
     },
     // ops 12-04 「现在的回复 字都非常非常非常长 … 多使用我们的card来做有层次并且非常
@@ -2541,6 +2564,87 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web, Phone],
         server: NotRead,
+    },
+    // ops 12-07 「web和desktop都需要一个性能检测的面板」, picked a Settings page
+    // and «Flag for me»: frames, how the page loaded, the api and the socket,
+    // and on the desktop app each of its processes; then 「我希望這個診斷可以做到
+    // 非常精確 哪一個消息 對話 窗口 都要包括 並且需要自啟動來採樣」.
+    FlagMeta {
+        key: "perfPanel",
+        default: false,
+        dev_default: false,
+        label: "Settings: Performance",
+        description: "Every window samples from the start (the desktop app's processes from \
+                      launch): each slow frame, slow message, slow or failed request, slow open, \
+                      dropped connection and busy process is kept with its window, conversation, \
+                      channel and messages. Settings gets a Performance page listing those slow \
+                      moments (tap one to open it), then frames per second, the worst frame and \
+                      long tasks, the JavaScript heap, how the page loaded, the event socket \
+                      and each api method's p50/p95, and on the desktop app the CPU and memory \
+                      of each of its processes. Copy puts it on the clipboard as text. Off = \
+                      no such page.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-08 「整个 garden 也撤」, B: 收藏 moves into Mafold before the garden goes.
+    FlagMeta {
+        key: "savedInMafold",
+        default: false,
+        dev_default: false,
+        label: "收藏 kept by Mafold",
+        description: "The Activity drawer's 收藏, its pinned spaces and 作品, and 收进园地, read and \
+                      write Mafold's own rows (listSaved / savePin / listStars / starWork / \
+                      listMyOutputs) instead of the garden site's Worker. What people kept in the \
+                      garden is brought over at every api start. Off = the garden's Worker, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-07 「可能直接mafold.com/p (类似notion的 app.notion.com/p/ 这样的会好点)」,
+    // picked /p/<id> and group members only: a doc in a group's Space has a
+    // page of its own. The page and the api answer anyone; this is the way in.
+    FlagMeta {
+        key: "docPages",
+        default: false,
+        dev_default: false,
+        label: "Group docs: Copy link opens the doc at mafold.com/p/<id>",
+        description: "A file in a group's docs/ gets Copy link in its menu in the group's Space. \
+                      The link opens the doc as a page of its own, drawn like a .md file in the \
+                      viewer, for anyone in the group; anyone else is told it isn't theirs to \
+                      read. The link keeps working when the file is renamed. Off = no Copy link.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-08 「需要设定 stable 版本 … 增加 featureflag 以可以选择更新管线 stable / nightly」:
+    // every web@ / app.js@ lands on nightly; stable moves only when someone
+    // promotes a build in the admin portal (Releases). This picks the lane.
+    // The api reads it for the phone's JS bundle (mafold-api bundle_update.rs:
+    // appBundleCheck / appBundleDownload answer from that lane's manifest);
+    // the web sets the `mf_lane` cookie from it, and mafold.com's Worker sends
+    // a page with that cookie to the nightly Worker (mafold-web/worker.mjs).
+    // The phone (ops 12-09 「appjs也需要」) says the lane in Settings ▸ Updates
+    // and asks for a bundle the moment it flips (mafold-rn lib/releaseLane.ts).
+    FlagMeta {
+        key: "nightlyUpdates",
+        default: false,
+        dev_default: false,
+        label: "Updates: nightly lane",
+        description: "This account gets every web and phone (JS bundle) build as soon as it is \
+                      released — the nightly lane — instead of the stable one, which moves only \
+                      when a build is promoted in the admin portal (Releases). The web takes the \
+                      other lane on its next load (the update pill offers it), the phone asks \
+                      for a bundle the moment the flag flips and says the lane in Settings ▸ \
+                      Updates; leaving nightly never downgrades a phone — it stays on its bundle \
+                      until stable passes it. Off = stable.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
     },
 ];
 
@@ -3083,6 +3187,33 @@ mod tests {
         assert_eq!(server_key(k), k);
     }
 
+    /// What the api acts on in this file, one line per flag it gates on.
+    /// The api image's fingerprint (scripts/release/image-fingerprint.sh)
+    /// leaves this file out and reads `flags-server.lock` instead, so a flag
+    /// only clients read ships with its client, never with an api@ (ops 12-07).
+    /// Anything that changes what the api does here must change the lock too.
+    fn server_lock() -> String {
+        let mut out = String::from("# Written by `cd mafold-types && FIX_FLAGS_LOCK=1 cargo test server_lock`. Do not edit.\n");
+        for m in KNOWN_FLAGS.iter().filter(|m| m.server != NotRead) {
+            out += &format!("{} {}\n", m.key, if m.server == OpenWithoutRecord { "open" } else { "closed" });
+        }
+        out
+    }
+
+    #[test]
+    fn server_lock_matches_the_registry() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/flags-server.lock");
+        if std::env::var_os("FIX_FLAGS_LOCK").is_some() {
+            std::fs::write(path, server_lock()).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap_or_default(),
+            server_lock(),
+            "a flag the api reads changed: run `cd mafold-types && FIX_FLAGS_LOCK=1 cargo test server_lock` \
+             and commit mafold-types/flags-server.lock (the api image is built from it, not from this file)"
+        );
+    }
+
     #[test]
     fn keys_are_unique_and_described() {
         for (i, m) in KNOWN_FLAGS.iter().enumerate() {
@@ -3108,6 +3239,29 @@ mod tests {
     fn server_key_is_the_key() {
         const K: &str = server_key("inlineMedia");
         assert_eq!(K, "inlineMedia");
+    }
+
+    /// The release lane (ops 12-08): nobody is on nightly until a record puts
+    /// them there — the api answers the phone's bundle check from stable for
+    /// everyone else, the web sets its lane cookie from the same key, and the
+    /// phone shows it and asks again when it flips (ops 12-09).
+    #[test]
+    fn the_nightly_lane_is_shut_without_a_record() {
+        let k = "nightlyUpdates";
+        let m = meta(k).unwrap_or_else(|| panic!("{k} registered"));
+        assert!(!m.default && !m.dev_default, "{k}: stable unless someone is put on nightly, dev included");
+        assert_eq!(m.clients, &[Web, Phone], "{k}: the web sets its lane cookie from it, the phone shows it and asks on a flip");
+        assert_eq!(m.server, ClosedWithoutRecord, "{k}: the api picks the bundle lane on it");
+        assert!(!server_default(k), "{k}: stable without a record");
+        assert_eq!(server_key(k), k);
+    }
+
+    #[test]
+    fn the_send_flight_from_the_tap_ships_dark_and_only_the_phone_reads_it() {
+        let m = meta("sendFlightTap").expect("sendFlightTap registered");
+        assert!(!m.default && !m.dev_default, "seen on the simulator only: on for someone first");
+        assert_eq!(m.clients, &[Phone]);
+        assert_eq!(m.server, NotRead);
     }
 
     #[test]

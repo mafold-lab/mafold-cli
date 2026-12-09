@@ -1274,12 +1274,15 @@ fn judge_effort(caps: &HarnessCaps, model: Option<&str>, want: &str) -> EffortVe
                 m.display
             ));
         }
+        let files = crate::settings::on();
         return EffortVerdict::Refuse(format!(
             "reasoning effort `{want}` isn't one {} takes on this machine ({here}) — it takes {}. \
-             Pick one of those (Customize ▸ Reasoning effort), or a model that takes `{want}` \
-             (Customize ▸ Model, or `/model` in this chat); nothing ran at another tier.",
+             Pick one of those ({}), or a model that takes `{want}` \
+             ({}, or `/model` in this chat); nothing ran at another tier.",
             m.display,
-            list(&m.efforts.iter().collect::<Vec<_>>())
+            list(&m.efforts.iter().collect::<Vec<_>>()),
+            crate::settings::where_set(files, "Reasoning effort", "effort"),
+            crate::settings::where_set(files, "Model", "model"),
         ));
     }
     // No model named, or one this report doesn't list: which model the harness
@@ -1300,8 +1303,13 @@ fn judge_effort(caps: &HarnessCaps, model: Option<&str>, want: &str) -> EffortVe
     }
     EffortVerdict::Refuse(format!(
         "reasoning effort `{want}` isn't one any model takes on this machine ({here}) — the tiers here are {}. \
-         Pick one of those in Customize ▸ Reasoning effort; nothing ran at another tier.",
-        list(&tiers)
+         Pick one of those {}; nothing ran at another tier.",
+        list(&tiers),
+        if crate::settings::on() {
+            "as `effort` in this agent's mafold.toml, in its Space"
+        } else {
+            "in Customize ▸ Reasoning effort"
+        }
     ))
 }
 

@@ -124,6 +124,32 @@ impl DriveApi for GroupRemote {
     }
 }
 
+/// The bot's settings files in its own drive (ops 12-09, flag `spaceConfig`;
+/// `crate::settings`), as the bot itself: `settings: true` lists only
+/// `mafold.toml`, `prompt.md` and `people/<id>/mafold.toml`, the whole set
+/// every time; the rest is the drive's own calls.
+pub struct SettingsRemote(pub crate::client::Client);
+
+#[async_trait]
+impl DriveApi for SettingsRemote {
+    async fn list(&self, _since: Option<i64>) -> Result<DriveListing> {
+        let v = self.0.call("listDrive", json!({ "settings": true })).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        Remote(self.0.clone()).get(path).await
+    }
+    async fn have(&self, shas: &[String]) -> Result<Vec<String>> {
+        Remote(self.0.clone()).have(shas).await
+    }
+    async fn upload(&self, bytes: &[u8]) -> Result<String> {
+        Remote(self.0.clone()).upload(bytes).await
+    }
+    async fn commit(&self, changes: Vec<wire::DriveChange>) -> Result<wire::DriveCommitResult> {
+        Remote(self.0.clone()).commit(changes).await
+    }
+}
+
 /// One file as the mirror last saw it on BOTH sides.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Known {
