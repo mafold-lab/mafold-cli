@@ -296,6 +296,15 @@ pub struct ModelKeyConnection {
     /// The label its owner gave it, if any ("work key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Where its requests go, for a key Mafold Cloud keeps (typed in New
+    /// Agent, flag `keysInConnections`): a DeepSeek key or a proxy says so
+    /// here. Absent: the vendor's own address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Mafold Cloud keeps this key (`keeper: cloud`); absent or false: it is
+    /// in its owner's vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 // ───────────────── presence (`getUserStatus`) ─────────────────

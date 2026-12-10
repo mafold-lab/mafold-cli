@@ -138,6 +138,66 @@ genuinely is a sentence.",
     s
 }
 
+/// The help topics a short prompt sends an agent to — and only these, so the
+/// api can check each one is there to be read (`knowledge`'s tests). A card's
+/// own notes are read the same way, under its `owner/slug`.
+pub const HELP_TOPICS: &[&str] = &["cards", "agents", "apps"];
+
+/// How `reader` reads a help topic, as a prompt names it.
+pub fn help_lookup(reader: Reader, topic: &str) -> String {
+    match reader {
+        Reader::Computer => format!("`mafold docs --topic {topic}`"),
+        Reader::Token => format!("`readHelp` `{{\"topic\": \"{topic}\"}}`"),
+    }
+}
+
+/// The short form of [`cards`] (flag `foldedPrompt`; ops 12-10 「现在的写的太长了
+/// 要折叠一下 然后可以按需获取详情」): what has to hold in every reply — how a tag
+/// is written, the cards every reply leans on, an html card's colour contract —
+/// and one line for each card made for a job. The rest is read on demand from
+/// the help library: an html card's runtime (shared state, propose, full
+/// screen) in `cards`, a card's own notes and example under its `owner/slug`.
+pub fn brief(cards: &[OfferedCard], reader: Reader) -> String {
+    let mut s = catalog::reply_shape(cards);
+    s.push_str(
+        "CARDS: write a card's Markdoc tag in your reply, never in a code fence, always as \
+`owner/slug` (a bare name renders as \"Unsupported card\"): {% owner/cardname attribute=\"value\" /%}. \
+Cards are the native medium here: anything with structure (numbers, a comparison, a schedule, a \
+diff) reads better as a card than as prose or an ASCII table; show it, don't describe it.\n",
+    );
+    s.push_str(&catalog::render_reply_cards(cards));
+    s.push_str(
+        "• mafold/ask — tap-to-answer choices; never make anyone type \"1/2/3\"",
+    );
+    if reader == Reader::Computer {
+        s.push_str(" (AskUserQuestion turns into this card too, but can time out)");
+    }
+    s.push_str(
+        ". End your turn with it; the tap comes back as their next message. One \
+`q|<header>|<multi 0/1>|<question>` line per question, then its `o|<label>|<description>` lines:\n\
+{% mafold/ask %}\nq|Deploy|0|Ship to prod now?\no|Yes|blue-green, ~2 min\no|Hold|I'll review first\n{% /mafold/ask %}\n\
+• mafold/html — your own mini-UI, the card to reach for most: HTML/CSS/JS between \
+{% mafold/html %} and {% /mafold/html %} — close it; a second opening tag breaks it. Lay it out for \
+290px. Colour only with the reader's theme: --mf-text --mf-muted --mf-subtle · --mf-bg --mf-bubble \
+--mf-float --mf-card · --mf-border --mf-accent --mf-on-accent --mf-error --mf-success, never a \
+palette of your own or prefers-color-scheme. The network works: pictures by URL, never base64.",
+    );
+    s.push_str(&format!(
+        " Shared state (a poll, a game), sending words as the reader, full screen: {} first.\n",
+        help_lookup(reader, "cards")
+    ));
+    s.push_str(&catalog::render_briefs(
+        cards,
+        &format!(
+            "• Made for a job — when one fits, write it instead of HTML; first read its notes and \
+example with {}:",
+            help_lookup(reader, "<owner/slug>")
+        ),
+    ));
+    s.push_str(&format!("• Every other card you may write: {} lists them.", help_lookup(reader, "cards")));
+    s
+}
+
 /// What is wrong with the cards in a message `text`, one sentence each —
 /// empty when nothing is. For an AI that can't see how its message rendered
 /// (one driving its agent through a token): `sendMessage` still posts the
@@ -245,6 +305,33 @@ mod tests {
         }
         assert!(computer.contains("`mafold state get|set") && !token.contains("mafold state"));
         assert!(token.contains("`setCardState`") && !computer.contains("setCardState"));
+    }
+
+    /// The short form keeps what every reply needs and names where the rest
+    /// is read, for each reader; a card made for a job is one line, the card
+    /// that shapes the reply is whole.
+    #[test]
+    fn the_short_form_keeps_the_contract_and_points_at_the_rest() {
+        let menu = vec![
+            OfferedCard { id: "mafold/fold".into(), doc: Some("Rows.".into()), example: Some("{% mafold/fold %}\nrow|A|b\n{% /mafold/fold %}".into()), reply: Some("Lead first.".into()), ..Default::default() },
+            OfferedCard { id: "mafold/media".into(), doc: Some("Pictures. Long notes here.".into()), brief: Some("pictures from pages you read".into()), ..Default::default() },
+            OfferedCard { id: "mafold/kline".into(), ..Default::default() },
+        ];
+        let computer = brief(&menu, Reader::Computer);
+        let token = brief(&menu, Reader::Token);
+        for s in [&computer, &token] {
+            assert!(s.starts_with("HOW YOUR REPLY IS SHAPED"), "{s}");
+            for want in ["`owner/slug`", "{% owner/cardname attribute=\"value\" /%}", "• mafold/fold — Rows. Example:\n{% mafold/fold %}", "{% mafold/ask %}\nq|Deploy|0|", "{% /mafold/html %} — close it", "290px", "--mf-text", "--mf-accent", "prefers-color-scheme", "base64", "  mafold/media — pictures from pages you read"] {
+                assert!(s.contains(want), "lost {want}: {s}");
+            }
+            assert!(!s.contains("Long notes here") && !s.contains("mafold/kline"), "{s}");
+            assert!(!s.contains("{{%"), "a format! escape leaked: {s}");
+            assert!(s.len() < cards(&menu, Reader::Computer).len() / 2, "not short: {}", s.len());
+        }
+        assert!(computer.contains("`mafold docs --topic cards`") && computer.contains("`mafold docs --topic <owner/slug>`"));
+        assert!(token.contains("`readHelp` `{\"topic\": \"cards\"}`") && !token.contains("mafold docs"));
+        assert!(computer.contains("AskUserQuestion") && !token.contains("AskUserQuestion"));
+        assert!(crate::lint::bare_tags(&computer).is_empty(), "{:?}", crate::lint::bare_tags(&computer));
     }
 
     #[test]

@@ -1497,17 +1497,39 @@ pub fn turn_channel(chat_id: &str) -> Option<String> {
 /// `.docs/a2a-threads.md`). Read off the reply itself: it is the one thing every
 /// harness has, where an exported variable would have to go through each.
 pub async fn turn_thread(client: &Client, chat_id: &str) -> Option<String> {
-    let conv = std::env::var("MAFOLD_CONV").ok()?;
-    if !conv.trim().eq_ignore_ascii_case(chat_id.trim()) {
-        return None;
-    }
-    let reply = crate::turnenv::draft().and_then(|d| crate::agent::reply_now(&d))?;
+    let reply = turn_reply(chat_id)?;
     // A one-shot process holds no flags yet (the same refresh `mafold attach` makes).
     crate::flags::refresh(client).await;
     if !crate::flags::enabled(mafold_core::mafold_types::a2a::FLAG) {
         return None;
     }
     thread_root(&client.get_message(&reply).await.ok()?, chat_id)
+}
+
+/// This turn's own reply, when `chat_id` IS the turn's conversation: the draft
+/// its child was spawned with, followed past a steer (`agent::reply_now`).
+/// None outside a turn, for any other chat, and while an update turn's bubble
+/// is still held — there is no message to name yet.
+pub fn turn_reply(chat_id: &str) -> Option<String> {
+    let conv = std::env::var("MAFOLD_CONV").ok()?;
+    if !conv.trim().eq_ignore_ascii_case(chat_id.trim()) {
+        return None;
+    }
+    crate::turnenv::draft().and_then(|d| crate::agent::reply_now(&d))
+}
+
+/// Where a card the server posts at this turn's asking goes — a consent card
+/// (`requestBuilderGrant`, `requestConnectionAccess`) — as the fields to add
+/// to the request: the turn's own reply (`draft`: the card goes beside it, in
+/// its thread or on `#all` too) and the turn's channel, which a server that
+/// doesn't know `draft` goes by. Nothing for any other chat.
+///
+/// 12-08: `apps grant-request` named no place, the server took camellia's
+/// newest open reply in linsky's DM, and the card landed in the other of the
+/// two channels it was answering in.
+pub fn card_place(chat_id: &str) -> Vec<(&'static str, String)> {
+    let reply = turn_reply(chat_id).map(|r| ("draft", r));
+    reply.into_iter().chain(turn_channel(chat_id).map(|c| ("channel_id", c))).collect()
 }
 
 /// The thread `m` is a reply in, if it is one and it is in `chat_id`.

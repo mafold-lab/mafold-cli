@@ -164,14 +164,10 @@ or put back what was there.]",
 }
 
 /// Where someone changes one of this agent's settings, in a hint a reply
-/// carries: the Customize sheet's `row`, or — with the files — `key` in its
-/// mafold.toml.
-pub fn where_set(files: bool, row: &str, key: &str) -> String {
-    if files {
-        format!("`{key}` in this agent's mafold.toml, in its Space")
-    } else {
-        format!("Customize ▸ {row}")
-    }
+/// carries: `key` in its mafold.toml. There is no other place (ops 12-09
+/// 「customize 要彻底删掉」).
+pub fn where_set(key: &str) -> String {
+    format!("`{key}` in this agent's mafold.toml, in its Space")
 }
 
 #[cfg(test)]
@@ -338,9 +334,8 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_names_the_sheet_row_or_the_key() {
-        assert_eq!(where_set(false, "Reasoning effort", "effort"), "Customize ▸ Reasoning effort");
-        assert_eq!(where_set(true, "Reasoning effort", "effort"), "`effort` in this agent's mafold.toml, in its Space");
+    fn a_hint_names_the_key_in_the_file() {
+        assert_eq!(where_set("effort"), "`effort` in this agent's mafold.toml, in its Space");
     }
 
     /// The whole round: the server's files come down, an edit goes up, one

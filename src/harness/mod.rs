@@ -1274,15 +1274,14 @@ fn judge_effort(caps: &HarnessCaps, model: Option<&str>, want: &str) -> EffortVe
                 m.display
             ));
         }
-        let files = crate::settings::on();
         return EffortVerdict::Refuse(format!(
             "reasoning effort `{want}` isn't one {} takes on this machine ({here}) — it takes {}. \
              Pick one of those ({}), or a model that takes `{want}` \
              ({}, or `/model` in this chat); nothing ran at another tier.",
             m.display,
             list(&m.efforts.iter().collect::<Vec<_>>()),
-            crate::settings::where_set(files, "Reasoning effort", "effort"),
-            crate::settings::where_set(files, "Model", "model"),
+            crate::settings::where_set("effort"),
+            crate::settings::where_set("model"),
         ));
     }
     // No model named, or one this report doesn't list: which model the harness
@@ -1303,13 +1302,9 @@ fn judge_effort(caps: &HarnessCaps, model: Option<&str>, want: &str) -> EffortVe
     }
     EffortVerdict::Refuse(format!(
         "reasoning effort `{want}` isn't one any model takes on this machine ({here}) — the tiers here are {}. \
-         Pick one of those {}; nothing ran at another tier.",
+         Pick one of those as {}; nothing ran at another tier.",
         list(&tiers),
-        if crate::settings::on() {
-            "as `effort` in this agent's mafold.toml, in its Space"
-        } else {
-            "in Customize ▸ Reasoning effort"
-        }
+        crate::settings::where_set("effort"),
     ))
 }
 
@@ -1529,21 +1524,7 @@ fn spawn_cause(e: &std::io::Error) -> Option<&'static str> {
     }
     #[cfg(windows)]
     {
-        // CreateProcessW's own codes (winerror.h).
-        return match e.raw_os_error() {
-            Some(2) => Some("it disappeared between the PATH lookup and the spawn"),
-            Some(193) => Some(
-                "not a valid Windows program — a truncated download or the wrong architecture; \
-                 reinstall Claude Code",
-            ),
-            Some(206) => Some(
-                "the command line is past the Windows 32,767-character limit — the prompt plus \
-                 system prompt is too long for argv",
-            ),
-            Some(267) => Some("the working directory isn't usable"),
-            Some(1455) => Some("Windows is out of commit charge (paging file too small)"),
-            _ => None,
-        };
+        return e.raw_os_error().and_then(windows_cause);
     }
     #[allow(unreachable_code)]
     {
@@ -1554,6 +1535,42 @@ fn spawn_cause(e: &std::io::Error) -> Option<&'static str> {
             _ => None,
         }
     }
+}
+
+/// CreateProcessW's own codes (winerror.h). Built on every OS, so the words
+/// are checked where the tests run — the Windows suite runs by hand only.
+///
+/// None of them may say «prompt is too long»: that is how the error card
+/// tells the conversation outgrew the model (`failure::classify`). Until
+/// 2026-12-09 the 206 line did, and agents on Windows that could no longer
+/// start at all were told to open a new topic.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_cause(code: i32) -> Option<&'static str> {
+    match code {
+        2 => Some("it disappeared between the PATH lookup and the spawn"),
+        193 => Some(
+            "not a valid Windows program — a truncated download or the wrong architecture; \
+             reinstall Claude Code",
+        ),
+        206 => Some("the command line is past the Windows 32,767-character limit"),
+        267 => Some("the working directory isn't usable"),
+        1455 => Some("Windows is out of commit charge (paging file too small)"),
+        _ => None,
+    }
+}
+
+/// A file only its owner can read — a prompt, a token — that is never one
+/// someone else made first: it fails if anything is already at `path`.
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(text.as_bytes())
 }
 
 /// The dying-harness fixture: a turn whose process is killed while a process it
@@ -1833,6 +1850,25 @@ mod select_tests {
 }
 
 #[cfg(test)]
+mod spawn_cause_tests {
+    use mafold_transcript::failure::{classify, FailureKind};
+
+    /// A process Windows refused to start is never «the conversation is too
+    /// long» — that card says to open a new topic, which changes nothing.
+    #[test]
+    fn a_refused_spawn_never_reads_as_the_context_overflowing() {
+        for code in [2, 193, 206, 267, 1455] {
+            let why = super::windows_cause(code).unwrap();
+            let line = format!(
+                "couldn't start `claude` (C:\\Users\\a\\.local\\bin\\claude.exe) in C:\\w — {why}: \
+                 文件名或扩展名太长。 (os error {code})"
+            );
+            assert_ne!(classify(&line).kind, FailureKind::Context, "{line}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod path_resolution_tests {
     use super::*;
 
@@ -2056,13 +2092,23 @@ mod effort_verdict_tests {
     }
 
     /// A refusal says how to get out of it from wherever the model came from —
-    /// the sheet, or a chat's own `/model`.
+    /// the agent's mafold.toml, or a chat's own `/model` — and never sends
+    /// anyone to the Customize sheet, which is gone.
     #[test]
     fn a_refusal_names_both_ways_out() {
         let EffortVerdict::Refuse(why) = judge_effort(&codex(), Some("gpt-6-luna"), "ultra") else {
             panic!("ultra on Luna must be refused");
         };
-        assert!(why.contains("Customize ▸ Reasoning effort") && why.contains("`/model`"), "{why}");
+        assert!(why.contains("`effort` in this agent's mafold.toml") && why.contains("`/model`"), "{why}");
+        assert!(!why.to_lowercase().contains("customize"), "{why}");
+        let mut c = codex();
+        c.models.clear();
+        c.efforts = vec!["low".into(), "high".into()];
+        let EffortVerdict::Refuse(why) = judge_effort(&c, None, "ultra") else {
+            panic!("ultra must be refused where no model takes it");
+        };
+        assert!(why.contains("Pick one of those as `effort` in this agent's mafold.toml"), "{why}");
+        assert!(!why.to_lowercase().contains("customize"), "{why}");
     }
 
     /// Unset stays unset, without looking anything up.

@@ -645,7 +645,7 @@ async fn launch(spawn: &Spawn, messages: &[Value], tools: Option<&Value>, resume
     let mut files = Vec::new();
     let system_file = scratch.join(format!("mafold-claude-system-{tag}.txt"));
     let system = messages.first().filter(|m| m["role"] == "system").and_then(|m| m["content"].as_str()).unwrap_or("");
-    write_private(&system_file, system).map_err(|e| Launch::Failed(format!("Claude Code: couldn't write the prompt file ({e})")))?;
+    super::write_private(&system_file, system).map_err(|e| Launch::Failed(format!("Claude Code: couldn't write the prompt file ({e})")))?;
     files.push(system_file.clone());
 
     let (calls_tx, calls_rx) = mpsc::unbounded_channel();
@@ -655,7 +655,7 @@ async fn launch(spawn: &Spawn, messages: &[Value], tools: Option<&Value>, resume
     } else {
         let bridge = Bridge::open(mcp_tools, calls_tx).await.map_err(|e| Launch::Failed(format!("Claude Code: couldn't open the tool bridge ({e})")))?;
         let file = scratch.join(format!("mafold-claude-mcp-{tag}.json"));
-        write_private(&file, &bridge.config(&spawn.exe).to_string())
+        super::write_private(&file, &bridge.config(&spawn.exe).to_string())
             .map_err(|e| Launch::Failed(format!("Claude Code: couldn't write the tool config ({e})")))?;
         files.push(file.clone());
         (Some(bridge), Some(file))
@@ -798,18 +798,6 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd
-}
-
-/// A file only its owner can read: the prompt and the bridge's token.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?.write_all(text.as_bytes())
 }
 
 /// The turn's first message to `claude`: the turn's data, the conversation so

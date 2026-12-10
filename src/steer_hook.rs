@@ -86,3 +86,11 @@ pub fn take(path: &str) -> Option<String> {
     let _ = std::fs::remove_file(&claim);
     text.filter(|s| !s.trim().is_empty())
 }
+
+/// Is something said TO the agent waiting in `path`, unread — without taking
+/// it? The room's background and background-task updates alone are not: they
+/// never buy a reply (`mailbox::followup`, `bgtasks::only_updates`).
+pub fn words_waiting(path: &str) -> bool {
+    std::fs::read_to_string(path)
+        .is_ok_and(|raw| !crate::bgtasks::only_updates(&raw) && mailbox::followup(&raw).is_some())
+}

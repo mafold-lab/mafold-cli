@@ -45,6 +45,10 @@ pub struct OfferedCard {
     /// `agent.remind`: that rule in one line, said again at the end of every
     /// turn's message — the last thing the model reads before it starts.
     pub remind: Option<String>,
+    /// `agent.brief`: what the card is for in one line — all a short prompt
+    /// carries of it ([`render_briefs`]); `doc` and `example` are then read
+    /// on demand. Without one, the first sentence of `doc` stands in.
+    pub brief: Option<String>,
 }
 
 /// Is `id` on offer to an agent, given its manifest's `agent` block and
@@ -77,6 +81,7 @@ pub fn offer(id: &str, agent: Option<&Value>, flag_on: impl Fn(&str) -> bool) ->
         example: text("example"),
         reply: text("reply"),
         remind: text("remind"),
+        brief: text("brief"),
     })
 }
 
@@ -106,6 +111,55 @@ pub fn render(cards: &[OfferedCard]) -> String {
         s.push('.');
     }
     s.trim_end().to_string()
+}
+
+/// The cards that shape a whole reply (`agent.reply`), with their notes and
+/// examples in full: every reply leans on them, so a short prompt keeps them
+/// whole. Empty when none is on offer.
+pub fn render_reply_cards(cards: &[OfferedCard]) -> String {
+    let mut s = String::new();
+    for c in cards.iter().filter(|c| c.reply.is_some()) {
+        let Some(doc) = c.doc.as_deref() else { continue };
+        s.push_str(&format!("• {} — {doc}", c.id));
+        match c.example.as_deref() {
+            Some(ex) => s.push_str(&format!(" Example:\n{ex}\n")),
+            None => s.push('\n'),
+        }
+    }
+    s
+}
+
+/// Every other card with notes, one line each under `intro` — its
+/// [`brief_of`]. Its notes and example are read on demand, which `intro`
+/// says how. Empty when no such card is on offer.
+pub fn render_briefs(cards: &[OfferedCard], intro: &str) -> String {
+    let lines: Vec<String> = cards
+        .iter()
+        .filter(|c| c.reply.is_none())
+        .filter_map(|c| brief_of(c).map(|b| format!("  {} — {b}", c.id)))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("{intro}\n{}\n", lines.join("\n"))
+}
+
+/// A card's one line: its `agent.brief`, else the first clause of its doc's
+/// first sentence — what the card is, before how to write it. `None` for a
+/// card without notes.
+pub fn brief_of(c: &OfferedCard) -> Option<String> {
+    if let Some(b) = &c.brief {
+        return Some(b.clone());
+    }
+    let doc = c.doc.as_deref()?;
+    let sentence = &doc[..doc.find(". ").map_or(doc.len(), |i| i + 1)];
+    let clause = [" — ", ": ", "; "]
+        .iter()
+        .filter_map(|sep| sentence.find(sep))
+        .filter(|&i| i >= 15)
+        .min()
+        .map_or(sentence, |i| &sentence[..i]);
+    Some(clause.trim().to_string())
 }
 
 /// The `reply` rules of the cards on offer, as the guide's opening section —
@@ -233,6 +287,37 @@ mod tests {
         assert!(s.contains("Example:\n{% mafold/media %}\nrow|T|D\n"), "{s}");
         assert!(s.contains("don't rebuild it in HTML"), "{s}");
         assert!(noted_cards_beat_html(&cards).is_some());
+    }
+
+    /// A short prompt keeps a card that shapes the reply whole and says the
+    /// rest in a line each: the brief where the card has one, else the first
+    /// sentence of its notes; a card without notes isn't named at all.
+    #[test]
+    fn a_short_catalog_keeps_the_reply_card_whole_and_the_rest_to_a_line() {
+        let fold = offer(
+            "mafold/fold",
+            Some(&json!({"doc": "Folded rows. Body: row|t|s.", "example": "{% mafold/fold %}\nrow|A|b\n{% /mafold/fold %}", "reply": "Lead first."})),
+            |_| true,
+        )
+        .unwrap();
+        let briefed = offer("mafold/media", Some(&json!({"doc": "Rows of pictures. Long notes.", "brief": "pictures from pages you read"})), |_| true).unwrap();
+        assert_eq!(briefed.brief.as_deref(), Some("pictures from pages you read"));
+        let unbriefed = offer("mafold/cite", Some(&json!({"doc": "A source pill. Put it after the sentence."})), |_| true).unwrap();
+        let named = offer("mafold/kline", None, |_| true).unwrap();
+        let menu = vec![fold, briefed, unbriefed, named];
+
+        let whole = render_reply_cards(&menu);
+        assert_eq!(whole, "• mafold/fold — Folded rows. Body: row|t|s. Example:\n{% mafold/fold %}\nrow|A|b\n{% /mafold/fold %}\n");
+        let lines = render_briefs(&menu, "Made for a job:");
+        assert_eq!(lines, "Made for a job:\n  mafold/media — pictures from pages you read\n  mafold/cite — A source pill.\n");
+        assert!(!lines.contains("mafold/kline") && !lines.contains("mafold/fold"), "{lines}");
+        assert_eq!(brief_of(&menu[3]), None);
+        let long = offer("mafold/browse", Some(&json!({"doc": "Your own brain card: where you run. More."})), |_| true).unwrap();
+        assert_eq!(brief_of(&long).as_deref(), Some("Your own brain card"));
+        let short = offer("x/y", Some(&json!({"doc": "A game: two seats."})), |_| true).unwrap();
+        assert_eq!(brief_of(&short).as_deref(), Some("A game: two seats."), "a clause under 15 characters says too little");
+        assert_eq!(render_briefs(&menu[3..], "x"), "");
+        assert_eq!(render_reply_cards(&menu[1..]), "");
     }
 
     #[test]

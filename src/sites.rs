@@ -48,6 +48,33 @@ pub enum SitesCmd {
         clear: bool,
     },
     /// A site's own Worker — the paths it claims (default /api/*) run your code.
+    ///
+    /// Decide where an app's data lives first (`mafold docs --topic apps`): only
+    /// for this moment in this chat (a poll, one round of a game) is an html card
+    /// with shared state, not an app; only this device's preference is the
+    /// page's `storage`; data that must outlive the chat and follow people (a
+    /// team's board, everyone's scores, a person's records) is a backend.
+    ///
+    /// A backend is this Worker, answering `/api/*`, with a SQLite (D1) database
+    /// of your owner's: `mafold d1 create <db>` (or reuse one from `mafold d1
+    /// list`; start every table name with the app's slug), `mafold apps register
+    /// <owner/slug> --url https://<site>.mafold.app`, `mafold sites worker helper
+    /// <dir>` (writes the platform's `mafold.js`: `verifyLaunch`, `migrate`,
+    /// `publish`, `roster`, `json`, `HttpError`), then `mafold sites worker deploy
+    /// <site> worker.js --dir <dir> --d1 DB=<db> --app <owner/slug>`. `worker.js`
+    /// is `export default { fetch: json(async (request, env) => …) }` with
+    /// `env.DB`.
+    ///
+    /// Identity is Mafold's, never a sign-up form: the page runs `await
+    /// Mafold.auth()` and calls its backend with `Authorization: Bearer
+    /// ${Mafold.initData}` (`Mafold.refreshInitData()` on a 401); the Worker's
+    /// `verifyLaunch(request, env)` says who is calling (`{ id, owner_id,
+    /// username, display_name, conv }`) and checks it on every route — key rows
+    /// on `id`, group data on `conv`. `apps register --methods` declares what
+    /// agents may call on it (`mafold app call`); `mafold sites call <owner/slug>
+    /// POST /api/… --json '…'` tries it as yourself; `mafold sites usage` shows
+    /// the monthly allowance (over it, `/api/*` pauses with 503). What you
+    /// publish counts against your owner's plan.
     Worker {
         #[command(subcommand)]
         cmd: WorkerCmd,

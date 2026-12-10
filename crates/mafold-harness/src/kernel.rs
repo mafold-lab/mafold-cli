@@ -132,6 +132,16 @@ pub trait Live: Send + Sync {
     /// visible reply (`None`: nothing to draw — background nobody said to the
     /// agent, or a host that draws the seam itself).
     async fn boundary(&self) -> Vec<(Option<String>, Value)>;
+
+    /// Is something said TO the agent waiting for the next boundary — words a
+    /// turn ending on its answer now would never read? A host that answers
+    /// them in the same reply says yes (flag `draftMove`), and the answer is
+    /// not the end of the turn: one more round reads them. Background alone
+    /// is nobody asking anything. Without it the turn ends on its answer, and
+    /// what was said is the host's follow-up.
+    async fn words_waiting(&self) -> bool {
+        false
+    }
 }
 
 /// A turn nobody is attached to — a test, a probe: nothing to steer, nothing
@@ -880,6 +890,15 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         why.unwrap_or("not reported"),
                     ));
                 }
+                // …and someone spoke while it was answering, after its last
+                // tool call: the answer is not the end of the reply. One more
+                // round reads them at its boundary and goes on in this reply —
+                // before, the turn ended here and they were answered in a
+                // second bubble of their own (ops 12-09, flag `draftMove`).
+                if !silent && failed.is_none() && !quiet && live.words_waiting().await {
+                    messages.push(assistant_value(&turn));
+                    continue;
+                }
                 // The answer, for a host that keeps the conversation.
                 if keep.is_some() && !silent {
                     messages.push(assistant_value(&turn));
@@ -1178,6 +1197,84 @@ mod tap_tests {
 
     async fn heard(script: Vec<Vec<ChatEvent>>, plugins: Vec<Arc<dyn HarnessPlugin>>) -> Vec<AgentEvent> {
         heard_and_kept(script, plugins).await.0
+    }
+
+    /// Someone spoke while the model was writing its answer, after its last
+    /// tool call, and the host answers that in the same reply (flag
+    /// `draftMove`, ops 12-09): the answer is not the end of the turn. One
+    /// more round reads their words at its boundary, its answer goes on in the
+    /// same reply, and the reply ends once. Before, the turn ended on the
+    /// first answer and they got a second bubble of their own.
+    #[tokio::test]
+    async fn words_that_arrive_during_the_answer_get_one_more_round_in_the_same_reply() {
+        /// Nothing at the first boundary; the words land while the first
+        /// answer is being written, and the second boundary reads them.
+        struct SpokeMeanwhile(Mutex<u32>);
+
+        #[async_trait]
+        impl Live for SpokeMeanwhile {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            async fn cancelled(&self) {
+                std::future::pending::<()>().await
+            }
+            async fn boundary(&self) -> Vec<(Option<String>, Value)> {
+                let mut n = self.0.lock().unwrap();
+                *n += 1;
+                if *n == 2 {
+                    vec![(Some("ops: no, the other file".into()), json!("no, the other file"))]
+                } else {
+                    Vec::new()
+                }
+            }
+            async fn words_waiting(&self) -> bool {
+                *self.0.lock().unwrap() == 1
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let kept = Arc::new(Mutex::new(None::<Vec<Value>>));
+        let kept_into = kept.clone();
+        let plugins: Vec<Arc<dyn HarnessPlugin>> = vec![Arc::new(Lookup)];
+        let ctx = TurnCtx { bot: "probe".into(), ..Default::default() };
+        let tools = Tools::of(&plugins, &ctx, "probe").await;
+        let script = vec![
+            vec![ChatEvent::Text("The timeout is in config.ts.".into()), done("The timeout is in config.ts.", vec![])],
+            vec![ChatEvent::Text("Then it is jobs.ts.".into()), done("Then it is jobs.ts.", vec![])],
+        ];
+        let turn = Turn {
+            ctx,
+            runtime: Arc::new(Scripted(Mutex::new(script))),
+            plugins,
+            tools,
+            messages: vec![json!({ "role": "user", "content": "where is the timeout?" })],
+            model: None,
+            fallback: None,
+            live: Arc::new(SpokeMeanwhile(Mutex::new(0))),
+            stopped_line: String::new(),
+            bill: None,
+            tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
+            keep: Some(Box::new(move |m: Vec<Value>| *kept_into.lock().unwrap() = Some(m))),
+        };
+        let frames: Vec<_> = run(turn).collect().await;
+        assert!(frames.iter().all(Result::is_ok), "the turn failed: {frames:?}");
+        assert!(frames.iter().flatten().any(|f| f.steered), "the seam's frame moves the reply below their words");
+
+        let heard = events.lock().unwrap().clone();
+        let at = |want: &dyn Fn(&AgentEvent) -> bool| heard.iter().position(|e| want(e));
+        let first = at(&|e| matches!(e, AgentEvent::Text(t) if t.contains("config.ts"))).expect("the first answer");
+        let seam = at(&|e| matches!(e, AgentEvent::Steered(s) if s.contains("the other file"))).expect("the seam");
+        let second = at(&|e| matches!(e, AgentEvent::Text(t) if t.contains("jobs.ts"))).expect("the answer to them");
+        assert!(first < seam && seam < second, "one reply, in the order it happened: {heard:?}");
+        let ends = heard.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count();
+        assert_eq!(ends, 1, "the reply ends once, after both answers");
+
+        let kept = kept.lock().unwrap().take().expect("the conversation");
+        let said: Vec<String> = kept.iter().map(|m| format!("{}: {}", m["role"].as_str().unwrap_or(""), m["content"])).collect();
+        let pos = |needle: &str| said.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} in {said:?}"));
+        assert!(pos("config.ts") < pos("no, the other file") && pos("no, the other file") < pos("jobs.ts"), "{said:?}");
     }
 
     /// `lookup`, in a reply that shows no working.

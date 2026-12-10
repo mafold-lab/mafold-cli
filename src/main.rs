@@ -442,6 +442,15 @@ enum Cmd {
         clear: bool,
     },
     /// Manage a forum's channels (list/create/rename/close/pin/delete).
+    ///
+    /// One piece of work, one channel: before you start a new topic in a chat,
+    /// `list` its channels; if none fits, `create` one and do the work in it
+    /// (`mafold send <chat> --channel <id or #name> …`, @-ing whoever you hand it
+    /// to). Inside a channel turn, `mafold send` / `mafold read` for that
+    /// conversation already go to the turn's channel; `--main` is for what truly
+    /// belongs in #all. If only managers may open channels in a room, use the
+    /// closest existing one and say so. When the work is done and accepted,
+    /// `close` it — only channels you opened.
     Channels {
         #[command(subcommand)]
         cmd: channels::ChannelsCmd,

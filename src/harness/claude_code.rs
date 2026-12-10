@@ -3,11 +3,12 @@
 //! [`AgentEvent`]s. Skill/command discovery and the emulated slash commands live
 //! in `crate::discover` / `crate::commands` (both Claude-Code-specific).
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -73,8 +74,9 @@ impl Harness for ClaudeCode {
             // Built the way the turn it is for will need it: a turn that finds
             // its session already running (`cc_conn::lease`) only takes a
             // process that forks.
-            let Built { mut cmd, hook_settings, always, forks } =
-                build_cmd(&shape, &exe, cc_conn::is_leased(&sid));
+            let Ok(Built { mut cmd, hook_settings, always, forks, prompt }) =
+                build_cmd(&shape, &exe, cc_conn::is_leased(&sid))
+            else { return };
             let id = cc_conn::oneshot_id();
             cmd.env("MAFOLD_TURN", crate::turnenv::path_for(&id));
             let fallback = hook_settings.as_ref().map(|s| {
@@ -94,6 +96,7 @@ impl Harness for ClaudeCode {
                 c = c2;
             }
             c.forks = forks;
+            c.prompt = prompt;
             // A connection only answers for the session it actually holds, and
             // a prewarmed one has not spoken yet — so claim the session the turn
             // will ask to resume. It was passed `--resume` with exactly that id.
@@ -161,7 +164,7 @@ impl Harness for ClaudeCode {
                 session.as_deref().unwrap_or("")
             );
         }
-        let Built { mut cmd, hook_settings, always, forks } = build_cmd(&shape, &exe, must_fork);
+        let Built { mut cmd, hook_settings, always, forks, prompt: prompt_file } = build_cmd(&shape, &exe, must_fork)?;
         // The reply being streamed right now — `mafold attach <file>` hangs
         // media on it. Kept in the env for an OLDER `mafold` on the agent's
         // $PATH; ours reads the turn file, which is current on every turn.
@@ -215,6 +218,7 @@ impl Harness for ClaudeCode {
                     }
                 }
                 c.forks = forks;
+                c.prompt = prompt_file;
                 c
             }
         };
@@ -1325,6 +1329,32 @@ struct Built {
     always: String,
     /// It resumes with `--fork-session` (see `cc_conn::Conn::forks`).
     forks: bool,
+    /// The system prompt `cmd` names; the process spawned from it holds it
+    /// (`cc_conn::Conn::prompt`).
+    prompt: Option<Arc<PromptFile>>,
+}
+
+/// The appended system prompt, in a file only this user can read, which
+/// [`build_cmd`] names with `--append-system-prompt-file` instead of putting
+/// the text on the command line. `claude` reads it as it starts — deleted
+/// the moment the control handshake was answered, it still had it two turns
+/// later (CC 2.1.312) — and it goes once the last process started from it is
+/// gone.
+pub struct PromptFile(PathBuf);
+
+impl PromptFile {
+    fn write(text: &str) -> std::io::Result<Arc<Self>> {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let path = std::env::temp_dir().join(format!("mafold-claude-prompt-{tag}.txt"));
+        super::write_private(&path, text)?;
+        Ok(Arc::new(Self(path)))
+    }
+}
+
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Build the command for a turn's SHAPE. Nothing per-turn goes in here: the
@@ -1335,7 +1365,7 @@ struct Built {
 ///
 /// `must_fork`: another turn of ours is running on the session this resumes
 /// (`cc_conn::lease`).
-fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Built {
+fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Result<Built> {
         // Windowless from the constructor on. `run` used to add that after
         // calling here, and `prewarm` (the process that actually serves a
         // turn) never did — every message to a Windows agent opened a window.
@@ -1445,9 +1475,18 @@ fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Built {
             cmd.env("MAX_THINKING_TOKENS", budget.to_string());
         }
         // mafold awareness: who the bot is, the conversation, embeddable cards.
-        if let Some(sys) = &shape.system {
-            cmd.arg("--append-system-prompt").arg(sys);
-        }
+        // From a file, for the reason the prompt is on stdin (above): it only
+        // grows — every card, every section — and on 2026-12-09 it alone was
+        // 32,732 UTF-16 units, so on argv every turn of every agent on Windows
+        // was refused (os error 206).
+        let prompt = match &shape.system {
+            Some(sys) => {
+                let f = PromptFile::write(sys).context("couldn't write the system prompt file for `claude`")?;
+                cmd.arg("--append-system-prompt-file").arg(&f.0);
+                Some(f)
+            }
+            None => None,
+        };
         // Interactive AskUserQuestion: a PreToolUse hook intercepts the native
         // tool (which would otherwise auto-decline headless), blocks until the
         // user answers the chat card, then returns the answer as a deny-reason —
@@ -1562,7 +1601,7 @@ fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Built {
                 forks = true;
             }
         }
-        Built { cmd, hook_settings, always, forks }
+        Ok(Built { cmd, hook_settings, always, forks, prompt })
 }
 
 /// What a guest's process keeps of the owner's own `settings.json` (`user`),
@@ -1916,7 +1955,7 @@ mod tests {
     fn the_agent_process_is_told_its_conversation_and_channel() {
         let env_of = |surface: &str| {
             let shape = super::super::TurnShape { surface: surface.into(), ..resuming("turn-env-test") };
-            let b = build_cmd(&shape, "mafold", false);
+            let b = build_cmd(&shape, "mafold", false).unwrap();
             let get = |k: &str| {
                 b.cmd.as_std().get_envs().find(|(n, _)| *n == k).and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned())
             };
@@ -1934,7 +1973,7 @@ mod tests {
         let reads_of = |reads: crate::chat::ReadsFor, forked: bool| {
             let mount = super::super::Mount { reads, ..Default::default() };
             let shape = super::super::TurnShape { mount, ..resuming("reads-env-test") };
-            let b = build_cmd(&shape, "mafold", forked);
+            let b = build_cmd(&shape, "mafold", forked).unwrap();
             b.cmd
                 .as_std()
                 .get_envs()
@@ -1947,6 +1986,41 @@ mod tests {
             assert_eq!(reads_of(crate::chat::ReadsFor::People(vec!["alice".into()]), forked).as_deref(), Some("alice"));
             assert_eq!(reads_of(Default::default(), forked).as_deref(), Some("-"));
         }
+    }
+
+    /// The system prompt is never on the command line, which Windows caps at
+    /// 32,767 UTF-16 units: on 2026-12-09 it alone was 32,732, and no agent
+    /// running there could start a turn (os error 206). It goes in a file only
+    /// this user can read, kept until the last process that may read it is gone.
+    #[test]
+    fn the_system_prompt_goes_in_a_file_not_on_the_command_line() {
+        let sys = "长提示词 — Mafold cards and rules. ".repeat(4_000);
+        let shape = super::super::TurnShape { system: Some(sys.clone()), ..resuming("prompt-file-test") };
+        let b = build_cmd(&shape, "mafold", false).unwrap();
+        let a = args(&b);
+        let line: usize = a.iter().map(|s| s.encode_utf16().count() + 1).sum();
+        assert!(line < 4_096, "a {}-unit prompt left a {line}-unit command line", sys.encode_utf16().count());
+        assert!(!a.iter().any(|s| s == "--append-system-prompt" || s.contains("Mafold cards and rules")), "{a:?}");
+        let named: Vec<&str> =
+            a.windows(2).filter(|w| w[0] == "--append-system-prompt-file").map(|w| w[1].as_str()).collect();
+        assert_eq!(named.len(), 1, "{a:?}");
+        let path = std::path::PathBuf::from(named[0]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), sys);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // What a spawned process holds keeps it; the last holder takes it along.
+        let held = b.prompt.clone();
+        drop(b);
+        assert!(path.exists(), "removed while a process may still read it");
+        drop(held);
+        assert!(!path.exists(), "left behind");
+        // No system prompt, no file and no flag.
+        let none = build_cmd(&resuming("prompt-file-test"), "mafold", false).unwrap();
+        assert!(none.prompt.is_none());
+        assert!(!args(&none).iter().any(|s| s.starts_with("--append-system-prompt")));
     }
 
     /// The drive mount is per PROCESS and `--resume` doesn't carry it (measured,
@@ -1965,9 +2039,9 @@ mod tests {
         let fresh = super::super::TurnShape { session: None, mount: mount.clone(), ..resuming(&sid) };
         let resumed = super::super::TurnShape { mount: mount.clone(), ..resuming(&sid) };
         for (label, b) in [
-            ("fresh", build_cmd(&fresh, "mafold", false)),
-            ("resumed", build_cmd(&resumed, "mafold", false)),
-            ("forked", build_cmd(&resumed, "mafold", true)),
+            ("fresh", build_cmd(&fresh, "mafold", false).unwrap()),
+            ("resumed", build_cmd(&resumed, "mafold", false).unwrap()),
+            ("forked", build_cmd(&resumed, "mafold", true).unwrap()),
         ] {
             let a = args(&b);
             let dirs: Vec<&str> = a.windows(2).filter(|w| w[0] == "--plugin-dir").map(|w| w[1].as_str()).collect();
@@ -1985,7 +2059,7 @@ mod tests {
             assert_eq!(gate.len(), 1, "{label}: {fallback}");
             assert_eq!(gate[0]["hooks"][0]["command"], "\"mafold\" drive-hook", "{label}");
         }
-        let plain = build_cmd(&resuming(&sid), "mafold", false);
+        let plain = build_cmd(&resuming(&sid), "mafold", false).unwrap();
         assert!(!args(&plain).iter().any(|a| a == "--plugin-dir"));
     }
 
@@ -1999,15 +2073,15 @@ mod tests {
         let fresh = super::super::TurnShape { session: None, mount: narrow.clone(), ..resuming(&sid) };
         let resumed = super::super::TurnShape { mount: narrow.clone(), ..resuming(&sid) };
         for (label, b) in [
-            ("fresh", build_cmd(&fresh, "mafold", false)),
-            ("resumed", build_cmd(&resumed, "mafold", false)),
-            ("forked", build_cmd(&resumed, "mafold", true)),
+            ("fresh", build_cmd(&fresh, "mafold", false).unwrap()),
+            ("resumed", build_cmd(&resumed, "mafold", false).unwrap()),
+            ("forked", build_cmd(&resumed, "mafold", true).unwrap()),
         ] {
             let a = args(&b);
             let tools: Vec<&str> = a.windows(2).filter(|w| w[0] == "--tools").map(|w| w[1].as_str()).collect();
             assert_eq!(tools, ["Bash,Read,Edit,Write"], "{label}");
         }
-        assert!(!args(&build_cmd(&resuming(&sid), "mafold", false)).iter().any(|a| a == "--tools"));
+        assert!(!args(&build_cmd(&resuming(&sid), "mafold", false).unwrap()).iter().any(|a| a == "--tools"));
         assert_ne!(narrow.signature(), super::super::Mount::default().signature());
     }
 
@@ -2045,9 +2119,9 @@ mod tests {
         let fresh = super::super::TurnShape { session: None, mount: mount.clone(), ..resuming(&sid) };
         let resumed = super::super::TurnShape { mount: mount.clone(), ..resuming(&sid) };
         for (label, b) in [
-            ("fresh", build_cmd(&fresh, "mafold", false)),
-            ("resumed", build_cmd(&resumed, "mafold", false)),
-            ("forked", build_cmd(&resumed, "mafold", true)),
+            ("fresh", build_cmd(&fresh, "mafold", false).unwrap()),
+            ("resumed", build_cmd(&resumed, "mafold", false).unwrap()),
+            ("forked", build_cmd(&resumed, "mafold", true).unwrap()),
         ] {
             let a = args(&b);
             let sources: Vec<&str> = a.windows(2).filter(|w| w[0] == "--setting-sources").map(|w| w[1].as_str()).collect();
@@ -2055,7 +2129,7 @@ mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--plugin-dir" && w[1] == "/h/.mafold/plugins/mafold"), "{label}");
         }
         let owners = super::super::TurnShape { mount: super::super::Mount { guest: false, ..mount }, ..resuming(&sid) };
-        assert!(!args(&build_cmd(&owners, "mafold", false)).iter().any(|a| a == "--setting-sources"));
+        assert!(!args(&build_cmd(&owners, "mafold", false).unwrap()).iter().any(|a| a == "--setting-sources"));
     }
 
     /// A turn whose session another turn of ours is running resumes it as a
@@ -2064,11 +2138,11 @@ mod tests {
     #[test]
     fn a_turn_on_a_held_session_forks_it() {
         let sid = format!("fork-test-{}", std::process::id());
-        let alone = build_cmd(&resuming(&sid), "mafold", false);
+        let alone = build_cmd(&resuming(&sid), "mafold", false).unwrap();
         assert!(!alone.forks);
         assert!(args(&alone).windows(2).any(|w| w == ["--resume", sid.as_str()]));
         assert!(!args(&alone).iter().any(|a| a == "--fork-session"));
-        let second = build_cmd(&resuming(&sid), "mafold", true);
+        let second = build_cmd(&resuming(&sid), "mafold", true).unwrap();
         assert!(second.forks);
         assert!(args(&second).windows(2).any(|w| w == ["--resume", sid.as_str()]));
         assert!(args(&second).iter().any(|a| a == "--fork-session"));
@@ -2578,7 +2652,7 @@ mod tests {
             env: vec![],
             mount: Default::default(),
         };
-        let Built { mut cmd, .. } = build_cmd(&shape, "mafold", false);
+        let Built { mut cmd, .. } = build_cmd(&shape, "mafold", false).unwrap();
         let mut turn = cmd
             .current_dir(&dir)
             .stdin(Stdio::piped())

@@ -90,6 +90,41 @@ impl RunStats {
         );
     }
 
+    /// One reply that took more than one run of its harness — words that
+    /// arrived after its last tool call, answered in the same bubble (the
+    /// daemon's `CarryOn`, flag `draftMove`): `patch`, a later run's figures,
+    /// as the whole reply's. Counts, time and money add to what the runs
+    /// before it came to (`self`); what the newest run says about itself (its
+    /// model, its context) is the reply's now; when the reply began and what
+    /// it is called stay the first run's.
+    pub fn then(&self, patch: &Self) -> Self {
+        let mut out = patch.clone();
+        macro_rules! add { ($($f:ident),*) => { $(
+            if let (Some(a), Some(b)) = (self.$f, patch.$f) { out.$f = Some(a.saturating_add(b)); }
+        )* }; }
+        add!(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+            model_requests,
+            tool_calls,
+            tool_errors,
+            compactions
+        );
+        if let (Some(a), Some(b)) = (self.duration_ms, patch.duration_ms) {
+            out.duration_ms = Some(a + b);
+        }
+        if let (Some(a), Some(b)) = (self.cost_usd, patch.cost_usd) {
+            out.cost_usd = Some(a + b);
+        }
+        out.run_id = self.run_id.clone().or(out.run_id);
+        out.started_at_ms = self.started_at_ms.or(out.started_at_ms);
+        out.first_text_ms = self.first_text_ms.or(out.first_text_ms);
+        out
+    }
+
     /// Each step is one COMPLETED model request. A missing measurement in any
     /// step makes the run total unknown, rather than displaying a partial sum.
     ///
@@ -288,6 +323,49 @@ mod tests {
         after.add_request(&RunStats { context_used_tokens: Some(10), ..request });
         after.add_request(&RunStats { model_requests: Some(0), ..Default::default() });
         assert_eq!(after.context_used_tokens, Some(10));
+    }
+
+    /// A reply answered in two runs carries one set of figures: the second
+    /// run's add to the first's, its model is the reply's, and the reply
+    /// began when the first run did.
+    #[test]
+    fn a_later_run_adds_to_the_reply_it_continues() {
+        let first = RunStats {
+            run_id: Some("r1".into()),
+            started_at_ms: Some(1_000),
+            duration_ms: Some(8_000.0),
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            total_tokens: Some(120),
+            cost_usd: Some(0.25),
+            model_requests: Some(3),
+            model: Some("opus".into()),
+            context_used_tokens: Some(90),
+            ..Default::default()
+        };
+        let second = RunStats {
+            run_id: Some("r2".into()),
+            started_at_ms: Some(9_500),
+            duration_ms: Some(2_000.0),
+            input_tokens: Some(40),
+            output_tokens: Some(5),
+            total_tokens: Some(45),
+            cost_usd: Some(0.05),
+            model_requests: Some(1),
+            model: Some("sonnet".into()),
+            context_used_tokens: Some(130),
+            ..Default::default()
+        };
+        let both = first.then(&second);
+        assert_eq!((both.input_tokens, both.output_tokens, both.total_tokens), (Some(140), Some(25), Some(165)));
+        assert_eq!((both.model_requests, both.duration_ms), (Some(4), Some(10_000.0)));
+        assert!((both.cost_usd.unwrap() - 0.30).abs() < 1e-9);
+        assert_eq!((both.model.as_deref(), both.context_used_tokens), (Some("sonnet"), Some(130)));
+        assert_eq!((both.run_id.as_deref(), both.started_at_ms), (Some("r1"), Some(1_000)));
+        // A patch that says nothing of a count leaves it to the reply's
+        // running figure (a merge keeps what it doesn't name).
+        let quiet = first.then(&RunStats { model: Some("sonnet".into()), ..Default::default() });
+        assert_eq!((quiet.input_tokens, quiet.cost_usd), (None, None));
     }
 
     #[test]

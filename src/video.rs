@@ -1152,7 +1152,7 @@ fn vendor_status(msg: &str) -> Option<u16> {
 /// a card goes up (a dry run quotes, `status` / `cancel` explain; 2026-10-10).
 /// Nothing goes ahead — and nothing moves onto the wallet instead: that is the
 /// owner's money, on the path they chose not to be on. The consent card goes
-/// where the turn is (`MAFOLD_CONV`, in its forum channel when there is one);
+/// where the turn is (`MAFOLD_CONV`, beside its own reply: `chat::card_place`);
 /// Allow brings the bot back (`resume_after_consent`). Answers the error to
 /// end the command with.
 async fn ask_owner(asker: &Client, owner: &str, bot: &str, name: &str) -> anyhow::Error {
@@ -1164,8 +1164,8 @@ async fn ask_owner(asker: &Client, owner: &str, bot: &str, name: &str) -> anyhow
         ),
         Some(conv) => {
             let mut body = json!({ "user": owner, "conversation_id": conv, "connection": name });
-            if let Some(channel) = here("MAFOLD_FORUM_CHANNEL") {
-                body["channel_id"] = json!(channel);
+            for (field, id) in crate::chat::card_place(&conv) {
+                body[field] = json!(id);
             }
             match asker.call("requestConnectionAccess", body).await {
                 Ok(v) if v["granted"] == true => "The server says it is allowed now — run this again.".to_string(),

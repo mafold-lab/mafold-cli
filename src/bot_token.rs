@@ -112,7 +112,7 @@ pub async fn create_if_missing(
             Ok((made, v["token"].as_str().filter(|t| !t.is_empty()).map(str::to_string)))
         }
         Err(e) if api_code(&e) == Some(409) => {
-            println!("@{username} already exists — --fuel is ignored (what it runs on changes in its Customize sheet)");
+            println!("@{username} already exists — --fuel is ignored (what it runs on changes from Edit on its brain card in Mafold)");
             Ok((username, None))
         }
         Err(e) => Err(anyhow::anyhow!("couldn't create @{username} as @{} ({e:#})", login.username)),

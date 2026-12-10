@@ -1736,6 +1736,28 @@ retry {attempt}/{} in {delay:?}…",
         Ok(())
     }
 
+    /// Move one of our own live drafts to the end of its timeline — the same
+    /// message, which the apps glide there (`botMoveDraft`, flag `draftMove`).
+    /// `Ok(false)`: this server is older than that, and the caller moves the
+    /// reply the old way (a fresh draft below, the old one discarded).
+    ///
+    /// Not retried: a failure leaves the reply where it was, and the caller
+    /// moves it the old way, which needs nothing from this call.
+    pub async fn move_draft(&self, message_id: &str) -> Result<bool> {
+        match self.post("botMoveDraft", json!({ "message_id": message_id })).await {
+            Ok(_) => Ok(true),
+            Err(e) if Self::lacks_method(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The server has no such route — it is older than this client (the core's
+    /// words for a bare 404, `mafold_core::net`).
+    fn lacks_method(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<mafold_core::RpcError>()
+            .is_some_and(|re| matches!(re, mafold_core::RpcError::Transport(s) if s.contains("(404)")))
+    }
+
     /// Take one of our own finished messages that is nothing but cards off
     /// everyone's screen, with no «message deleted» left behind
     /// (`/api/withdrawCard`). The server refuses a message with words or files.
@@ -2858,6 +2880,19 @@ mod lost_turn_tests {
         )));
         assert!(!Client::is_server_blip(&R::UnknownMethod("nope".into())));
         assert!(!Client::is_server_blip(&R::Connect("refused".into())));
+    }
+
+    /// `botMoveDraft` on a server from before it answers a bare 404: not a
+    /// failure — the daemon moves the reply the old way. A refusal is one.
+    #[tokio::test]
+    async fn a_move_on_an_older_server_says_so_instead_of_failing() {
+        let (base, seen) = stub(404, "").await;
+        assert!(!Client::new(base, "t".into()).move_draft("d1").await.unwrap());
+        assert_eq!(seen.lock().unwrap().len(), 1, "asked once, not retried");
+        let (base, _) = stub(200, r#"{"ok":true,"result":{"ok":true}}"#).await;
+        assert!(Client::new(base, "t".into()).move_draft("d1").await.unwrap());
+        let (base, _) = stub(403, r#"{"ok":false,"error_code":403,"description":"not your draft"}"#).await;
+        assert!(Client::new(base, "t".into()).move_draft("d1").await.is_err());
     }
 
     /// A 5xx gets one more shot — the blip that ate a message on 2026-08-18 —

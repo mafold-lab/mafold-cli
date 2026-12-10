@@ -189,7 +189,7 @@ fn key_model(wanted: Option<&str>) -> std::result::Result<String, String> {
         format!(
             "This agent runs on your own key, and no model is picked for it. Pick one of the key's models \
              ({}), then send this again.",
-            crate::settings::where_set(crate::settings::on(), "Model", "model")
+            crate::settings::where_set("model")
         )
     })
 }
@@ -272,7 +272,7 @@ fn pick_model(wanted: Option<&str>, models: &[String]) -> std::result::Result<St
             "This agent is set to `{w}`, which the wallet doesn't run — it runs {}. \
              Pick one of those ({}, or `/model` in this chat); nothing ran on another model.",
             models.join(", "),
-            crate::settings::where_set(crate::settings::on(), "Model", "model")
+            crate::settings::where_set("model")
         )),
     }
 }
@@ -688,6 +688,13 @@ impl Live for CliLive {
             .and_then(|raw| Part::for_model(&mailbox::parse(&raw)))
             .map(|text| vec![(None, json!(text))])
             .unwrap_or_default()
+    }
+
+    /// Flag `draftMove`: words in the mailbox the hook never got to are read
+    /// at one more boundary, in this reply — not a follow-up bubble.
+    async fn words_waiting(&self) -> bool {
+        crate::flags::enabled(crate::agent::DRAFT_MOVE)
+            && self.steer_file.as_deref().is_some_and(crate::steer_hook::words_waiting)
     }
 }
 
@@ -1338,7 +1345,7 @@ sys.stdin.read()
         let go = "your owner's OpenCode Go plan";
         let said = model_line("beam-free", &catalogue, go);
         assert!(said.contains("serving replies with the model `beam-free` (Beam Free), on your owner's OpenCode Go plan."), "{said}");
-        assert!(said.contains("Your owner changes the model"), "{said}");
+        assert!(said.contains("Your model is `model` in your mafold.toml") && !said.to_lowercase().contains("customize"), "{said}");
         let said = model_line("glm-5.3", &catalogue, go);
         assert!(said.contains("serving replies with the model `glm-5.3`, on your owner's OpenCode Go plan. "), "{said}");
     }

@@ -778,6 +778,50 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-09 (#气泡流式伸缩动画): a reply's bubble stretches and shrinks on a
+    // spring while it is written, instead of jumping a line or two at each
+    // ~300 ms push; picked «B · Spring» on the demo card. One spring for both
+    // clients (client-shared/bubbleMotion.ts).
+    FlagMeta {
+        key: "bubbleMotion",
+        default: false,
+        dev_default: false,
+        label: "Chat: bubbles stretch as a reply is written",
+        description: "While a reply is being written, its bubble stretches and shrinks to what it \
+                      holds on a spring, and the messages above move with it, instead of jumping \
+                      a line or two at each update. When the reply finishes, the working box folds \
+                      into the answer the same way. Reduce Motion keeps the jumps. Off = the bubble \
+                      takes each update's size at once, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-09 (#draft 移到最新 + steer, message 1a71073c): 「api增加一个 更新draft
+    // 位置的功能 让他可以移动到最新 · 需要非常丝滑的动画」. A steer used to open a
+    // fresh draft below the person's message, copy the reply in and throw the old
+    // one away — on screen the bubble vanished and reappeared one frame later.
+    // With this on, the producer moves the SAME draft (`botMoveDraft`) — read as
+    // the bot by the daemon, and by the api for a hosted agent — and the apps
+    // glide it there («A · Glide» on the demo card), read as the person
+    // looking. An app with it off still puts a moved row in its new place, at
+    // once: the move is the server's, whoever's flag it was.
+    FlagMeta {
+        key: "draftMove",
+        default: false,
+        dev_default: false,
+        label: "Agents: a steered reply moves, the same bubble",
+        description: "When someone writes while an agent is still replying, the reply moves below \
+                      their message as the same bubble, and an answer to what they said lands in \
+                      that bubble too. In the apps, the rows glide to their new places. Reduce \
+                      Motion keeps them still. Off = the reply is reopened below their message as \
+                      a new bubble, as before, and a reply someone else's agent moved takes its \
+                      new place at once.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone, Daemon],
+        server: ClosedWithoutRecord,
+    },
     // linsky/opsdu 11-14: a link in a chat message draws a card under it, the
     // way WeChat draws a shared link — the page's name, title, words and
     // picture, from the same page cache the garden's site cards read
@@ -898,6 +942,27 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       system's window.",
         owner: "ops",
         added: "2026-11",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // The same corners, at less cost (ops 12-09: "不影响performance 实现当前的
+    // windowCorner水准" / "我要today的样式"). A see-through window keeps the
+    // window server working out its shadow from its pixels; told the corner,
+    // macOS draws the shadow from the shape. mafold-desktop windowCorners.ts
+    // has the numbers.
+    FlagMeta {
+        key: "windowCornerShadow",
+        default: false,
+        dev_default: false,
+        label: "Desktop: window shadow drawn from the corner shape",
+        description: "macOS desktop app, with windowCorners on: the window is cut as before, and \
+                      macOS is also told the corner, so it draws the shadow and the line round \
+                      the window from that shape instead of working them out from the window's \
+                      pixels whenever anything in it draws. macOS 26.2 and on only, and not for \
+                      an app version that once crashed shaping its window. Takes effect the next \
+                      time the app starts. Off = cut only, as before.",
+        owner: "ops",
+        added: "2026-12",
         clients: &[Web],
         server: NotRead,
     },
@@ -2334,6 +2399,28 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone, Daemon],
         server: ClosedWithoutRecord,
     },
+    // ops 12-09 「wtf, apikeys当然是放connection里面啊」, then «Build it»: an
+    // agent's own model key is a row in its owner's Connections that any number
+    // of agents name (`own_key/rows.rs`). Read for the OWNER.
+    FlagMeta {
+        key: "keysInConnections",
+        default: false,
+        dev_default: false,
+        label: "Connections: your model keys live there",
+        description: "Every model key an agent of yours runs on is one row in Settings ▸ \
+                      Connections, and any number of agents can use it. A key typed in New \
+                      Agent (web or phone) is saved there, kept by Mafold Cloud with its \
+                      format and Base URL (DeepSeek, a proxy), so a Cloud agent replies with \
+                      your devices off; a key you add on the Connections page stays in your \
+                      vault, and a Cloud agent on it runs on a copy that follows the row. \
+                      Replace or delete the row and every agent on it changes from its next \
+                      reply. The keys your agents already had move there by themselves. Off = \
+                      each agent keeps its own copy of its key, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // ops 12-04 「现在的回复 字都非常非常非常长 … 多使用我们的card来做有层次并且非常
     // 简洁的内容」: the owner's agents' final replies ran a median ~900 characters
     // of prose and 8 in 10 also carried a card. `mafold/fold` is offered with
@@ -2394,6 +2481,27 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Daemon],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-10 「现在的写的太长了 要折叠一下 然后可以按需获取详情」 (after linsky's
+    // 「这么多直接喂有点逆天」 on the 32.7K preamble that broke every Windows
+    // agent), demo «Build it»: «Behind a flag on your agents first; everyone
+    // after a day of real turns». Read by the daemon as the bot, like
+    // `quietTurns`.
+    FlagMeta {
+        key: "foldedPrompt",
+        default: false,
+        dev_default: false,
+        label: "Agents: a short prompt, details on demand",
+        description: "An agent on a computer starts each turn with a short prompt (about a \
+                      quarter of the long one): the rules that hold on every turn, how a card \
+                      is written, and one line per tool or card saying it exists and when to \
+                      look. The details are read when needed: `mafold docs --topic …` (a card's \
+                      own notes under its owner/slug) and each command's `--help`. Off = the \
+                      long prompt, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
     },
     // ops 12-05 「如果有background tasks, 会导致内容长很多, 但是很多时候 这个
     // background tasks 可以直接修改/更新最主要的那段文字」, demo «Build it».
@@ -2620,6 +2728,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-09 「要看到Page里面的这个样子」 / 「miniapp可以是放到 mafold.com/mdocs 而不是
+    // 新写一个app」: a group's docs as pages (`.docs/mdocs-v1.md`). The page
+    // answers anyone in the group; this is the way to it and the page look.
+    FlagMeta {
+        key: "mdocs",
+        default: false,
+        dev_default: false,
+        label: "mdocs: your groups' docs as pages at mafold.com/mdocs",
+        description: "mafold.com/mdocs lists the docs in the Spaces of your groups and opens one as \
+                      a page: its cover, icon, title and properties, headings that fold, callouts, a \
+                      table of contents, colored text, pictures kept in the Space, and galleries over \
+                      a folder of pages (.base). A doc's link (/p/<id>) opens there too. A .mdoc or \
+                      .md file opened elsewhere draws the same way. Off = no mdocs, and a file draws \
+                      as plain Markdown.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 12-08 「需要设定 stable 版本 … 增加 featureflag 以可以选择更新管线 stable / nightly」:
     // every web@ / app.js@ lands on nightly; stable moves only when someone
     // promotes a build in the admin portal (Releases). This picks the lane.
@@ -2645,6 +2772,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-09 「我需要优化个人主页的内容」 → Bento v6 → «Build it»: mafold.com/@handle
+    // as a homepage. The page is drawn on the server, so the app hands the flag
+    // to it in a cookie (mafold-web src/lib/pubFlags.ts), the way it hands the
+    // lane its own.
+    FlagMeta {
+        key: "profileBento",
+        default: false,
+        dev_default: false,
+        label: "Homepage: Bento at mafold.com/@handle",
+        description: "A person's page at mafold.com/@handle opens on their cover, across the top \
+                      of a phone (pull it down and it opens to 72% of the screen) or beside who \
+                      they are on a computer, then tiles: their agents, apps and sites, and their \
+                      posts, the latest one biggest. The page reads the flag from this browser \
+                      once the app has been open in it. Off = the page as it was.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
     },
 ];
 
@@ -2850,6 +2996,14 @@ mod tests {
         assert_eq!(m.server, ClosedWithoutRecord);
         assert!(!server_default("onboardingAgent"));
         assert_eq!(server_key("onboardingAgent"), "onboardingAgent");
+    }
+
+    #[test]
+    fn bubble_motion_ships_dark_and_only_clients_read_it() {
+        let m = meta("bubbleMotion").expect("bubbleMotion registered");
+        assert!(!m.default && !m.dev_default, "off until a record opens it");
+        assert_eq!(m.clients, &[Web, Phone]);
+        assert_eq!(m.server, NotRead);
     }
 
     #[test]
@@ -3169,6 +3323,20 @@ mod tests {
         assert!(!m.default && !m.dev_default, "{k}: off until a record opens it, dev included");
         assert_eq!(m.clients, &[Daemon], "{k}: the daemon words its agents' tool list on it; web and phone see only cards");
         assert_eq!(m.server, ClosedWithoutRecord, "{k}: the api gates on it");
+        assert!(!server_default(k), "{k}: shut without a record");
+        assert_eq!(server_key(k), k);
+    }
+
+    #[test]
+    fn draft_move_is_read_by_whoever_moves_the_reply_and_ships_dark() {
+        // The daemon moves its agents' replies on it and the api its hosted
+        // agents'; the apps glide a moved row on it (a move itself lands
+        // either way).
+        let k = "draftMove";
+        let m = meta(k).unwrap_or_else(|| panic!("{k} registered"));
+        assert!(!m.default && !m.dev_default, "{k}: off until a record opens it, dev included");
+        assert_eq!(m.clients, &[Web, Phone, Daemon]);
+        assert_eq!(m.server, ClosedWithoutRecord, "{k}: the hosted kernel moves on it");
         assert!(!server_default(k), "{k}: shut without a record");
         assert_eq!(server_key(k), k);
     }

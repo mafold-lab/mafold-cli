@@ -232,6 +232,10 @@ pub struct Conn {
     /// already writing it. Set by the caller that added the flag. Only such a
     /// connection may serve a turn whose session another turn holds ([`lease`]).
     pub forks: bool,
+    /// The system prompt file it was spawned with (`claude_code::PromptFile`).
+    /// Held, never read — set by the caller that named it, like `forks`, so
+    /// the file outlives every process that might still read it.
+    pub prompt: Option<Arc<super::claude_code::PromptFile>>,
 }
 
 /// Callback ids we register. Prefixed because they share a namespace with any
@@ -326,6 +330,7 @@ impl Conn {
             turns: 0,
             control_hooks: false,
             forks: false,
+            prompt: None,
         })
     }
 

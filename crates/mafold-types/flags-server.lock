@@ -23,6 +23,7 @@ onboardingAgent closed
 consentV2 closed
 dmPrivacy closed
 connectionsPage closed
+draftMove closed
 chatLinkCards closed
 forumEverywhere closed
 a2aThreads closed
@@ -70,6 +71,7 @@ spaceTab closed
 spaceMemory closed
 spaceAgentMemory closed
 spaceConfig closed
+keysInConnections closed
 foldReplies closed
 teamRound closed
 groupSpace closed

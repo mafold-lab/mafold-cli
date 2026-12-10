@@ -12,8 +12,10 @@
 /// model: `id` as it goes out, `name` as people know it (left out when it is
 /// only the id again), `on` what pays for it when the agent knows (an owner's
 /// OpenCode Go plan) — told nothing, Beam made one up. `shell`: an agent on a
-/// computer, whose owner sets its model; otherwise a hosted agent, whose
-/// sender picks it.
+/// computer, whose model is `model` in the mafold.toml it edits itself (ops
+/// 12-09 「customize 要彻底删掉」); otherwise a hosted agent, whose model is
+/// picked from the usage chip on its replies, or its mafold.toml when it has
+/// one — there is no Customize sheet any more.
 pub fn line(id: &str, name: &str, on: Option<&str>, shell: bool) -> String {
     let named = if name.is_empty() || name == id { format!("`{id}`") } else { format!("`{id}` ({name})") };
     let model = match on {
@@ -23,10 +25,13 @@ pub fn line(id: &str, name: &str, on: Option<&str>, shell: bool) -> String {
     let (place, change) = if shell {
         (
             "here on your owner's computer",
-            "Your owner changes the model on your profile's Customize sheet, or for one chat with `/model`.",
+            "Your model is `model` in your mafold.toml — change it there when someone asks — or `/model` sets one for a single chat.",
         )
     } else {
-        ("on Mafold's servers", "The sender can change the model on your profile's Customize sheet.")
+        (
+            "on Mafold's servers",
+            "To change it: the usage chip at the end of one of your replies (Run details ▸ Model ▸ Change), or `model` in your mafold.toml if you keep settings files.",
+        )
     };
     format!(
         "You run on Mafold Harness, Mafold's own agent loop, {place}, and you are currently serving \
@@ -47,8 +52,9 @@ mod tests {
             "You run on Mafold Harness, Mafold's own agent loop, on Mafold's servers, and you are \
              currently serving replies with the model `m-pro` (M Pro). This is live configuration, \
              not a guess: when asked which harness or model you run on, or which model is \
-             answering, state exactly this. The sender can change the model on your profile's \
-             Customize sheet."
+             answering, state exactly this. To change it: the usage chip at the end of one of your \
+             replies (Run details ▸ Model ▸ Change), or `model` in your mafold.toml if you keep \
+             settings files."
         );
     }
 
@@ -65,7 +71,8 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(said.ends_with("Your owner changes the model on your profile's Customize sheet, or for one chat with `/model`."), "{said}");
+        assert!(said.ends_with("Your model is `model` in your mafold.toml — change it there when someone asks — or `/model` sets one for a single chat."), "{said}");
+        assert!(!said.to_lowercase().contains("customize"), "{said}");
     }
 
     /// No name known: the id once, not "`deepseek-v4` (deepseek-v4)".

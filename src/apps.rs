@@ -141,8 +141,9 @@ pub enum AppsCmd {
     },
     /// Ask someone to let you build for them — deploy sites and register or
     /// install apps in THEIR name. Mafold posts the request card into this
-    /// conversation; once they tap Approve, `sites deploy` / `apps register`
-    /// for them go through. Already allowed ⇒ says so and posts nothing.
+    /// conversation, beside this turn's reply (its channel, its thread); once
+    /// they tap Approve, `sites deploy` / `apps register` for them go through.
+    /// Already allowed ⇒ says so and posts nothing.
     GrantRequest {
         /// Whose namespace you want to build in (they must be in the conversation).
         user: String,
@@ -265,17 +266,16 @@ async fn cmd_grant_request(
         .or_else(|| std::env::var("MAFOLD_CONV").ok())
         .filter(|c| !c.trim().is_empty())
         .context("the request is a card in a conversation they are in — pass --conv")?;
+    let mut body = json!({
+        "user": user, "conversation_id": conv,
+        "scopes": (!scopes.is_empty()).then_some(scopes),
+        "ttl_days": days, "why": why,
+    });
+    for (field, id) in crate::chat::card_place(&conv) {
+        body[field] = json!(id);
+    }
     let client = Client::new(base, token);
-    let r = client
-        .call(
-            "requestBuilderGrant",
-            json!({
-                "user": user, "conversation_id": conv,
-                "scopes": (!scopes.is_empty()).then_some(scopes),
-                "ttl_days": days, "why": why,
-            }),
-        )
-        .await?;
+    let r = client.call("requestBuilderGrant", body).await?;
     if r["granted"].as_bool() == Some(true) {
         println!("✓ @{user} already lets you build for them — go ahead");
     } else {
