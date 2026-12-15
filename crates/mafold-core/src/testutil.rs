@@ -54,9 +54,28 @@ pub(crate) fn ok(result_json: &str) -> (u16, String) {
     (200, format!("{{\"ok\":true,\"result\":{result_json}}}"))
 }
 
+/// One canned reply with more to it than `(status, body)`: headers of its own
+/// (a `content-encoding`) and a body that need not be text (gzip bytes).
+#[derive(Debug, Clone)]
+pub(crate) struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// Spawn the mock on the AMBIENT tokio runtime (call from `#[tokio::test]`).
 /// `responses` are served per-connection in order; the last one repeats.
 pub(crate) fn spawn_mock(responses: Vec<(u16, String)>) -> MockApi {
+    spawn_replies(
+        responses
+            .into_iter()
+            .map(|(status, body)| Reply { status, headers: Vec::new(), body: body.into_bytes() })
+            .collect(),
+    )
+}
+
+/// [`spawn_mock`] for replies that carry their own headers or bytes.
+pub(crate) fn spawn_replies(responses: Vec<Reply>) -> MockApi {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
     std_listener.set_nonblocking(true).expect("nonblocking");
     let base = format!("http://{}", std_listener.local_addr().unwrap());
@@ -68,14 +87,15 @@ pub(crate) fn spawn_mock(responses: Vec<(u16, String)>) -> MockApi {
         let mut served = 0usize;
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { return };
-            let (status, body) = responses
-                .get(served.min(responses.len().saturating_sub(1)))
-                .cloned()
-                .unwrap_or((200, "{\"ok\":true,\"result\":null}".into()));
+            let reply = responses.get(served.min(responses.len().saturating_sub(1))).cloned().unwrap_or(Reply {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"ok\":true,\"result\":null}".to_vec(),
+            });
             served += 1;
             let reqs = reqs.clone();
             // Serve inline (tests are strictly request→response sequential).
-            let _ = serve_one(&mut sock, status, &body, &reqs).await;
+            let _ = serve_one(&mut sock, &reply, &reqs).await;
         }
     });
 
@@ -108,8 +128,7 @@ pub(crate) fn spawn_blackhole() -> MockApi {
 
 async fn serve_one(
     sock: &mut tokio::net::TcpStream,
-    status: u16,
-    body: &str,
+    reply: &Reply,
     reqs: &Arc<Mutex<Vec<Captured>>>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -167,11 +186,14 @@ async fn serve_one(
     let req_body = String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
     reqs.lock().unwrap().push(Captured { path, auth, body: req_body, headers });
 
-    let resp = format!(
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len(),
+    let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let reply_head = format!(
+        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+        reply.status,
+        reply.body.len(),
     );
-    sock.write_all(resp.as_bytes()).await?;
+    sock.write_all(reply_head.as_bytes()).await?;
+    sock.write_all(&reply.body).await?;
     sock.shutdown().await?;
     Ok(())
 }

@@ -57,6 +57,7 @@ mod permission_mcp;
 mod platform;
 mod runtime_login;
 mod sandbox;
+mod browser;
 mod panel;
 mod seat_usage;
 mod seat_watch;
@@ -536,6 +537,15 @@ enum Cmd {
     Sandbox {
         #[command(subcommand)]
         cmd: sandbox::SandboxCmd,
+    },
+    /// The browser of the Mafold desktop app on this computer (agent tool
+    /// surface): run / status. A whole JavaScript program handed over once,
+    /// run in tabs the app opens in the background of the person's tab row;
+    /// its log, pictures and value come back. The app asks the person once
+    /// (flag `browserRuns`).
+    Browser {
+        #[command(subcommand)]
+        cmd: browser::BrowserCmd,
     },
     /// Feature flags, with this identity's own token: list / show / add /
     /// remove / set / delete / check. The server decides who may
@@ -1327,6 +1337,7 @@ async fn main() -> Result<()> {
         Cmd::Sites { cmd } => sites::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Video { cmd } => video::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Sandbox { cmd } => sandbox::run(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Browser { cmd } => browser::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Pin { message, chat, unpin } => {
             msgops::pin(&Client::new(cli.base, token?), message.as_deref(), chat.as_deref(), unpin).await?
         }

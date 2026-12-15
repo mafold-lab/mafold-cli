@@ -23,7 +23,7 @@ pub mod responses;
 pub mod runtime;
 
 pub use anthropic::AnthropicRuntime;
-pub use codex::{CodexAuth, CodexCredentials, CodexResponsesRuntime};
+pub use codex::{CodexAuth, CodexCredentials, CodexPool, CodexResponsesRuntime, CodexWindow};
 pub use fields::{FieldOption, FieldSpec};
 pub use kernel::{Bill, Frame, Live, Settle, TokenUsage, Tools, Turn};
 pub use plugin::{HarnessPlugin, PersonaPlugin, Prepared, ToolSpec, TurnCtx};

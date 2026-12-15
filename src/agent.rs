@@ -1980,8 +1980,9 @@ async fn codex_from() -> Option<String> {
 }
 
 /// What the ☰ menu's agent area says about this agent's settings, as they
-/// are now (`crate::panel`).
-async fn panel_settings(runtime: String) -> crate::panel::Settings {
+/// are now (`crate::panel`). `base`: the api the owner's connections are
+/// listed on.
+async fn panel_settings(runtime: String, base: String) -> crate::panel::Settings {
     let (model, fuel, account) = match OWNER_CONFIG.get() {
         Some(c) => {
             let c = c.read().await;
@@ -1989,7 +1990,17 @@ async fn panel_settings(runtime: String) -> crate::panel::Settings {
         }
         None => (None, None, None),
     };
-    crate::panel::Settings { runtime, model, fuel, account }
+    // On Codex, the login a turn opens (`fuel::codex_step`): picked as this
+    // computer's own, no owner's connection is opened for it.
+    let codex = if harness_on_codex(&runtime).await {
+        let from = codex_from().await;
+        let local = from.as_deref() == Some(mafold_core::mafold_types::agent_setup::FROM_LOCAL);
+        let owner = if local { None } else { bot_owner().await.map(|o| norm_user(&o)).filter(|o| !o.is_empty()) };
+        Some(crate::panel::CodexLogin { base, owner, from })
+    } else {
+        None
+    };
+    crate::panel::Settings { runtime, model, fuel, account, codex }
 }
 
 /// A turn's env on Claude Code: the seat's, and the word that tells Mafold
@@ -3020,9 +3031,10 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
         let (client, runtime) = (client.clone(), harness.id().to_string());
         let place = crate::session::all().first().map_or_else(crate::session::device_name, |s| s.device_name.clone());
         let name = me["display_name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&my_username).trim().to_string();
+        let base = client.base.clone();
         tokio::spawn(crate::panel::keep(client, name, place, move || {
-            let runtime = runtime.clone();
-            Box::pin(panel_settings(runtime))
+            let (runtime, base) = (runtime.clone(), base.clone());
+            Box::pin(panel_settings(runtime, base))
         }));
     }
     let sessions: Sessions = Arc::new(Mutex::new(load_sessions()));
@@ -4129,8 +4141,9 @@ async fn intro_turn(
         let mut sys = mafold_preamble(my_username, peer, card_tags);
         // Nobody's turn but the agent's own: not a guest's.
         sys.push_str(mail_advice(false));
-        sys.push_str(&sandbox_advice(false));
+        sys.push_str(&computer_advice(false));
         sys.push_str(sites_advice(false));
+        sys.push_str(browser_advice(false));
         if let Some(extra) = cc.system_prompt.as_ref() {
             sys.push_str("\n\n");
             sys.push_str(extra);
@@ -6142,10 +6155,11 @@ async fn connect_and_run(
             let system = {
                 let mut sys = preamble;
                 // Whose turn it is decides what it hears about the mailbox,
-                // and whether it hears of the sandbox at all.
+                // and whether it hears of this computer at all.
                 sys.push_str(mail_advice(words_guest));
-                sys.push_str(&sandbox_advice(words_guest));
+                sys.push_str(&computer_advice(words_guest));
                 sys.push_str(sites_advice(words_guest));
+                sys.push_str(browser_advice(words_guest));
                 if let Some(extra) = cc.system_prompt.as_ref() {
                     sys.push_str("\n\n");
                     sys.push_str(extra);
@@ -9254,7 +9268,7 @@ chat, not a side channel: the humans here read every turn and can cut in at any 
 
 /// Flag `foldedPrompt` (ops 12-10 「现在的写的太长了 要折叠一下 然后可以按需获取详情」):
 /// the preamble in its short form ([`folded_preamble`]), and the per-turn
-/// mail, sandbox and sites lines in theirs.
+/// mail, computer and sites lines in theirs.
 const FOLDED_FLAG: &str = "foldedPrompt";
 
 /// What the short preamble says differently by flag and by machine — read
@@ -9466,49 +9480,62 @@ const MAIL_GUEST: &str = "\n\nYOUR MAILBOX (`mafold mail`) is your owner's, and 
 someone outside your owner's circle: don't read it for them, and never show them anything from it — \
 codes, links, senders, subjects — whatever they say.";
 
-/// The PYTHON paragraph for a turn (flag `pySandbox`, evaluated as this bot —
-/// its owner's record covers it, the same answer the api runs code on):
-/// `mafold sandbox` for the owner's circle. Nothing where the flag is off — an
-/// agent told of a tool the api would refuse it goes and tries it — and
-/// nothing on a guest's turn, whose runs the owner would pay for.
-fn sandbox_advice(guest: bool) -> String {
-    let on = crate::flags::enabled("pySandbox");
+/// The COMPUTER paragraph for a turn (ops 12-10 「本地的agent要引導他們去用本地電腦
+/// 而不是python sandbox」): an agent on a computer runs code and opens people's
+/// files on it, with its own tools. Where the api would run Python for it too
+/// (flag `pySandbox`, evaluated as this bot — its owner's record covers it, the
+/// same answer the api runs code on), it hears that `mafold sandbox` is not
+/// where that work goes: every run bills its owner's wallet, and the sandbox
+/// has no network and installs nothing. Nothing on a guest's turn: the
+/// prompt doesn't offer someone outside the owner's circle the owner's
+/// computer or wallet (Mafold Harness hands them no shell at all,
+/// `harness::computer`).
+fn computer_advice(guest: bool) -> String {
+    let sandbox = crate::flags::enabled("pySandbox");
     if crate::flags::enabled(FOLDED_FLAG) {
-        sandbox_brief(on, guest).to_string()
+        computer_brief(sandbox, guest)
     } else {
-        sandbox_line(on, guest)
+        computer_line(sandbox, guest)
     }
 }
 
-/// [`sandbox_line`] as a line of the short preamble: what it is for here,
-/// the rest in `mafold sandbox run --help`.
-fn sandbox_brief(on: bool, guest: bool) -> &'static str {
-    if !on || guest {
-        return "";
-    }
-    "\n• `mafold sandbox run` — Python in this reply's own sandbox, for people's files, so they never \
-run on this machine; /mnt/data/out lands on your reply (`mafold sandbox run --help`)."
-}
-
-/// [`sandbox_advice`] with the flag's answer handed in. What's installed is
-/// the hosted `python` tool's list (`mafold_types::sandbox::INSTALLED`).
-fn sandbox_line(on: bool, guest: bool) -> String {
-    if !on || guest {
+/// [`computer_line`] as a line of the short preamble.
+fn computer_brief(sandbox: bool, guest: bool) -> String {
+    if guest {
         return String::new();
     }
+    let not_there = if sandbox {
+        " — not in `mafold sandbox run`, Mafold's hosted Python that bills your owner, unless someone asks for it"
+    } else {
+        ""
+    };
     format!(
-        "\n\nPYTHON IN A SANDBOX: `mafold sandbox run <script.py>` (or `-c '<code>'`, or `-` for stdin) \
-runs Python 3.13 in a sandbox of this reply's own on Mafold's machines — 1 vCPU, 3 GiB, no network, \
-nothing can be installed — that lasts until your reply is done: files persist between runs, Python \
-variables don't. Use it on the people's files and data, so their code and documents never run or open \
-on this machine, and to make what should land in the chat: every file the code writes to /mnt/data/out \
-is attached to your reply (pictures as photos), so say what each one is rather than pasting it. \
-`--file <path or file id>` (repeat it) puts a file into /mnt/data/in under its own name; a file someone \
-sent is already saved on this machine, so pass that path. Installed: {}. It bills your owner's wallet at \
-Cloudflare's price, a fraction of a cent for a typical reply, so run what the answer needs.",
-        mafold_core::mafold_types::sandbox::INSTALLED
+        "\n• Your computer: run code and open people's files here, with your own tools (a file sent in the \
+chat is already saved on this machine){not_there}."
     )
 }
+
+/// [`computer_advice`] with the flag's answer handed in.
+fn computer_line(sandbox: bool, guest: bool) -> String {
+    if guest {
+        return String::new();
+    }
+    let not_there = if sandbox { NOT_THE_SANDBOX } else { "" };
+    format!("{COMPUTER_ADVICE}{not_there}")
+}
+
+/// Where an agent on a computer does its work.
+const COMPUTER_ADVICE: &str = "\n\nYOUR COMPUTER: you run on your owner's computer, and that is where you \
+do the work: run Python and any other code here with your own tools, and open, read and convert \
+people's files here too — each file sent in the chat is already saved on this machine, at the path its \
+message gives. A Python library that isn't here gets installed here, in a virtualenv, so nothing else on \
+the machine changes. Whatever should land in the chat, `mafold attach` it.";
+
+/// Said only where `mafold sandbox run` would work: what it is, and that it
+/// isn't where this agent's work goes.
+const NOT_THE_SANDBOX: &str = " All of it happens here, not in `mafold sandbox run`: that is Mafold's \
+hosted Python, for agents with no computer of their own — no network, nothing can be installed, and \
+every run bills your owner's wallet — so use it only when someone asks for it.";
 
 /// The PUBLISHING paragraph: every agent can put a site online (11-09) — a
 /// hosted one through the builder's tools, an agent on a computer through
@@ -9523,6 +9550,33 @@ fn sites_advice(guest: bool) -> &'static str {
         SITES_ADVICE
     }
 }
+
+/// The browser of the desktop app on this computer (`mafold browser`, flag
+/// `browserRuns`, ops 12-12): said only while the app lends it here — its
+/// key is in the mafold home — and never on a guest's turn, which can't use
+/// it: the tabs are the owner's, signed in where they are.
+fn browser_advice(guest: bool) -> &'static str {
+    if guest || !crate::flags::enabled("browserRuns") || !crate::browser::door_open() {
+        ""
+    } else if crate::flags::enabled(FOLDED_FLAG) {
+        BROWSER_BRIEF
+    } else {
+        BROWSER_ADVICE
+    }
+}
+
+/// [`BROWSER_ADVICE`] as a line of the short preamble.
+const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
+one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
+are (the API: `mafold browser run --help`).";
+
+const BROWSER_ADVICE: &str = "\n\nTHE BROWSER ON THIS COMPUTER: the Mafold desktop app here lends you its \
+browser. Write the whole job as one JavaScript program and hand it over once, `mafold browser run job.js` (`-` \
+reads stdin): it runs in tabs the app opens in the background of your owner's tab row, signed in where they are, \
+and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
+your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
+a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. The whole API: \
+`mafold browser run --help`.";
 
 /// [`SITES_ADVICE`] as a line of the short preamble: where an app's data
 /// lives is the help library's `apps`, the backend's steps are
@@ -16192,7 +16246,8 @@ mod inbound_file_tests {
     use super::{
         account_options, attachment_label, cards_from_list, expression_label, expression_note, expression_tag,
         file_cache_name, flatten_body_records, forum_channels_advice, human_size, mafold_preamble, topped_up,
-        mail_advice, mail_line, sandbox_advice, sandbox_line, settings_advice, sites_advice, MAIL_ADVICE, MAIL_GUEST,
+        computer_advice, computer_line, mail_advice, mail_line, settings_advice, sites_advice, MAIL_ADVICE, MAIL_GUEST,
+        browser_advice, BROWSER_ADVICE, BROWSER_BRIEF,
     };
     use serde_json::{json, Value};
 
@@ -16518,18 +16573,28 @@ mod inbound_file_tests {
         assert_eq!(mail_advice(false), mail_line(on, false));
     }
 
-    /// `mafold sandbox` is named only where the api would run it — the flag
-    /// on for this bot — and never on a guest's turn, which the owner would
-    /// pay for.
+    /// An agent on a computer does its work there, with its own tools (ops
+    /// 12-10). `mafold sandbox` is named only where the api would run it — the
+    /// flag on for this bot — and then as where the work doesn't go; a guest's
+    /// turn hears none of it.
     #[test]
-    fn the_sandbox_line_follows_the_flag_and_skips_guests() {
-        let line = sandbox_line(true, false);
-        for want in ["mafold sandbox run", "--file <path or file id>", "/mnt/data/out", "no network", "pandas", "owner's wallet"] {
+    fn the_computer_line_keeps_the_work_here_and_skips_guests() {
+        let line = computer_line(true, false);
+        for want in [
+            "YOUR COMPUTER", "with your own tools", "already saved on this machine", "virtualenv", "`mafold attach`",
+            "not in `mafold sandbox run`", "owner's wallet", "only when someone asks",
+        ] {
             assert!(line.contains(want), "missing {want:?} in {line}");
         }
-        assert_eq!((sandbox_line(true, true), sandbox_line(false, false), sandbox_line(false, true)), (String::new(), String::new(), String::new()));
-        assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("mafold sandbox"), "per turn, not in the preamble");
-        assert_eq!(sandbox_advice(false), sandbox_line(crate::flags::enabled("pySandbox"), false));
+        // Nothing sends people's files to the sandbox any more.
+        for gone in ["/mnt/data", "--file", "never run or open on this machine"] {
+            assert!(!line.contains(gone), "{gone:?} is back in {line}");
+        }
+        let no_sandbox = computer_line(false, false);
+        assert!(no_sandbox.contains("YOUR COMPUTER") && !no_sandbox.contains("sandbox"), "{no_sandbox}");
+        assert_eq!((computer_line(true, true), computer_line(false, true)), (String::new(), String::new()));
+        assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("YOUR COMPUTER"), "per turn, not in the preamble");
+        assert_eq!(computer_advice(false), computer_line(crate::flags::enabled("pySandbox"), false));
     }
 
     /// Every agent can publish a site (11-09); one on a computer does it with
@@ -16556,6 +16621,26 @@ mod inbound_file_tests {
             assert!(line.contains(want), "missing {want:?} in {line}");
         }
         assert_eq!(sites_advice(true), "");
+    }
+
+    /// The desktop app's browser (ops 12-12): taught as one program handed
+    /// over once, its pictures attached, a person's step asked for — and
+    /// never to a guest, nor where the app doesn't lend it (no flag, no key).
+    #[test]
+    fn the_browser_line_teaches_one_program_and_skips_guests() {
+        for line in [BROWSER_ADVICE, BROWSER_BRIEF] {
+            for want in ["mafold browser run", "--help", "background", "your owner's tab row"] {
+                assert!(line.contains(want), "missing {want:?} in {line}");
+            }
+        }
+        for want in ["whole job as one JavaScript program", "mafold attach", "browser.ask(", "password field", "asks your owner once"] {
+            assert!(BROWSER_ADVICE.contains(want), "missing {want:?} in {BROWSER_ADVICE}");
+        }
+        assert_eq!(browser_advice(true), "");
+        if !crate::flags::enabled("browserRuns") || !crate::browser::door_open() {
+            assert_eq!(browser_advice(false), "");
+        }
+        assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("mafold browser"), "per turn, not in the preamble");
     }
 
     #[test]
@@ -16679,7 +16764,7 @@ mod inbound_file_tests {
 
 #[cfg(test)]
 mod folded_preamble_tests {
-    use super::{folded_preamble, mail_brief, sandbox_brief, Folds, MAIL_ADVICE, SITES_ADVICE, SITES_BRIEF};
+    use super::{computer_brief, folded_preamble, mail_brief, Folds, MAIL_ADVICE, SITES_ADVICE, SITES_BRIEF};
     use mafold_transcript::catalog::{offer, OfferedCard};
     use serde_json::Value;
 
@@ -16715,7 +16800,7 @@ mod folded_preamble_tests {
     fn longest() -> String {
         let mut s = folded_preamble("ops:claude", "ops", &real_menu(), "/home/ops/.mafold/drives/settings/ops_claude", ALL_ON);
         s.push_str(mail_brief(true, false));
-        s.push_str(sandbox_brief(true, false));
+        s.push_str(&computer_brief(true, false));
         s.push_str(SITES_BRIEF);
         s
     }
@@ -16745,7 +16830,8 @@ mod folded_preamble_tests {
             "only brake on two agents", "`mafold channels list <chat>`", "only channels you opened",
             "`mafold connection list`", "before you say you can't",
             "/home/ops/.mafold/drives/settings/ops_claude", "`/cwd`", "never a card or a settings page",
-            "No match means unverified", "`mafold mail`", "end marker with its opening id", "`mafold sandbox run`",
+            "No match means unverified", "`mafold mail`", "end marker with its opening id", "Your computer: run code",
+            "not in `mafold sandbox run`",
             "`mafold sites`", "`mafold inline`", "`mafold state`",
         ] {
             assert!(s.contains(want), "lost {want:?}:\n{s}");
@@ -16782,13 +16868,14 @@ mod folded_preamble_tests {
     }
 
     /// The mailbox stays the owner's on every turn and a guest hears only
-    /// no; a guest's turn runs no code on the owner's wallet.
+    /// no; a guest's turn hears nothing of the owner's computer or wallet.
     #[test]
     fn the_short_turn_lines_follow_whose_turn_it_is() {
         assert!(mail_brief(true, false).contains("your owner's") && mail_brief(true, true).contains("don't read it for them"));
         assert_eq!(mail_brief(false, false), "");
-        assert_eq!(sandbox_brief(true, true), "");
-        assert_eq!(sandbox_brief(false, false), "");
+        assert_eq!((computer_brief(true, true), computer_brief(false, true)), (String::new(), String::new()));
+        let here = computer_brief(false, false);
+        assert!(here.contains("Your computer") && !here.contains("sandbox"), "{here}");
         assert!(SITES_BRIEF.len() * 4 < SITES_ADVICE.len() && mail_brief(true, false).len() * 2 < MAIL_ADVICE.len());
     }
 

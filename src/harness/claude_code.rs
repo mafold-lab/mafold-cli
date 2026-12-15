@@ -1433,19 +1433,9 @@ fn build_cmd(shape: &super::TurnShape, exe: &str, must_fork: bool) -> Result<Bui
         for (k, v) in super::turn_env(&shape.conv, &shape.surface, &shape.mount.reads) {
             cmd.env(k, v);
         }
-        // `mafold …` in the agent's shell is THIS daemon's binary: the commands
-        // a skill names (`mafold video`, `mafold pin`) exist in the version that
-        // installed the skill — not in whatever `mafold` happens to be first on
-        // PATH, or none at all (a daemon started from a GUI or a service often
-        // has no install dir on PATH, and then every `mafold` call in the turn
-        // fails with "command not found").
-        if let Some(dir) = crate::platform::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-            let joined = std::env::join_paths(
-                std::iter::once(dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-            );
-            if let Ok(p) = joined {
-                cmd.env("PATH", p);
-            }
+        // `mafold …` in the agent's shell is THIS daemon's binary.
+        if let Some(p) = super::path_with_own_bin() {
+            cmd.env("PATH", p);
         }
         // The surface (conv + forum channel) the reply lands on — the bash-hook
         // registers detached background tasks under it, so their wrap-up turn

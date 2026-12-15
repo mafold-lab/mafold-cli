@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub mod memory;
+mod merge3;
 
 const STATE: &str = ".mafold-drive.json";
 /// The server's limit for one file (`mafold-api` drive `MAX_FILE_BYTES`).

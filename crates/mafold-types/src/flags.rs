@@ -886,20 +886,18 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
     },
     // linsky 11-19 「这个分享页太阳痿了…完全让人没有分享欲」, six versions; opsdu 11-20
     // 「1 及格了」— the 名片 (business card). opsdu 11-19 in the same thread: Premium
-    // on the phone is a page of its own, like the other Settings rows.
+    // on the phone is a page of its own, like the other Settings rows. Since ops
+    // 12-10 the card is everyone's (Settings' QR button opens it, flag or not);
+    // the key keeps the Premium half.
     FlagMeta {
         key: "shareCard",
         default: false,
         dev_default: true,
-        label: "Share card + Premium page (phone)",
-        description: "The QR button at the top of Settings opens the share card full screen: a \
-                      white card on the homepage's ground — the profile's cover, avatar, name and \
-                      badges, @handle, bio, the Nth-user number, and the profile's code with the \
-                      app icon in its middle. The card leans toward a finger that holds it and \
-                      settles back flat. Below it: Save image, Copy link, Share. On the phone \
-                      layout the Premium row opens a Settings page of its own (back arrow, \
-                      title) instead of a sheet. Off = the small QR sheet and the Premium sheet, \
-                      as before.",
+        label: "Premium page (phone)",
+        description: "On the phone layout the Premium row opens a Settings page of its own \
+                      (back arrow, title) instead of a sheet. Off = the Premium sheet, as before. \
+                      (Until 12-10 it also put the share card behind Settings' QR button; that \
+                      card is everyone's now.)",
         owner: "linsky",
         added: "2026-11",
         clients: &[Web, Phone],
@@ -1394,6 +1392,29 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: ClosedWithoutRecord,
     },
+    // ops 12-12 (after ego lite): an agent on the computer hands its whole
+    // browser program to the desktop app once (`mafold browser run`), and it
+    // runs in tabs the app opens in the background of the person's tab row.
+    // The web listens (mafold-web lib/browserRuns.ts), which is what opens
+    // the app's door (desktop cap `browser-runs`); the daemon tells its agent
+    // only where that door is open (mafold-cli agent.rs `browser_advice`).
+    FlagMeta {
+        key: "browserRuns",
+        default: false,
+        dev_default: true,
+        label: "Agents run browser programs in the desktop app",
+        description: "On the desktop app, an agent on the same computer can hand over a whole \
+                      JavaScript program (`mafold browser run`): it runs beside the browser, in \
+                      tabs opened in the background of your tab row with the agent's face, \
+                      signed in where your profile is. The app asks you once per agent and \
+                      profile; each tab of a run has Take over, Hand back and Stop, and an agent \
+                      can hand you a step only you do (a passkey). Never a password field. Off = \
+                      the app's door stays shut and agents aren't told of it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Daemon],
+        server: NotRead,
+    },
     // ops 11-17 (11-07 design): Settings ▸ Connections ▸ Browsers — your Chrome
     // and Safari profiles' logins brought into the desktop app's browser, one
     // session per profile; the `chrome` / `safari` registry rows. Server-read:
@@ -1790,7 +1811,9 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
     // How a Modal comes and goes, after a Telegram for Mac clip (ops 11-11,
     // "Web and Mac" on the demo in their DM): the pressed thing becomes the
     // sheet and back. Off = the line off the pressed edge (#1519). The phone's
-    // sheets keep the system's fade either way.
+    // centred sheets came out the same way from 12-12 (ops 「web端有一个很酷的
+    // modal open动画 但是appjs完全没有 需要补充」); off there = the system's fade.
+    // Its bottom sheets and full-screen pages keep their own way in.
     FlagMeta {
         key: "modalMorph",
         default: false,
@@ -1804,7 +1827,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       to the sheet.",
         owner: "ops",
         added: "2026-11",
-        clients: &[Web],
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // The chat header's top-right corner as one ☰ (ops 11-11, the html demo in
@@ -2676,7 +2699,8 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
     // ops 12-07 「web和desktop都需要一个性能检测的面板」, picked a Settings page
     // and «Flag for me»: frames, how the page loaded, the api and the socket,
     // and on the desktop app each of its processes; then 「我希望這個診斷可以做到
-    // 非常精確 哪一個消息 對話 窗口 都要包括 並且需要自啟動來採樣」.
+    // 非常精確 哪一個消息 對話 窗口 都要包括 並且需要自啟動來採樣」. 12-10
+    // 「Performance 給手機也加一下」: the phone gets the same page.
     FlagMeta {
         key: "perfPanel",
         default: false,
@@ -2689,11 +2713,77 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       moments (tap one to open it), then frames per second, the worst frame and \
                       long tasks, the JavaScript heap, how the page loaded, the event socket \
                       and each api method's p50/p95, and on the desktop app the CPU and memory \
-                      of each of its processes. Copy puts it on the clipboard as text. Off = \
-                      no such page.",
+                      of each of its processes. On the phone: the same page without processes, \
+                      page load or the computer's log, with how the app started instead. Copy \
+                      puts it on the clipboard as text. Off = no such page.",
         owner: "ops",
         added: "2026-12",
-        clients: &[Web],
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-10 「profile的打開…我不要還有外邊框和間隔的 醜」, picked «Build it» on
+    // the demo: the phone's profile grows from the top pill to the whole pane.
+    FlagMeta {
+        key: "profileFull",
+        default: false,
+        dev_default: false,
+        label: "Phone: profile fills the screen",
+        description: "On a phone, a chat's top pill grows into the profile across the whole \
+                      screen, edge to edge — no ring, no shadow, no gap at the sides, top or \
+                      bottom — instead of a panel as wide as the composer. The ✕ stays where \
+                      Back is and the profile inside is unchanged. Wants pillOpen. Off = the \
+                      panel, as before. The web keeps its panel either way.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Phone],
+        server: NotRead,
+    },
+    // ops 12-13 「profile的打开(点击msglist的头像 点击profilepill 点击members的某一个)
+    // 都要做成二级页面的样子 左上角是返回按钮 然后头像部分套一个玻璃层 需要清晰的二级链」
+    // and 「web和appjs的phone layout都要改 然后动画也要调整成 chatlist <-> chat的那个
+    // 动画」, picked A · Avatar in glass and Peek first on the demo.
+    FlagMeta {
+        key: "profilePages",
+        default: false,
+        dev_default: false,
+        label: "Phone: profiles open as pages",
+        description: "On a phone, and in the web's phone layout, every way into a profile pushes \
+                      it as a page, the way a chat is pushed over the list: it comes in from the \
+                      right as the page under it goes out to the left, edge to edge, on the chat \
+                      strip's curve. The ways in: a chat's top pill, the ☰'s Media, Files, \
+                      Members…, Profile on a face's peek or its long-press menu, a face in a \
+                      thread, and a member in a group's profile, which opens as one more page. \
+                      The page's top row is ‹ on glass at the left, the name and @handle · \
+                      presence in the middle, the avatar in a glass disc at the right; ‹, a \
+                      swipe from the left edge and Android back each go back one page. Off = \
+                      the profile grows out of the top pill or flies from the face, and a member \
+                      opens inside it with a second back button, as before. The iPad's split \
+                      and the computer keep their panel either way.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-10 「我需要復刻desk邏輯到手機的 來統一效果」 then 「pdf img video web html
+    // 都要desk 然後desk要有tabs切換頁 如chrome」, picked A · Grid: the phone's
+    // browser grows into the computer's Desk.
+    FlagMeta {
+        key: "phoneDesk",
+        default: false,
+        dev_default: false,
+        label: "Phone: Desk with tabs",
+        description: "On a phone, what a chat opens goes to the Desk, full screen, as a tab: a \
+                      PDF (Mafold's reader: the pages, pinch to zoom), the chat's pictures and \
+                      clips (one tab per chat, swipe between them), a document (.html, .md, \
+                      text, a spreadsheet), a link or a mini-app. The pill at the bottom says \
+                      what is open and how many tabs there are; tap the count for every tab as \
+                      a card (Chrome on the iPhone), swipe the pill for the tab before or \
+                      after. ✕ puts the Desk away with its tabs kept, behind the chat list's \
+                      \"N tabs\" pill; a tab closes from its card or ⋯ ▸ Close tab. Off = the \
+                      viewers and the browser's Close / Minimize question, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Phone],
         server: NotRead,
     },
     // ops 12-08 「整个 garden 也撤」, B: 收藏 moves into Mafold before the garden goes.
@@ -2747,6 +2837,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-12 「可以开始规划一下编辑功能了」, then «Saving + Edit as text» first
+    // (`.docs/mdocs-edit-v1.md` step 1): a doc in mdocs edited as its text,
+    // saved by itself and merged with everyone else's saves.
+    FlagMeta {
+        key: "mdocsEdit",
+        default: false,
+        dev_default: false,
+        label: "mdocs: edit a doc (⋯ ▸ Edit as text)",
+        description: "A doc open in mdocs gets ⋯ ▸ Edit as text: the file's text, with the page drawn \
+                      beside it on a wide screen. It saves itself a moment after the typing stops, and \
+                      when someone else saved in the meantime the two are merged line by line (where \
+                      both changed the same lines, the text being typed wins and theirs is one tap \
+                      away). An open doc follows everyone's saves either way. Off = no ⋯, docs only \
+                      read in mdocs.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 12-08 「需要设定 stable 版本 … 增加 featureflag 以可以选择更新管线 stable / nightly」:
     // every web@ / app.js@ lands on nightly; stable moves only when someone
     // promotes a build in the admin portal (Releases). This picks the lane.
@@ -2772,6 +2881,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-11 「我需要ipad的適配」 → «A · Split»: an iPad held upright gets the
+    // chat list beside the chat, as Messages does, not a phone stretched across it.
+    FlagMeta {
+        key: "tabletSplit",
+        default: false,
+        dev_default: false,
+        label: "Tablets: the list beside the chat from 700 pt",
+        description: "A tablet held upright (an iPad is 744–834 pt wide) shows the chat list \
+                      beside the chat, 320 wide, the way it already does in landscape (384), \
+                      instead of one screen at a time stretched across it. There an app still \
+                      fills the screen and a thread covers the chat: beside the chat they need \
+                      a window 1024 wide. A window under 700 (beside another app) keeps the \
+                      phone layout. Off = the list beside the chat from 1024 only, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Phone],
+        server: NotRead,
     },
     // ops 12-09 「我需要优化个人主页的内容」 → Bento v6 → «Build it»: mafold.com/@handle
     // as a homepage. The page is drawn on the server, so the app hands the flag
@@ -2864,10 +2991,10 @@ mod tests {
     #[test]
     fn modal_morph_ships_dark_on_web() {
         // Off everywhere until ops turns it on for someone, dev included: every
-        // Modal on the web moves differently. The phone keeps its own sheets.
+        // Modal on the web moves differently, and the phone's centred sheets.
         let m = meta("modalMorph").expect("modalMorph registered");
         assert!(!m.default && !m.dev_default, "off in production and in dev");
-        assert_eq!(m.clients, &[Web], "the web reads it");
+        assert_eq!(m.clients, &[Web, Phone], "the web and the phone read it");
         assert_eq!(m.server, NotRead, "only how the page moves");
         assert!(!server_default("modalMorph"), "nothing server-side opens without a record");
     }
@@ -3430,6 +3557,24 @@ mod tests {
         assert!(!m.default && !m.dev_default, "seen on the simulator only: on for someone first");
         assert_eq!(m.clients, &[Phone]);
         assert_eq!(m.server, NotRead);
+    }
+
+    #[test]
+    fn profile_pages_ship_dark_and_both_phone_layouts_read_them() {
+        let m = meta("profilePages").expect("profilePages registered");
+        assert!(!m.default && !m.dev_default, "unseen on a device: on for someone first");
+        assert_eq!(m.clients, &[Web, Phone], "the app's phone layout and the web's both push the page");
+        assert_eq!(m.server, NotRead);
+    }
+
+    #[test]
+    fn the_phone_desk_and_full_profile_ship_dark_and_only_the_phone_reads_them() {
+        for k in ["phoneDesk", "profileFull"] {
+            let m = meta(k).unwrap_or_else(|| panic!("{k} registered"));
+            assert!(!m.default && !m.dev_default, "{k}: unseen on a device, on for someone first");
+            assert_eq!(m.clients, &[Phone], "{k}: the web has its own Desk and panel");
+            assert_eq!(m.server, NotRead);
+        }
     }
 
     #[test]

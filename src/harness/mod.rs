@@ -285,6 +285,18 @@ pub fn turn_env(conv: &str, surface: &str, reads: &crate::chat::ReadsFor) -> [(&
     ]
 }
 
+/// `PATH` with this daemon's own folder first, so `mafold …` in an agent's
+/// shell is THIS daemon's binary: the commands a skill names (`mafold video`,
+/// `mafold pin`) exist in the version that installed the skill — not in
+/// whatever `mafold` happens to be first on PATH, or none at all (a daemon
+/// started from a GUI or a service often has no install dir on PATH, and then
+/// every `mafold` call in the turn fails with "command not found"). Claude
+/// Code's turn and Mafold Harness's `Bash` both take it from here.
+pub(crate) fn path_with_own_bin() -> Option<std::ffi::OsString> {
+    let dir = crate::platform::current_exe().ok()?.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).ok()
+}
+
 /// A tool call's input as the MODEL wrote it, minus what only the daemon may
 /// say about an ask: `action` (where its tap goes — `perm:answer` is what makes
 /// it a permission prompt, `claude_code::permission_watcher`'s alone), `user`
@@ -1442,6 +1454,44 @@ pub(crate) fn resolve(bin: &str) -> Option<PathBuf> {
     std::env::split_paths(&paths)
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| launchable(p))
+}
+
+/// Git for Windows' bash, found the way Claude Code finds it: its explicit
+/// `CLAUDE_CODE_GIT_BASH_PATH` override, then the Git installation — next to
+/// the `git` on PATH, or where Git's installer puts it. Never
+/// `System32\bash.exe`: that is WSL's launcher, which hands the command to a
+/// Linux shell that parses it a second time (`X=abc; echo $X` printed an
+/// empty line on Harry's PC, 12-12) and leaves Windows' environment — `mafold`,
+/// the turn's variables — behind. Background tasks (`background_windows`) and
+/// Mafold Harness's `Bash` both run in it.
+pub(crate) fn git_bash() -> anyhow::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        anyhow::bail!("CLAUDE_CODE_GIT_BASH_PATH does not name a file");
+    }
+    let mut roots = Vec::new();
+    if let Some(git) = resolve("git") {
+        roots.extend(git.ancestors().skip(1).take(3).map(Path::to_path_buf));
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(variable) {
+            let base = PathBuf::from(base);
+            roots.push(base.join("Git"));
+            roots.push(base.join("Programs/Git"));
+        }
+    }
+    for root in roots {
+        for relative in ["bin/bash.exe", "usr/bin/bash.exe"] {
+            let path = root.join(relative);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    anyhow::bail!("Git Bash was not found; set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe")
 }
 
 /// Could `Command` start this file? Unix wants the execute bit (matching what

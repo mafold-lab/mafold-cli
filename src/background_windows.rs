@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::harness::git_bash;
+
 #[derive(Serialize, Deserialize)]
 pub struct Task {
     pub script: PathBuf,
@@ -219,38 +221,6 @@ pub fn worker(config: &Path) -> Result<()> {
         let _ = receipt(&task.script.with_extension("exit"), "1");
     }
     result
-}
-
-/// Match Claude's explicit Git Bash override, then locate bash in the Git
-/// installation. Never fall through to System32/bash.exe (the WSL launcher).
-fn git_bash() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        bail!("CLAUDE_CODE_GIT_BASH_PATH does not name a file");
-    }
-    let mut roots = Vec::new();
-    if let Some(git) = crate::harness::resolve("git") {
-        roots.extend(git.ancestors().skip(1).take(3).map(Path::to_path_buf));
-    }
-    for variable in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(variable) {
-            let base = PathBuf::from(base);
-            roots.push(base.join("Git"));
-            roots.push(base.join("Programs/Git"));
-        }
-    }
-    for root in roots {
-        for relative in ["bin/bash.exe", "usr/bin/bash.exe"] {
-            let path = root.join(relative);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-    bail!("Git Bash was not found; set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe")
 }
 
 fn run_task(task: &Task) -> Result<()> {

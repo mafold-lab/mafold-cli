@@ -536,6 +536,12 @@ pub struct Conversation {
     /// Not stored; computed per requester (respects their deletes/hidden).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<Message>,
+    /// `last_message`'s words as one plain line, at most 240 characters — the
+    /// same summary a channel row carries (`Channel::last_message_preview`).
+    /// Only in a chat list asked for with `preview` (`getChats`), where
+    /// `last_message` itself is cut to the row's share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
     /// Incremental-sync watermark for this conversation's `#all` timeline — the
     /// value `messages.diff` takes as `since`. Monotonic, server-issued, and
     /// bumped by anything that changes a row (new message, finalize, edit,
@@ -628,6 +634,11 @@ pub struct LatestActivity {
     /// stamped on most rows is noise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelRef>,
+    /// `message`'s words as one plain line, at most 240 characters. Only in a
+    /// chat list asked for with `preview` (`getChats`), where `message` itself
+    /// is cut to the row's share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Just enough of a `Channel` to name it in a dialog row. The whole record

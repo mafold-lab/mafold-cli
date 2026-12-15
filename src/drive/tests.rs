@@ -722,3 +722,108 @@ fn writes_of_one_file_at_once_all_land() {
     }
     assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".mafold-tmp")));
 }
+
+// ── Both sides changed a text file: merged line by line (ops 12-12 «Agent fix») ──
+
+fn kept(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join(".mafold-space-base"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// A person edits one paragraph of a doc in mdocs while an agent edits
+/// another here: both edits land, in Space and here, and the next round has
+/// nothing to do. Only the agreed version's bytes stay kept.
+#[tokio::test]
+async fn a_doc_both_sides_changed_keeps_both_changes() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    let doc = "# Plan\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n";
+    f.put("docs/plan.mdoc", doc);
+    let dir = tmp("group-merge");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    sync.sync_group(&dir).await.unwrap();
+    assert_eq!(kept(&dir), [sha_hex(doc.as_bytes())], "a doc's agreed bytes are kept");
+
+    f.put("docs/plan.mdoc", &doc.replace("Third paragraph.", "Third paragraph, edited in mdocs."));
+    mem_file(&dir, "docs/plan.mdoc", &doc.replace("First paragraph.", "First paragraph, edited by the agent."));
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.merged, r.up, r.down), (1, 1, 0), "{r:?}");
+    let both = doc.replace("First paragraph.", "First paragraph, edited by the agent.").replace("Third paragraph.", "Third paragraph, edited in mdocs.");
+    assert_eq!(there(&f, "docs/plan.mdoc").as_deref(), Some(both.as_str()));
+    assert_eq!(std::fs::read_to_string(dir.join("docs/plan.mdoc")).unwrap(), both);
+    assert_eq!(kept(&dir), [sha_hex(both.as_bytes())], "the old agreed bytes go");
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default(), "nothing left to do");
+}
+
+/// Where both changed the same line, this computer's line wins; what Space
+/// added elsewhere still lands.
+#[tokio::test]
+async fn where_both_changed_one_line_this_computers_wins() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("memory/team.md", "- a\n- b\n- c\n");
+    let dir = tmp("group-merge-clash");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    sync.sync_group(&dir).await.unwrap();
+
+    f.put("memory/team.md", "- a\n- b, said in Space\n- c\n- d\n");
+    mem_file(&dir, "memory/team.md", "- a\n- b, said here\n- c\n");
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.merged, r.up), (1, 1), "{r:?}");
+    assert_eq!(there(&f, "memory/team.md").as_deref(), Some("- a\n- b, said here\n- c\n- d\n"));
+}
+
+/// When Space's version already holds this side's change, it just comes down.
+#[tokio::test]
+async fn a_merge_that_comes_to_spaces_version_comes_down() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("docs/a.md", "a\nb\nc\n");
+    let dir = tmp("group-merge-down");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    sync.sync_group(&dir).await.unwrap();
+
+    f.put("docs/a.md", "A\nb\nC\n");
+    mem_file(&dir, "docs/a.md", "A\nb\nc\n");
+    let uploads = f.s.lock().unwrap().uploads;
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.merged, r.up, r.down), (1, 0, 1), "{r:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("docs/a.md")).unwrap(), "A\nb\nC\n");
+    assert_eq!(f.s.lock().unwrap().uploads, uploads, "nothing went up");
+}
+
+/// JSON isn't merged (a line merge can leave it unreadable), and neither is a
+/// doc agreed by a cli that kept no bytes: this computer's version goes up
+/// whole, as before. Such a doc's bytes are kept from the next round that
+/// finds both sides the same.
+#[tokio::test]
+async fn json_and_a_doc_without_kept_bytes_go_up_whole() {
+    let f = Arc::new(Fake::default());
+    f.s.lock().unwrap().memory_sync = true;
+    f.put("docs/views.json", "{\n  \"a\": 1\n}\n");
+    f.put("docs/old.md", "a\nb\nc\n");
+    let dir = tmp("group-merge-whole");
+    let sync = memory::MemorySync::open_group(f.clone(), &dir);
+    sync.sync_group(&dir).await.unwrap();
+    assert_eq!(kept(&dir).len(), 1, "only the doc's bytes are kept");
+    std::fs::remove_dir_all(dir.join(".mafold-space-base")).unwrap();
+
+    f.put("docs/views.json", "{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+    mem_file(&dir, "docs/views.json", "{\n  \"c\": 3\n}\n");
+    f.put("docs/old.md", "a\nb\nC\n");
+    mem_file(&dir, "docs/old.md", "A\nb\nc\n");
+    let r = sync.sync_group(&dir).await.unwrap();
+    assert_eq!((r.merged, r.up), (0, 2), "{r:?}");
+    assert_eq!(there(&f, "docs/views.json").as_deref(), Some("{\n  \"c\": 3\n}\n"));
+    assert_eq!(there(&f, "docs/old.md").as_deref(), Some("A\nb\nc\n"));
+    assert_eq!(kept(&dir), [sha_hex(b"A\nb\nc\n")], "what went up is kept");
+
+    // An older cli's state: agreed, nothing kept. A round that finds both
+    // sides the same keeps them.
+    std::fs::remove_dir_all(dir.join(".mafold-space-base")).unwrap();
+    assert_eq!(sync.sync_group(&dir).await.unwrap(), memory::Synced::default());
+    assert_eq!(kept(&dir), [sha_hex(b"A\nb\nc\n")]);
+}

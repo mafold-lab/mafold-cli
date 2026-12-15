@@ -449,6 +449,10 @@ pub trait CodexCredentials: Send + Sync {
     /// The endpoint refused `refused` (HTTP 401): renew it — the renewed
     /// grant stored wherever the login lives — and hand back the fresh one.
     async fn renew(&self, refused: &CodexAuth) -> Result<CodexAuth, String>;
+    /// How full this login's plan is, as an answer's headers said
+    /// ([`pools_in_headers`]) — every answer that said it, refusals too. The
+    /// host's to keep: mafold-cli shows it in the agent's ☰ area.
+    fn saw_usage(&self, _pools: Vec<CodexPool>) {}
 }
 
 // ───────────────────────────── the catalog ─────────────────────────────
@@ -531,6 +535,127 @@ pub fn parse_catalog(body: &Value) -> Vec<CodexModel> {
     }
     rows.sort_by_key(|(p, _)| *p);
     rows.into_iter().map(|(_, m)| m).collect()
+}
+
+// ───────────────────────────── the plan's usage ─────────────────────────────
+
+/// How full a login's plan is, read without a reply: what ChatGPT's own
+/// «usage remaining» reads. Not `/backend-api/api/codex/usage`, which
+/// answers 403 to the same login (mafold-router `codex::USAGE_URL`, 09-06).
+pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// How long a usage read may take: the ☰ area waits on it, never a reply.
+const USAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// One window of a plan's usage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexWindow {
+    /// How long it runs, in minutes: 300 (5 hours), 10080 (a week). Codex
+    /// calls them primary and secondary, and a plan may have either alone.
+    pub minutes: i64,
+    /// Used, 0–100.
+    pub pct: f64,
+    /// When it starts over, epoch seconds.
+    pub resets: Option<i64>,
+}
+
+/// One pool of a plan's usage and its windows: the account's own (`name`
+/// None), or one beside it named after the model that runs on it instead
+/// (`GPT-5.3-Codex-Spark`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexPool {
+    pub name: Option<String>,
+    pub windows: Vec<CodexWindow>,
+}
+
+/// The pools an answer's headers report (`x-codex-*`, names as mafold-router
+/// read them off real answers, 08-22): the account's (`x-codex-primary-…`),
+/// and each named one beside it (`x-codex-bengalfox-…`, with its
+/// `limit-name`). When `model` runs on a named pool, the unprefixed group is
+/// that pool again, not the account's. Nothing is made up: a window whose
+/// length is 0 or missing isn't the plan's, and one without its percent
+/// isn't read.
+pub fn pools_in_headers(h: &reqwest::header::HeaderMap, model: &str, now: i64) -> Vec<CodexPool> {
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let group = |prefix: &str, name: Option<String>| {
+        let windows: Vec<CodexWindow> = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|slot| {
+                let int = |k: &str| get(&format!("{prefix}-{slot}-{k}")).and_then(|v| v.parse::<i64>().ok());
+                let minutes = int("window-minutes").filter(|m| *m > 0)?;
+                let pct = get(&format!("{prefix}-{slot}-used-percent"))?.parse::<f64>().ok()?;
+                let resets = int("reset-at").filter(|t| *t > 0).or_else(|| int("reset-after-seconds").filter(|s| *s > 0).map(|s| now + s));
+                Some(CodexWindow { minutes, pct, resets })
+            })
+            .collect();
+        (!windows.is_empty()).then_some(CodexPool { name, windows })
+    };
+    let mut pools: Vec<CodexPool> = h
+        .keys()
+        .filter_map(|k| k.as_str().strip_suffix("-limit-name"))
+        .filter(|p| p.starts_with("x-codex-"))
+        .filter_map(|p| get(&format!("{p}-limit-name")).and_then(|n| group(p, Some(n))))
+        .collect();
+    let named = get("x-codex-limit-name");
+    let repeat = pools.iter().any(|p| p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(named.as_deref().unwrap_or(model.trim()))));
+    if !repeat {
+        pools.extend(group("x-codex", named));
+    }
+    pools
+}
+
+/// The pools [`USAGE_URL`] reports: the account's (`rate_limit`) and each
+/// named one (`additional_rate_limits[]`). A window that is `null` isn't the
+/// plan's — not one at 0%.
+pub fn pools_in_usage(v: &Value, now: i64) -> Vec<CodexPool> {
+    let pool = |name: Option<String>, rl: &Value| {
+        let windows: Vec<CodexWindow> = ["primary_window", "secondary_window"]
+            .into_iter()
+            .filter_map(|slot| {
+                let w = &rl[slot];
+                let minutes = w["limit_window_seconds"].as_i64().filter(|s| *s > 0)? / 60;
+                let pct = w["used_percent"].as_f64()?;
+                let resets = w["reset_at"].as_i64().filter(|t| *t > 0).or_else(|| w["reset_after_seconds"].as_i64().filter(|s| *s > 0).map(|s| now + s));
+                Some(CodexWindow { minutes, pct, resets })
+            })
+            .collect();
+        (!windows.is_empty()).then_some(CodexPool { name, windows })
+    };
+    let mut pools: Vec<CodexPool> = pool(None, &v["rate_limit"]).into_iter().collect();
+    for extra in v["additional_rate_limits"].as_array().into_iter().flatten() {
+        let name = extra["limit_name"].as_str().or_else(|| extra["metered_feature"].as_str()).map(str::trim).filter(|n| !n.is_empty());
+        if let Some(p) = name.and_then(|n| pool(Some(n.to_string()), &extra["rate_limit"])) {
+            pools.push(p);
+        }
+    }
+    pools
+}
+
+/// How full `auth`'s plan is now ([`USAGE_URL`]): read-only, and charged to
+/// nobody. A refusal is said, never the token.
+pub async fn read_usage(auth: &CodexAuth) -> Result<Vec<CodexPool>, String> {
+    read_usage_at(USAGE_URL, auth).await
+}
+
+/// [`read_usage`] from `url` — a test's stand-in.
+pub async fn read_usage_at(url: &str, auth: &CodexAuth) -> Result<Vec<CodexPool>, String> {
+    let req = codex::models_headers(&auth.access_token, &auth.account_id)
+        .iter()
+        .fold(reqwest::Client::new().get(url), |r, (k, v)| r.header(k.as_str(), v.as_str()))
+        .timeout(USAGE_WAIT);
+    let resp = req.send().await.map_err(|e| format!("codex usage: {}", transport_error(e)))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("codex usage answered {}", status.as_u16()));
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|_| "codex usage: not JSON".to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let pools = pools_in_usage(&v, now);
+    if pools.is_empty() {
+        return Err("codex usage: no window in it".into());
+    }
+    Ok(pools)
 }
 
 /// Runtime #4 — see the module docs. `Clone` for [`retrying`], like the others.
@@ -659,6 +784,11 @@ impl CodexResponsesRuntime {
                     Ok(r) => r,
                     Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
                 };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                let pools = pools_in_headers(resp.headers(), &model, now);
+                if !pools.is_empty() {
+                    creds.saw_usage(pools);
+                }
                 let st = resp.status();
                 if st == reqwest::StatusCode::UNAUTHORIZED && !renewed {
                     renewed = true;
@@ -850,6 +980,118 @@ mod tests {
         assert!(req.contains(&format!("originator: {}", codex::ORIGINATOR)), "{req}");
         let err = list_models_at(&url, &auth).await.unwrap_err();
         assert!(err.contains("401") && !err.contains("tok-fake"), "{err}");
+    }
+
+    // ── the plan's usage ──
+
+    fn headers(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(), reqwest::header::HeaderValue::from_str(v).unwrap()))
+            .collect()
+    }
+
+    /// A real answer's headers (mafold-router, 08-22: a prolite plan, on
+    /// gpt-5.6-sol). The account's pool has a week and no 5 hours (its
+    /// secondary is 0 minutes long); Spark's pool beside it has both.
+    const REAL: &[(&str, &str)] = &[
+        ("x-codex-active-limit", "premium"),
+        ("x-codex-plan-type", "prolite"),
+        ("x-codex-primary-used-percent", "9"),
+        ("x-codex-secondary-used-percent", "0"),
+        ("x-codex-primary-window-minutes", "10080"),
+        ("x-codex-secondary-window-minutes", "0"),
+        ("x-codex-primary-reset-after-seconds", "578694"),
+        ("x-codex-secondary-reset-after-seconds", "0"),
+        ("x-codex-primary-reset-at", "1787921119"),
+        ("x-codex-secondary-reset-at", ""),
+        ("x-codex-credits-balance", "0"),
+        ("x-codex-bengalfox-primary-used-percent", "0"),
+        ("x-codex-bengalfox-secondary-used-percent", "0"),
+        ("x-codex-bengalfox-primary-window-minutes", "300"),
+        ("x-codex-bengalfox-secondary-window-minutes", "10080"),
+        ("x-codex-bengalfox-primary-reset-after-seconds", "18000"),
+        ("x-codex-bengalfox-secondary-reset-after-seconds", "604800"),
+        ("x-codex-bengalfox-limit-name", "GPT-5.3-Codex-Spark"),
+    ];
+
+    #[test]
+    fn an_answers_headers_say_each_pool_and_only_its_real_windows() {
+        let now = 1_787_342_425;
+        let got = pools_in_headers(&headers(REAL), "gpt-5.6-sol", now);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let account = got.iter().find(|p| p.name.is_none()).unwrap();
+        assert_eq!(account.windows, [CodexWindow { minutes: 10080, pct: 9.0, resets: Some(1787921119) }]);
+        let spark = got.iter().find(|p| p.name.as_deref() == Some("GPT-5.3-Codex-Spark")).unwrap();
+        assert_eq!(
+            spark.windows,
+            [CodexWindow { minutes: 300, pct: 0.0, resets: Some(now + 18000) }, CodexWindow { minutes: 10080, pct: 0.0, resets: Some(now + 604800) }]
+        );
+        // On Spark itself, the unprefixed group is Spark's pool again.
+        let on_spark = pools_in_headers(&headers(REAL), "gpt-5.3-codex-spark", now);
+        assert_eq!(on_spark.iter().map(|p| p.name.as_deref()).collect::<Vec<_>>(), [Some("GPT-5.3-Codex-Spark")]);
+        assert!(pools_in_headers(&headers(&[("content-type", "text/event-stream")]), "gpt-5.6-sol", now).is_empty());
+    }
+
+    /// The usage read as it came back (mafold-router, 09-06): a `null`
+    /// window is not the plan's, and the named pool keeps its name.
+    #[test]
+    fn the_usage_read_says_each_pool() {
+        let v = json!({
+            "plan_type": "prolite",
+            "rate_limit": { "allowed": true, "limit_reached": false,
+                "primary_window": { "used_percent": 91, "limit_window_seconds": 604800, "reset_after_seconds": 198676, "reset_at": 1788901125 },
+                "secondary_window": null },
+            "additional_rate_limits": [{ "limit_name": "GPT-5.3-Codex-Spark", "metered_feature": "codex_bengalfox",
+                "rate_limit": {
+                    "primary_window": { "used_percent": 0, "limit_window_seconds": 18000, "reset_after_seconds": 18000, "reset_at": 1788720450 },
+                    "secondary_window": { "used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604800, "reset_at": 1789307250 } } }],
+            "credits": { "has_credits": false, "unlimited": false, "balance": "0" }
+        });
+        assert_eq!(
+            pools_in_usage(&v, 1_788_702_449),
+            [
+                CodexPool { name: None, windows: vec![CodexWindow { minutes: 10080, pct: 91.0, resets: Some(1788901125) }] },
+                CodexPool {
+                    name: Some("GPT-5.3-Codex-Spark".into()),
+                    windows: vec![
+                        CodexWindow { minutes: 300, pct: 0.0, resets: Some(1788720450) },
+                        CodexWindow { minutes: 10080, pct: 0.0, resets: Some(1789307250) },
+                    ],
+                },
+            ]
+        );
+    }
+
+    /// The read wears Codex's identity and the login; a refusal is said,
+    /// never the token.
+    #[tokio::test]
+    async fn the_usage_is_read_with_the_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/backend-api/wham/usage", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for status in ["200 OK", "403 Forbidden"] {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                log.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = json!({ "rate_limit": { "primary_window": { "used_percent": 12, "limit_window_seconds": 18000, "reset_at": 1796894000 } } }).to_string();
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let auth = CodexAuth { access_token: "tok-fake".into(), account_id: "acct-fake".into() };
+        let got = read_usage_at(&url, &auth).await.unwrap();
+        assert_eq!(got, [CodexPool { name: None, windows: vec![CodexWindow { minutes: 300, pct: 12.0, resets: Some(1796894000) }] }]);
+        let req = seen.lock().unwrap()[0].to_lowercase();
+        assert!(req.starts_with("get /backend-api/wham/usage "), "{req}");
+        assert!(req.contains("authorization: bearer tok-fake") && req.contains("chatgpt-account-id: acct-fake"), "{req}");
+        assert!(req.contains("accept: application/json") && req.contains(&format!("originator: {}", codex::ORIGINATOR)), "{req}");
+        let err = read_usage_at(&url, &auth).await.unwrap_err();
+        assert!(err.contains("403") && !err.contains("tok-fake"), "{err}");
     }
 
     // ── the request ──
@@ -1141,11 +1383,12 @@ mod tests {
     struct Logins {
         tokens: Mutex<Vec<&'static str>>,
         renewed: Mutex<u32>,
+        usage: Mutex<Vec<Vec<CodexPool>>>,
     }
 
     impl Logins {
         fn new(tokens: &[&'static str]) -> Arc<Self> {
-            Arc::new(Self { tokens: Mutex::new(tokens.iter().rev().copied().collect()), renewed: Mutex::new(0) })
+            Arc::new(Self { tokens: Mutex::new(tokens.iter().rev().copied().collect()), renewed: Mutex::new(0), usage: Mutex::new(Vec::new()) })
         }
         fn next(&self) -> Result<CodexAuth, String> {
             let t = self.tokens.lock().unwrap().pop().ok_or("no login left")?;
@@ -1161,6 +1404,9 @@ mod tests {
         async fn renew(&self, _refused: &CodexAuth) -> Result<CodexAuth, String> {
             *self.renewed.lock().unwrap() += 1;
             self.next()
+        }
+        fn saw_usage(&self, pools: Vec<CodexPool>) {
+            self.usage.lock().unwrap().push(pools);
         }
     }
 
@@ -1342,6 +1588,33 @@ mod tests {
         let events = run(rt).await;
         let Some(ChatEvent::Failed(why)) = events.last() else { panic!("expected a failure") };
         assert!(why.contains("401") && !why.contains("at-fake-b2"), "{why}");
+    }
+
+    /// Each answer that says how full the plan is hands it to the host — a
+    /// spent plan's refusal too, the reading that matters most.
+    #[tokio::test]
+    async fn each_answer_hands_the_host_the_plans_usage() {
+        let with = |reply: String, pct: &str| {
+            reply.replacen(
+                "\r\n",
+                &format!("\r\nx-codex-primary-used-percent: {pct}\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: 1796894000\r\n"),
+                1,
+            )
+        };
+        let five_hours = |pct: f64| vec![CodexPool { name: None, windows: vec![CodexWindow { minutes: 300, pct, resets: Some(1796894000) }] }];
+
+        let (url, _) = upstream(vec![with(sse(STEP), "12")]).await;
+        let logins = Logins::new(&["at-fake"]);
+        let events = run(CodexResponsesRuntime::new(logins.clone(), "gpt-5.6-sol".into(), "s".into()).with_url(url)).await;
+        assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
+        assert_eq!(*logins.usage.lock().unwrap(), [five_hours(12.0)]);
+
+        let body = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":1796894000}}"#;
+        let (url, _) = upstream(vec![with(status("429 Too Many Requests", body), "100")]).await;
+        let logins = Logins::new(&["at-fake"]);
+        let events = run(CodexResponsesRuntime::new(logins.clone(), "gpt-5.6-sol".into(), "s".into()).with_url(url)).await;
+        assert!(matches!(events.last(), Some(ChatEvent::QuotaExhausted { .. })));
+        assert_eq!(*logins.usage.lock().unwrap(), [five_hours(100.0)]);
     }
 
     /// The plan's window is spent: quota, with when it lifts — not a failure.

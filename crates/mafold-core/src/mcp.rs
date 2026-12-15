@@ -528,56 +528,75 @@ mod tests {
     // built on stay checkable rather than becoming folklore: the registry says
     // Figma refuses `Authorization` and Notion accepts it, and that is exactly
     // the kind of assertion that silently stops being true.
-
+    //
+    // They run on ONE runtime, `live`, never a #[tokio::test] each. Every call
+    // goes through net.rs's one client, which speaks HTTP/2 (#2293): the two
+    // Figma probes' requests share one connection, driven by the runtime of
+    // whichever probe opened it. A #[tokio::test]'s runtime is dropped when its
+    // test ends, and the other probe's request died with it — «error sending
+    // request», main red 12-12 on one Figma probe and then the other.
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    #[ignore]
-    async fn live_notion_takes_bearer_and_rejects_a_bad_one() {
-        let mut c = McpClient::new("https://mcp.notion.com/mcp", &BEARER.into(), "ntn_not_a_real_token");
-        match c.initialize().await {
-            Err(McpError::Unauthorized(m)) => println!("notion said: {m}"),
-            other => panic!("expected Unauthorized from a junk token, got {other:?}"),
-        }
+    fn live<F: std::future::Future>(probe: F) -> F::Output {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap())
+            .block_on(probe)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[test]
     #[ignore]
-    async fn live_figma_wants_its_own_header() {
+    fn live_notion_takes_bearer_and_rejects_a_bad_one() {
+        live(async {
+            let mut c = McpClient::new("https://mcp.notion.com/mcp", &BEARER.into(), "ntn_not_a_real_token");
+            match c.initialize().await {
+                Err(McpError::Unauthorized(m)) => println!("notion said: {m}"),
+                other => panic!("expected Unauthorized from a junk token, got {other:?}"),
+            }
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn live_figma_wants_its_own_header() {
         // Sent the registry's way: X-Figma-Token. A junk value must come back
         // as Unauthorized — NOT as the "must be passed via X-Figma-Token"
         // complaint, which would mean we put it in the wrong header.
-        let mut c = McpClient::new(
-            "https://mcp.figma.com/mcp",
-            &FIGMA_TOKEN_HEADER.into(),
-            "figd_not_a_real_token",
-        );
-        match c.initialize().await {
-            Err(McpError::Unauthorized(m)) => {
-                println!("figma said: {m}");
-                assert!(
-                    !m.contains("must be passed via"),
-                    "we used the wrong header: {m}"
-                );
+        live(async {
+            let mut c = McpClient::new(
+                "https://mcp.figma.com/mcp",
+                &FIGMA_TOKEN_HEADER.into(),
+                "figd_not_a_real_token",
+            );
+            match c.initialize().await {
+                Err(McpError::Unauthorized(m)) => {
+                    println!("figma said: {m}");
+                    assert!(
+                        !m.contains("must be passed via"),
+                        "we used the wrong header: {m}"
+                    );
+                }
+                other => panic!("expected Unauthorized from a junk token, got {other:?}"),
             }
-            other => panic!("expected Unauthorized from a junk token, got {other:?}"),
-        }
+        })
     }
 
     /// The inverse, pinning WHY the registry carries an auth style at all: send
     /// Figma a bearer token and it names the header it actually wants.
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[test]
     #[ignore]
-    async fn live_figma_refuses_bearer() {
-        let mut c = McpClient::new("https://mcp.figma.com/mcp", &BEARER.into(), "figd_not_a_real_token");
-        match c.initialize().await {
-            Err(McpError::Unauthorized(m)) => assert!(
-                m.contains("X-Figma-Token"),
-                "expected Figma to name its header, got: {m}"
-            ),
-            other => panic!("expected Unauthorized, got {other:?}"),
-        }
+    fn live_figma_refuses_bearer() {
+        live(async {
+            let mut c = McpClient::new("https://mcp.figma.com/mcp", &BEARER.into(), "figd_not_a_real_token");
+            match c.initialize().await {
+                Err(McpError::Unauthorized(m)) => assert!(
+                    m.contains("X-Figma-Token"),
+                    "expected Figma to name its header, got: {m}"
+                ),
+                other => panic!("expected Unauthorized, got {other:?}"),
+            }
+        })
     }
 
     #[test]

@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use mafold_core::mafold_types::connections::codex;
 use mafold_harness::codex::CodexModel;
-use mafold_harness::{CodexAuth, CodexCredentials};
+use mafold_harness::{CodexAuth, CodexCredentials, CodexPool};
 use serde_json::{json, Value};
 
 use super::{CapsSource, HarnessProbe, ModelCap};
@@ -304,6 +304,11 @@ impl CodexCredentials for CodexFuel {
             Source::Local { auth } => local_renew(&auth, &refused.access_token, &self.token_endpoint).await?,
         };
         Ok(self.take(fresh))
+    }
+
+    /// Kept for the agent's ☰ area: the turn runs in the daemon, beside it.
+    fn saw_usage(&self, pools: Vec<CodexPool>) {
+        crate::panel::saw_codex(pools);
     }
 }
 
@@ -596,9 +601,10 @@ pub fn refresh_if_stale() {
     });
 }
 
-/// The login the catalog is read with: the one a turn would run on — the
-/// owner's Codex connection, else this computer's own login (with no owner
-/// known yet, this computer's own).
+/// The login a read is made with (the catalog, the plan's usage): the one a
+/// turn would run on, as `pick` says ([`open`]) — with no owner known yet,
+/// this computer's own. `Ok(None)`: none to read with now. `Err`: this
+/// computer's own login couldn't be read.
 ///
 /// The connection as it is stored, never renewed: a renewal spends its
 /// refresh token, and a reply on another device renewing at that moment
@@ -608,22 +614,41 @@ pub fn refresh_if_stale() {
 /// ([`renew_lock`]): left as it was, a login nothing here had used for a
 /// while kept the menu on its last read for good (ops 11-24, tester5: only
 /// GPT-5.6, from a read made as an older Codex).
+async fn read_login(base: &str, owner: Option<&str>, pick: Pick) -> Result<Option<CodexAuth>, String> {
+    if pick != Pick::Local {
+        // No connection this computer can open: a turn runs on the
+        // computer's own login then (unless the connection was picked), and
+        // so does the read.
+        if let Some(owner) = owner.filter(|o| !o.is_empty()) {
+            if let Ok((rt, name, false)) = crate::connection::open_owner_login(base, owner, PROVIDER).await {
+                let opened = mafold_core::codex::Opened::peek(&rt, &name).await.ok().flatten();
+                return Ok(opened.and_then(|o| connection_auth(&o).ok()).filter(|a| !expiring(&a.access_token)));
+            }
+        }
+        if pick == Pick::Connection {
+            return Ok(None);
+        }
+    }
+    local_current(&auth_path(), codex::TOKEN_ENDPOINT).await.map(Some)
+}
+
+/// The login the catalog is read with ([`read_login`]): the connection, else
+/// this computer's own.
 async fn catalog_login(base: &str, owner: Option<&str>) -> Option<CodexAuth> {
-    // No connection this computer can open: a turn runs on the computer's
-    // own login then, and so does the read.
-    if let Some(owner) = owner.filter(|o| !o.is_empty()) {
-        if let Ok((rt, name, false)) = crate::connection::open_owner_login(base, owner, PROVIDER).await {
-            let opened = mafold_core::codex::Opened::peek(&rt, &name).await.ok()??;
-            return connection_auth(&opened).ok().filter(|a| !expiring(&a.access_token));
-        }
-    }
-    match local_current(&auth_path(), codex::TOKEN_ENDPOINT).await {
-        Ok(auth) => Some(auth),
-        Err(why) => {
-            println!("⚠️ Codex's model list couldn't be read with this computer's Codex login ({why}); the menu keeps the last one known here");
-            None
-        }
-    }
+    read_login(base, owner, Pick::Either).await.unwrap_or_else(|why| {
+        println!("⚠️ Codex's model list couldn't be read with this computer's Codex login ({why}); the menu keeps the last one known here");
+        None
+    })
+}
+
+/// How full the plan a turn would run on is now, with the login `from` picks
+/// ([`read_login`]): the agent's ☰ area, while no reply has said it.
+/// `Ok(None)`: no login to read with now.
+pub async fn read_usage(base: &str, owner: Option<&str>, from: Option<&str>) -> Result<Option<Vec<CodexPool>>, String> {
+    let Some(auth) = read_login(base, owner, Pick::of(from)).await? else {
+        return Ok(None);
+    };
+    mafold_harness::codex::read_usage(&auth).await.map(Some)
 }
 
 /// The model a turn runs: the one it was given (with or without a `codex/`
@@ -885,5 +910,22 @@ mod tests {
         assert_eq!(sol.efforts, ["low", "medium", "high", "xhigh", "max", "ultra"]);
         let luna = caps.models.iter().find(|m| m.id == "gpt-5.6-luna").unwrap();
         assert!(luna.efforts.contains(&"xhigh".to_string()) && !luna.efforts.contains(&"ultra".to_string()));
+    }
+
+    /// The ☰ area's read against the real endpoint, made as an agent makes it:
+    /// with this computer's own Codex login (`MAFOLD_TEST_CODEX_FROM=local`,
+    /// the default), or the owner's connection, peeked and never renewed
+    /// (`=connection`, with `MAFOLD_TEST_CODEX_OWNER`; near its expiry there
+    /// is nothing to read with until a reply renews it):
+    /// `cargo test --bin mafold codex_usage_is_still_read -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn codex_usage_is_still_read() {
+        let from = std::env::var("MAFOLD_TEST_CODEX_FROM").unwrap_or_else(|_| "local".into());
+        let owner = std::env::var("MAFOLD_TEST_CODEX_OWNER").ok();
+        let base = std::env::var("MAFOLD_BASE").unwrap_or_else(|_| "https://api.mafold.com".into());
+        let pools = read_usage(&base, owner.as_deref(), Some(&from)).await.expect("read").expect("no login to read with now");
+        println!("{pools:#?}");
+        assert!(pools.iter().any(|p| p.name.is_none() && !p.windows.is_empty()), "no account pool: {pools:?}");
     }
 }

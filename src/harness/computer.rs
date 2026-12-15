@@ -90,15 +90,125 @@ pub fn shell_env(seat: &[(String, String)], extra: Vec<(String, String)>) -> Vec
         .collect()
 }
 
-/// The shell `Bash` runs a command in, and the flag that hands it one.
-fn shell() -> (&'static str, &'static str) {
-    if super::on_path("bash") {
-        ("bash", "-c")
-    } else if cfg!(windows) {
-        ("cmd", "/C")
+/// The shell `Bash` runs a command in.
+#[derive(Clone)]
+struct Shell {
+    program: PathBuf,
+    /// How the command reaches it.
+    hand: Hand,
+    /// What the prompt calls it…
+    name: &'static str,
+    /// …and what else it says of it.
+    note: &'static str,
+}
+
+/// What the prompt says of PowerShell, for a model that reaches for bash…
+const PWSH_NOTE: &str = "- There's no Git Bash on this computer, so write PowerShell: `$env:NAME` reads a variable, and where an instruction shows `sh -c '…'`, do the same in PowerShell.\n";
+/// …and of Windows PowerShell 5.1, which has no `&&`.
+const POWERSHELL_5_NOTE: &str = "- There's no Git Bash on this computer, so write PowerShell: `$env:NAME` reads a variable, and where an instruction shows `sh -c '…'`, do the same in PowerShell. Windows PowerShell 5.1 has no `&&` or `||`: use `;`, and `if ($?) { … }`.\n";
+
+/// How a command reaches the shell.
+#[derive(Clone)]
+enum Hand {
+    /// On its command line, after this flag (`bash -c`).
+    Flag(&'static str),
+    /// In a file it runs ([`Script`]).
+    Script,
+    /// PowerShell's `-EncodedCommand` ([`powershell_script`]).
+    Encoded,
+}
+
+/// bash, else `sh`; on Windows Git Bash — what Claude Code's own Bash runs
+/// in there — else PowerShell, as Claude Code does on a PC without Git, and
+/// `cmd` only when even that is missing. Never the `bash` on Windows' PATH:
+/// with WSL installed that is `System32\bash.exe`, WSL's launcher
+/// (`super::git_bash`), and Windows looks in System32 before PATH, so it won
+/// over any other bash.
+fn shell() -> Shell {
+    if cfg!(windows) {
+        match super::git_bash() {
+            // An MSYS program started from Windows splits its own command
+            // line, by rules of its own for quotes, backslashes and `*`, so
+            // the command goes in a file only bash reads.
+            Ok(bash) => Shell { program: bash, hand: Hand::Script, name: "Git Bash", note: "" },
+            Err(_) => powershell().unwrap_or(Shell { program: "cmd".into(), hand: Hand::Flag("/C"), name: "cmd", note: "" }),
+        }
+    } else if super::on_path("bash") {
+        Shell { program: "bash".into(), hand: Hand::Flag("-c"), name: "bash", note: "" }
     } else {
-        ("sh", "-c")
+        Shell { program: "sh".into(), hand: Hand::Flag("-c"), name: "sh", note: "" }
     }
+}
+
+/// PowerShell 7 where it's installed, else the Windows PowerShell 5.1 every
+/// Windows 10 and 11 has — Claude Code's order too.
+fn powershell() -> Option<Shell> {
+    let dir = |var: &str| std::env::var_os(var).map(PathBuf::from);
+    let seven = super::resolve("pwsh").or_else(|| dir("ProgramFiles").map(|p| p.join("PowerShell/7/pwsh.exe")).filter(|p| p.is_file()));
+    if let Some(program) = seven {
+        return Some(Shell { program, hand: Hand::Encoded, name: "PowerShell 7", note: PWSH_NOTE });
+    }
+    let five = dir("SystemRoot")?.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    five.is_file().then_some(Shell { program: five, hand: Hand::Encoded, name: "Windows PowerShell 5.1", note: POWERSHELL_5_NOTE })
+}
+
+/// The longest `-EncodedCommand` handed over: Windows takes a command line of
+/// 32,767 characters at most, the program's path and the flags included.
+const ENCODED_MAX: usize = 32_000;
+
+/// What PowerShell runs for `command`. First UTF-8 out — Windows PowerShell
+/// writes a pipe in the console's code page, where 你好 is `??` — and no
+/// progress bars, which it writes as XML into a pipe. Last how it ended, as
+/// bash says it: PowerShell's own exit code is 0 or 1 whatever a program it
+/// ran said. A `using` has to come first, so a command that starts with one
+/// goes without the set-up.
+fn powershell_script(command: &str) -> String {
+    const SET_UP: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; \
+        try { $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; \
+        $ProgressPreference = 'SilentlyContinue'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; \
+        try { if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' } } catch {}\n";
+    const END: &str = "\n$__mafold_ok = $?; if ($__mafold_ok) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }";
+    let using = command.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("using "));
+    format!("{}{command}{END}", if using { "" } else { SET_UP })
+}
+
+/// `-EncodedCommand`'s form: base64 of the UTF-16 text. Nothing between here
+/// and PowerShell splits or unquotes it, as Windows does `-Command`'s, where
+/// a command's own `"`s went missing.
+fn encoded(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+/// A command written to a file for the shell to run, removed when the call
+/// is over, however it ends.
+struct Script(PathBuf);
+
+impl Script {
+    fn write(command: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("mafold-bash-{}.sh", uuid::Uuid::new_v4().simple()));
+        super::write_private(&path, command)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The script's path as Git Bash takes it: forward slashes, and always in
+/// double quotes, so a `'` in it (a user named O'Brien) stays a letter.
+#[cfg(windows)]
+fn script_arg(cmd: &mut tokio::process::Command, script: &Path) {
+    cmd.raw_arg(format!("\"{}\"", script.to_string_lossy().replace('\\', "/")));
+}
+
+#[cfg(not(windows))]
+fn script_arg(cmd: &mut tokio::process::Command, script: &Path) {
+    cmd.arg(script);
 }
 
 #[async_trait]
@@ -108,16 +218,19 @@ impl HarnessPlugin for Computer {
     }
 
     fn prompt_sections(&self, _ctx: &TurnCtx) -> Vec<String> {
-        let (sh, _) = shell();
+        let sh = shell();
         vec![format!(
             "## This computer\n\
              You are working on your owner's computer ({os}), in the folder `{dir}`.\n\
-             - `Bash` runs a command there in `{sh}`: up to 10 minutes (`timeout`, in milliseconds; 2 minutes when not given).\n\
+             - `Bash` runs a command there in `{name}`: up to 10 minutes (`timeout`, in milliseconds; 2 minutes when not given).\n\
+             {note}\
              - `Read`, `Write` and `Edit` work on files inside that folder; `Glob` finds files in it by name and `Grep` searches what they say. Paths are relative to the folder, and anything outside it is refused — except that `Read` also opens the files people send you, at the paths their message names.\n\
              - `Read` on a picture (PNG, JPEG, GIF, WebP, BMP) shows it to you: look at it yourself rather than working around it with OCR or pixel counts.\n\
              - Read a file before you edit it. `Edit` replaces `old_string` with `new_string` exactly, and refuses when `old_string` is missing or appears more than once (unless `replace_all`).",
             os = std::env::consts::OS,
             dir = self.workdir.display(),
+            name = sh.name,
+            note = sh.note,
         )]
     }
 
@@ -296,25 +409,40 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
 /// tool's future mid-run, and a timeout gives up on it; either way, nothing it
 /// started keeps running for a turn that is over. A command that ends by
 /// itself is disarmed: what it put in the background is the user's.
-struct GroupKill(Option<u32>);
+struct GroupKill {
+    pid: Option<u32>,
+    /// Windows' process group: Git Bash's `bash.exe` runs the real bash as a
+    /// process of its own, so ending the pid alone left the command running.
+    #[cfg(windows)]
+    tree: Option<crate::platform::JobTree>,
+}
 
 impl GroupKill {
     fn disarm(&mut self) {
-        self.0 = None;
+        self.pid = None;
     }
-}
 
-impl Drop for GroupKill {
-    fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
+    /// Ends it, and all it started, now.
+    fn kill(&mut self) {
+        let Some(pid) = self.pid.take() else { return };
         #[cfg(unix)]
         // SAFETY: plain kill(2) on the group the command leads (process_group(0)).
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
-        // No process groups to aim at: the command itself goes.
+        #[cfg(windows)]
+        if let Some(tree) = &self.tree {
+            tree.kill();
+        }
+        // …and the command itself, in case it never made it into the job.
         #[cfg(not(unix))]
         crate::platform::terminate(pid);
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -348,14 +476,54 @@ impl Computer {
             .map(|ms| Duration::from_millis(ms as u64))
             .unwrap_or(BASH_DEFAULT)
             .min(BASH_MAX);
-        let (program, flag) = shell();
-        let mut cmd = crate::platform::command(program);
-        cmd.arg(flag).arg(command);
+        self.run_in(shell(), command, limit).await
+    }
+
+    /// `command` run in `sh` in the folder, stopped at `limit`: what it
+    /// printed and how it ended, and whether that was a failure.
+    async fn run_in(&self, sh: Shell, command: &str, limit: Duration) -> (String, bool) {
+        let mut cmd = crate::platform::command(&sh.program);
+        // Dropped after `group` below, so the file outlives what runs it.
+        let _script = match sh.hand {
+            Hand::Flag(flag) => {
+                cmd.arg(flag).arg(command);
+                None
+            }
+            Hand::Script => match Script::write(command) {
+                Ok(script) => {
+                    script_arg(&mut cmd, &script.0);
+                    Some(script)
+                }
+                Err(e) => return (format!("couldn't write the command down for {}: {e}", sh.name), true),
+            },
+            Hand::Encoded => {
+                let script = encoded(&powershell_script(command));
+                if script.len() > ENCODED_MAX {
+                    return (
+                        format!(
+                            "Not run: at {} characters this command is too long for {} — Windows caps a command line, and the command goes on it encoded. Write it to a `.ps1` file with `Write`, then run that file.",
+                            command.chars().count(),
+                            sh.name
+                        ),
+                        true,
+                    );
+                }
+                // A script the command runs needs no signature (`Bypass`); a
+                // question it asks fails instead of waiting (`NonInteractive`).
+                cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]).arg(script);
+                None
+            }
+        };
         for (k, _) in std::env::vars_os() {
             let k = k.to_string_lossy();
             if SCRUB.iter().any(|p| k.starts_with(p)) {
                 cmd.env_remove(k.as_ref());
             }
+        }
+        // `mafold …` is this daemon's own binary; a PATH the bot's own env
+        // names still wins, as in Claude Code's turn.
+        if let Some(path) = super::path_with_own_bin() {
+            cmd.env("PATH", path);
         }
         for (k, v) in &self.env {
             cmd.env(k, v);
@@ -370,11 +538,16 @@ impl Computer {
         die_with_daemon(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (format!("couldn't start `{program}`: {e}"), true),
+            Err(e) => return (format!("couldn't start `{}`: {e}", sh.program.display()), true),
         };
         let pid = child.id();
         let _serving = self.proc.serve(pid);
-        let mut group = GroupKill(pid);
+        let mut group = GroupKill {
+            pid,
+            // Into the job at once, before the shell has started anything.
+            #[cfg(windows)]
+            tree: child.raw_handle().and_then(crate::platform::JobTree::of),
+        };
         let (out, out_task) = drain(child.stdout.take());
         let (err, err_task) = drain(child.stderr.take());
         let status = match tokio::time::timeout(limit, child.wait()).await {
@@ -383,8 +556,13 @@ impl Computer {
                 Some(status)
             }
             Ok(Err(e)) => return (format!("lost the command: {e}"), true),
-            // `group` kills it, and all it started, when this returns.
-            Err(_) => None,
+            // Ended at its timeout, and all it started, before its pipes are
+            // waited on: they stay open while it runs, so it ran another
+            // EXIT_DRAIN past the timeout (a CI run on Windows, 12-12).
+            Err(_) => {
+                group.kill();
+                None
+            }
         };
         // What it printed before it ended is in the pipes; a pipe still open
         // after this belongs to something it started and left running.
@@ -889,16 +1067,192 @@ mod tests {
         assert!(failed);
     }
 
+    /// Ended at the timeout, not once its pipes had been waited on: those
+    /// stay open while it runs, and it ran on for another five seconds
+    /// (`win_bash_timeout_ends_what_it_started` caught it, 12-12).
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_is_stopped_at_its_timeout_with_what_it_had_said() {
         let dir = folder("timeout");
         let c = computer(&dir);
         let started = std::time::Instant::now();
-        let (text, failed, _) = run(&c, "Bash", json!({ "command": "echo first; sleep 30", "timeout": 500 })).await;
-        assert!(started.elapsed() < Duration::from_secs(10), "it did not wait the 30 s out");
+        let (text, failed, _) = run(&c, "Bash", json!({ "command": "echo first; sleep 2; echo late > late.txt", "timeout": 500 })).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "it ran on past its timeout");
         assert!(failed);
         assert!(text.contains("first") && text.contains("timeout"), "{text}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.join("late.txt").exists(), "the command ran on past its timeout");
+    }
+
+    /// What PowerShell is handed decodes to the command, whole, between the
+    /// set-up and the exit — the exit on a line of its own, so a comment
+    /// ending the command can't swallow it. A `using` stays first.
+    #[test]
+    fn powershell_gets_the_command_whole() {
+        use base64::Engine as _;
+        let command = "\"q\" 'a\\b' $env:X 你好 # the last word";
+        let script = powershell_script(command);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded(&script)).unwrap();
+        let utf16: Vec<u16> = bytes.chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), script);
+        assert!(script.starts_with("try { [Console]::OutputEncoding"), "{script}");
+        assert!(script.contains(&format!("\n{command}\n$__mafold_ok = $?;")), "{script}");
+        assert!(powershell_script("  Using namespace System.Text; [StringBuilder]::new()").starts_with("  Using namespace"));
+    }
+
+    /// Too long for Windows' command line once encoded: refused, with what to
+    /// do instead, and nothing started.
+    #[tokio::test]
+    async fn a_powershell_command_too_long_to_hand_over_is_refused() {
+        let dir = folder("ps-long");
+        let c = computer(&dir);
+        let sh = Shell { program: dir.join("no-such-powershell"), hand: Hand::Encoded, name: "PowerShell 7", note: PWSH_NOTE };
+        let (text, failed) = c.run_in(sh, &"x".repeat(13_000), BASH_DEFAULT).await;
+        assert!(failed && text.starts_with("Not run: at 13000 characters") && text.contains("`Write`"), "{text}");
+    }
+
+    /// Harry's PC, 12-12: `X=abc; echo $X` printed an empty line, because
+    /// WSL's `bash.exe` parsed the command before bash did. Git Bash gets it
+    /// in a file instead, read once, by bash alone — the way taken here on
+    /// plain bash — and the file is gone when the call is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_in_a_file_is_read_once_and_the_file_goes() {
+        let dir = folder("script");
+        let c = computer(&dir);
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        let sh = Shell { program: "bash".into(), hand: Hand::Script, name: "bash", note: "" };
+        let (text, failed) = c.run_in(sh, &format!(r#"X=abc; echo "$X" '$X' 'a\\b' {mark}"#), BASH_DEFAULT).await;
+        assert!(!failed, "{text}");
+        assert_eq!(text, format!(r#"abc $X a\\b {mark}"#));
+        let left = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("mafold-bash-"))
+            .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|s| s.contains(&mark)));
+        assert!(!left, "the script outlived its call");
+    }
+
+    /// `mafold` in the shell is the daemon running it, however that daemon
+    /// was started — here the test binary, by its bare name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_shell_finds_this_binary_by_name() {
+        let dir = folder("path");
+        let c = computer(&dir);
+        let name = crate::platform::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        let (text, failed, _) = run(&c, "Bash", json!({ "command": format!("command -v {name}") })).await;
+        assert!(!failed && text.ends_with(&format!("/{name}")), "{text}");
+    }
+
+    /// What WSL's launcher got wrong on Harry's PC (12-12): the command parsed
+    /// twice (`$X` blank, single quotes no help), and neither the turn's
+    /// variables nor `mafold` across. Git Bash: read once, in the folder,
+    /// with both.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_bash_is_git_bash_and_reads_the_command_once() {
+        assert_eq!(shell().name, "Git Bash", "{:?}", super::super::git_bash().map(|p| p.display().to_string()));
+        let dir = folder("win-bash");
+        std::fs::write(dir.join("here.txt"), "x").unwrap();
+        let c = Computer::new(dir.clone(), vec![("MAFOLD_DRAFT".into(), "d-1".into())], super::super::TurnProc::default());
+        let name = crate::platform::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        let command = format!(r#"X=abc; echo "$X" '$X' 'a\\b' "$MAFOLD_DRAFT" 你好; uname -s; ls here.txt; command -v {name}"#);
+        let (text, failed, _) = run(&c, "Bash", json!({ "command": command })).await;
+        assert!(!failed, "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first().copied(), Some(r#"abc $X a\\b d-1 你好"#), "{text}");
+        assert!(lines.get(1).is_some_and(|os| os.starts_with("MINGW") || os.starts_with("MSYS")), "not Git Bash: {text}");
+        assert_eq!(lines.get(2).copied(), Some("here.txt"), "not in the folder: {text}");
+        assert!(lines.get(3).is_some_and(|p| p.ends_with(&name) || p.ends_with(&format!("{name}.exe"))), "this binary isn't on its PATH: {text}");
+    }
+
+    /// Git Bash's `bash.exe` runs the real bash as a process of its own: a
+    /// timeout ends that one too, and what it started.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_bash_timeout_ends_what_it_started() {
+        let dir = folder("win-timeout");
+        let c = computer(&dir);
+        let (text, failed, _) = run(&c, "Bash", json!({ "command": "echo first; sleep 8; echo late > late.txt", "timeout": 4000 })).await;
+        assert!(failed && text.contains("first") && text.contains("timeout"), "{text}");
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(!dir.join("late.txt").exists(), "the command ran on past its timeout");
+    }
+
+    /// Every PowerShell here: 5.1, which every Windows has, and 7 where it's
+    /// installed (the CI image has both).
+    #[cfg(windows)]
+    fn powershells() -> Vec<Shell> {
+        let five = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        assert!(five.is_file(), "no Windows PowerShell at {}", five.display());
+        let mut all = vec![Shell { program: five, hand: Hand::Encoded, name: "Windows PowerShell 5.1", note: POWERSHELL_5_NOTE }];
+        all.extend(super::super::resolve("pwsh").map(|program| Shell { program, hand: Hand::Encoded, name: "PowerShell 7", note: PWSH_NOTE }));
+        all
+    }
+
+    /// No Git Bash (ops 12-12: plenty of people have none): PowerShell, 5.1
+    /// and 7 alike, gets the command as written — its `"`s too, which
+    /// `-Command` loses — in the folder, with the turn's variables and
+    /// `mafold`, and says it in UTF-8.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_powershell_reads_the_command_as_written() {
+        let dir = folder("win-ps");
+        std::fs::write(dir.join("here.txt"), "x").unwrap();
+        let c = Computer::new(dir.clone(), vec![("MAFOLD_DRAFT".into(), "d-1".into())], super::super::TurnProc::default());
+        let name = crate::platform::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        let command = format!(
+            r#"$X = 'abc'; "$X" + ' $X a\b "q" ' + $env:MAFOLD_DRAFT + ' 你好'; Split-Path -Leaf (Get-Location).Path; Test-Path here.txt; (Get-Command {name}).Source"#
+        );
+        for sh in powershells() {
+            let which = sh.name;
+            let (text, failed) = c.run_in(sh, &command, BASH_DEFAULT).await;
+            assert!(!failed, "{which}: {text}");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.first().copied(), Some(r#"abc $X a\b "q" d-1 你好"#), "{which}: {text}");
+            assert_eq!(lines.get(1).copied(), dir.file_name().and_then(|n| n.to_str()), "{which}, not in the folder: {text}");
+            assert_eq!(lines.get(2).copied(), Some("True"), "{which}: {text}");
+            assert!(lines.get(3).is_some_and(|p| p.ends_with(&format!("{name}.exe"))), "{which}, this binary isn't on its PATH: {text}");
+        }
+    }
+
+    /// PowerShell's own exit code is 0 or 1; the call says what bash would:
+    /// the last thing run's.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_powershell_ends_as_the_last_thing_it_ran() {
+        let dir = folder("win-ps-exit");
+        let c = computer(&dir);
+        for sh in powershells() {
+            for (command, failed_as, says) in [
+                ("Write-Output ok", false, "ok"),
+                ("cmd /c exit 3", true, "Exit code 3"),
+                ("cmd /c exit 3; Write-Output after", false, "after"),
+                ("Get-Item nope.txt", true, "Exit code 1"),
+                ("exit 5", true, "Exit code 5"),
+            ] {
+                let (text, failed) = c.run_in(sh.clone(), command, BASH_DEFAULT).await;
+                assert!(failed == failed_as && text.contains(says), "{}, `{command}`: {text}", sh.name);
+            }
+        }
+    }
+
+    /// The timeout ends PowerShell and what it started.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_powershell_timeout_ends_what_it_started() {
+        for sh in powershells() {
+            let which = sh.name;
+            let dir = folder("win-ps-timeout");
+            let c = computer(&dir);
+            let started = std::time::Instant::now();
+            let (text, failed) = c.run_in(sh, "Write-Output first; Start-Sleep 6; 'late' | Out-File late.txt", Duration::from_secs(2)).await;
+            assert!(failed && text.contains("timeout"), "{which}: {text}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{which} ran on past its timeout");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(!dir.join("late.txt").exists(), "{which} ran on past its timeout");
+        }
     }
 
     /// tplog 11-24: a photo sent to a Mafold Harness agent came back from

@@ -14,8 +14,15 @@
 //! only stops it: the folder on this computer is never deleted for that.
 //!
 //! Each file is a three-way merge against what both sides last agreed on
-//! (`Known`): a change on one side wins; when both changed, this computer's
-//! version wins and the one in Space stays in that file's history. A file the
+//! (`Known`): a change on one side wins. When both changed a text file (a doc,
+//! a note, a settings file: [`MERGED`]), it is merged line by line the way
+//! mdocs saves (`merge3`, ops 12-12 «Agent fix»): where both changed the same
+//! lines, this computer's lines win and Space's version stays in that file's
+//! history. Any other file both sides changed goes up whole, the same way.
+//! The merge needs the bytes both last agreed on, so a text file's agreed
+//! bytes are kept here too ([`MemorySync::bases`]); the server's history
+//! can't be asked for them — it folds one writer's saves within 10 minutes
+//! into one version, and the one this computer agreed may be gone. A file the
 //! server won't take (it holds a key or password, or its name can't live on
 //! every computer) stays here and isn't offered again until it changes.
 //!
@@ -24,7 +31,7 @@
 //! computer doesn't have, which come down when the agent asks for one — and
 //! an agent's settings files (`crate::settings`).
 
-use super::{hold, mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
+use super::{hold, merge3, mtime_ms, sha_hex, walk, write_atomic, DriveApi, Known};
 use anyhow::{Context, Result};
 use mafold_core::mafold_types::drive::{self as wire, DriveChange, DriveListing};
 use serde::{Deserialize, Serialize};
@@ -54,11 +61,29 @@ const MEDIA: &[&str] = &[
     "mp3", "m4a", "wav", "ogg", "flac", "aac", "opus", // sounds
 ];
 
+/// Text a round merges line by line when both sides changed it: docs, notes
+/// and settings, what people and agents both write. Not JSON or code: a line
+/// merge of those can leave a file that no longer reads, so they keep «this
+/// computer's version wins», Space's in the file's history.
+const MERGED: &[&str] = &["md", "mdoc", "markdown", "txt", "base", "toml", "yaml", "yml", "csv", "tsv"];
+/// Past this a text file isn't merged, nor its agreed bytes kept here.
+const MERGE_MAX_BYTES: u64 = 1 << 20;
+
+/// Does this file's name end in one of `exts`, in any case?
+fn ext_in(path: &str, exts: &[&str]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, ext)| exts.iter().any(|m| m.eq_ignore_ascii_case(ext)))
+}
+
 /// Is this file a picture, a video or a sound ([`MEDIA`])? Its name's
 /// extension decides, in any case.
 pub(crate) fn is_media(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(_, ext)| MEDIA.iter().any(|m| m.eq_ignore_ascii_case(ext)))
+    ext_in(path, MEDIA)
+}
+
+/// Is this a text file a round merges ([`MERGED`]), at this size?
+fn merges(path: &str, size: u64) -> bool {
+    size <= MERGE_MAX_BYTES && ext_in(path, MERGED)
 }
 
 /// The workdirs whose memory folders this daemon keeps. Filled only when the
@@ -128,6 +153,9 @@ pub struct Synced {
     pub deleted_here: usize,
     pub deleted_there: usize,
     pub kept_here: usize,
+    /// Text files both sides changed, merged line by line (each also counted
+    /// as up, or as down when Space's version already held this side's).
+    pub merged: usize,
     /// Why the server said no, in its words (`<path>: <reason>`) — kept for
     /// a settings file, which the agent is told about on its next turn.
     pub refused: Vec<String>,
@@ -136,6 +164,18 @@ pub struct Synced {
 impl Synced {
     fn any(&self) -> bool {
         self.up + self.down + self.deleted_here + self.deleted_there > 0
+    }
+
+    /// The round, for the log line.
+    fn said(&self) -> String {
+        let mut said = format!("{} up, {} down, {} deleted here, {} deleted in Space", self.up, self.down, self.deleted_here, self.deleted_there);
+        if self.merged > 0 {
+            said += &format!(", {} merged with Space's", self.merged);
+        }
+        if self.kept_here > 0 {
+            said += &format!(", {} kept on this computer", self.kept_here);
+        }
+        said
     }
 }
 
@@ -163,6 +203,12 @@ enum Step {
     Remove { path: String, file: PathBuf },
     Agree { path: String, k: Known },
     Forget { path: String },
+    /// Both sides changed a text file since `base`: this side's `mine`,
+    /// Space's `theirs` at `rev`, merged line by line.
+    Merge { path: String, file: PathBuf, base: String, mine: String, theirs: String, rev: i64 },
+    /// Keep the agreed bytes of a text file that has none kept yet (agreed
+    /// before a cli that kept them): they are the ones here.
+    Seed { file: PathBuf, sha: String },
 }
 
 /// The folder name a workdir gets under `memory/`: its last segment, made a
@@ -272,22 +318,59 @@ impl MemorySync {
         self.read_remote(&mut s).await?;
         let steps = self.plan(&s, dir, "");
         self.run(&mut s, steps, &mut out).await?;
+        self.prune_bases(&s);
         self.save(&s)?;
         if out.any() {
-            println!(
-                "☁ {what}: {} up, {} down, {} deleted here, {} deleted in Space{}",
-                out.up,
-                out.down,
-                out.deleted_here,
-                out.deleted_there,
-                if out.kept_here > 0 { format!(", {} kept on this computer", out.kept_here) } else { String::new() }
-            );
+            println!("☁ {what}: {}", out.said());
         }
         Ok(out)
     }
 
     fn save(&self, s: &State) -> Result<()> {
         write_atomic(&self.state_path, &serde_json::to_vec_pretty(s)?)
+    }
+
+    /// What the log calls this sync.
+    fn what(&self) -> &'static str {
+        match self.scope {
+            Scope::Memory => "memory",
+            Scope::Group => "group Space",
+            Scope::Settings => "settings",
+        }
+    }
+
+    /// The agreed bytes of the text files this sync merges, one file per sha,
+    /// beside the state file (`.mafold-space.json` → `.mafold-space-base/`):
+    /// a dot folder, which no round takes for a file of the drive's.
+    fn bases(&self) -> PathBuf {
+        let stem = self.state_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.state_path.with_file_name(format!("{stem}-base"))
+    }
+
+    /// The agreed bytes kept for `sha`, if they are here and are still them.
+    fn base(&self, sha: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.bases().join(sha)).ok().filter(|b| sha_hex(b) == sha)
+    }
+
+    /// Keep `bytes` as the agreed version of `path`, when it is text a round merges.
+    fn keep_base(&self, path: &str, sha: &str, bytes: &[u8]) {
+        let f = self.bases().join(sha);
+        if merges(path, bytes.len() as u64) && !f.is_file() {
+            let _ = write_atomic(&f, bytes);
+        }
+    }
+
+    /// Kept bytes no agreed file is at any more go.
+    fn prune_bases(&self, s: &State) {
+        let Ok(dir) = std::fs::read_dir(self.bases()) else { return };
+        let agreed: BTreeSet<&str> = s.known.values().map(|k| k.sha.as_str()).collect();
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // A write's temp file is a dotfile, and none of ours.
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) && !agreed.contains(name.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     /// Bring `remote` up to the server's revision; returns whether the sync is on.
@@ -358,16 +441,10 @@ impl MemorySync {
             let steps = self.plan(&s, &dir, &format!("{}/{name}/", wire::AREA_MEMORY));
             self.run(&mut s, steps, &mut out).await?;
         }
+        self.prune_bases(&s);
         self.save(&s)?;
         if out.any() {
-            println!(
-                "☁ memory: {} up, {} down, {} deleted here, {} deleted in Space{}",
-                out.up,
-                out.down,
-                out.deleted_here,
-                out.deleted_there,
-                if out.kept_here > 0 { format!(", {} kept on this computer", out.kept_here) } else { String::new() }
-            );
+            println!("☁ memory: {}", out.said());
         }
         Ok(out)
     }
@@ -418,6 +495,11 @@ impl MemorySync {
             // Same bytes on both sides: agreed, whatever happened before.
             if let (Some(l), Some((rev, sha))) = (l, r) {
                 if &l.sha == sha {
+                    // A text file whose agreed bytes aren't kept yet (agreed
+                    // by a cli from before they were): they are the ones here.
+                    if merges(path, l.size) && !self.bases().join(sha).is_file() {
+                        steps.push(Step::Seed { file: l.file.clone(), sha: sha.clone() });
+                    }
                     if k.is_none_or(|k| k.sha != *sha || k.rev != *rev || k.mtime_ms != mtime_ms(&l.file)) {
                         steps.push(Step::Agree { path: path.clone(), k: agree(*rev, l) });
                     }
@@ -461,8 +543,24 @@ impl MemorySync {
             }
             let expected = r.map(|(rev, _)| *rev);
             match (here_changed, there_changed, l, r) {
-                // A change here wins (a both-sides edit included: Space keeps
-                // the version it replaces in the file's history).
+                // Both changed a text file whose agreed bytes are kept here:
+                // merged line by line, this side's lines winning where both
+                // changed the same ones.
+                (true, true, Some(l), Some((rev, sha)))
+                    if k.is_some_and(|k| merges(path, l.size) && merges(path, k.size) && self.bases().join(&k.sha).is_file()) =>
+                {
+                    steps.push(Step::Merge {
+                        path: path.clone(),
+                        file: l.file.clone(),
+                        base: k.map(|k| k.sha.clone()).unwrap_or_default(),
+                        mine: l.sha.clone(),
+                        theirs: sha.clone(),
+                        rev: *rev,
+                    })
+                }
+                // A change here wins (a both-sides edit of anything else
+                // included: Space keeps the version it replaces in the file's
+                // history).
                 (true, _, Some(l), _) => steps.push(Step::Push {
                     path: path.clone(),
                     file: l.file.clone(),
@@ -498,8 +596,58 @@ impl MemorySync {
                     let bytes = self.api.get(&path).await?;
                     anyhow::ensure!(sha_hex(&bytes) == sha, "memory: `{path}` arrived corrupted");
                     write_atomic(&file, &bytes)?;
+                    self.keep_base(&path, &sha, &bytes);
                     s.known.insert(path, Known { rev, sha, size: bytes.len() as u64, mtime_ms: mtime_ms(&file) });
                     out.down += 1;
+                }
+                Step::Seed { file, sha } => {
+                    if let Ok(bytes) = std::fs::read(&file) {
+                        if sha_hex(&bytes) == sha {
+                            let _ = write_atomic(&self.bases().join(&sha), &bytes);
+                        }
+                    }
+                }
+                Step::Merge { path, file, base, mine, theirs, rev } => {
+                    let there = self.api.get(&path).await?;
+                    // Changed again here or in Space since the listing: the
+                    // next round decides again.
+                    let Ok(here) = std::fs::read(&file) else { continue };
+                    if sha_hex(&there) != theirs || sha_hex(&here) != mine {
+                        continue;
+                    }
+                    let merged = match (self.base(&base), std::str::from_utf8(&here), std::str::from_utf8(&there)) {
+                        (Some(was), Ok(h), Ok(t)) => std::str::from_utf8(&was).ok().map(|w| merge3::merge3(w, h, t)),
+                        _ => None,
+                    };
+                    // Not text after all: this computer's version goes up whole.
+                    let (bytes, clashes) = match merged {
+                        Some(m) => {
+                            out.merged += 1;
+                            (m.text.into_bytes(), m.clashes)
+                        }
+                        None => (here.clone(), 0),
+                    };
+                    if bytes == there {
+                        // Space's version already holds this side's changes.
+                        write_atomic(&file, &there)?;
+                        self.keep_base(&path, &theirs, &there);
+                        s.known.insert(path, Known { rev, sha: theirs, size: there.len() as u64, mtime_ms: mtime_ms(&file) });
+                        out.down += 1;
+                        continue;
+                    }
+                    if clashes > 0 {
+                        println!(
+                            "☁ {}: `{path}` — both sides changed the same lines in {clashes} {}: this computer's are kept, and Space's version stays in the file's history",
+                            self.what(),
+                            if clashes == 1 { "place" } else { "places" }
+                        );
+                    }
+                    if bytes != here {
+                        write_atomic(&file, &bytes)?;
+                    }
+                    let sha = sha_hex(&bytes);
+                    let k = Known { rev: 0, sha: sha.clone(), size: bytes.len() as u64, mtime_ms: mtime_ms(&file) };
+                    changes.push((DriveChange { path, sha: Some(sha), expected_rev: Some(rev), mime: None }, Some((k, file))));
                 }
                 Step::Remove { path, file } => {
                     let _ = std::fs::remove_file(&file);
@@ -580,7 +728,7 @@ impl MemorySync {
                     }
                 }
             }
-            ready.push((c.clone(), k.as_ref().map(|(k, _)| k.clone())));
+            ready.push((c.clone(), k.clone()));
         }
         if ready.is_empty() {
             return Ok(());
@@ -628,8 +776,14 @@ impl MemorySync {
         }
         for (c, k) in ready {
             match (c.sha, k) {
-                (Some(sha), Some(mut k)) => {
+                (Some(sha), Some((mut k, file))) => {
                     k.rev = r.rev;
+                    // What went up is what both sides now agree on.
+                    if merges(&c.path, k.size) {
+                        if let Some(b) = std::fs::read(&file).ok().filter(|b| sha_hex(b) == sha) {
+                            self.keep_base(&c.path, &sha, &b);
+                        }
+                    }
                     s.remote.insert(c.path.clone(), (r.rev, sha));
                     s.refused.remove(&c.path);
                     s.known.insert(c.path, k);

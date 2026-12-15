@@ -63,7 +63,16 @@ pollster = "0.3"
 automerge = "0.5"
 base64 = "0.22"
 # Sync engine: native HTTP (reqwest + a tokio runtime for the async UniFFI export).
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `http2`: a burst of calls shares one connection where the server offers h2
+# (ALPN; h1 otherwise). The cli builds with this crate, so a reqwest feature
+# here turns on for every client in that binary — fine for this one: a server
+# that doesn't offer h2 gets h1, and a caller reads the same bytes either way.
+# NOT reqwest's `gzip`, though the api replies are gunzipped (net.rs `rpc_ex`):
+# that one would have the cli's self-update downloads, app calls and provider
+# calls all asking for gzip and unpacking it, a change nobody has looked at
+# call by call. flate2 unpacks the api's replies alone.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+flate2 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 

@@ -236,13 +236,31 @@ pub async fn rpc_ex(base: &str, token: &str, method: &str, body: &str) -> Result
 // first frame, so an app opened on a bad radio painted a blank screen with no
 // timeout to end it, forever. (RN MafoldApp no longer gates the first paint on
 // a network call at all, but every other RPC still needed the floor.)
+//
+// HTTP/2 wherever the server offers it (ALPN; HTTP/1.1 otherwise). A phone
+// coming back to the app fires a dozen calls at once (ops's iPhone 12-12:
+// twelve in 15 s, 1.1–2.3 s each); over HTTP/1.1 each one that finds no idle
+// connection opens its own, TCP and TLS both, a few round trips apiece on a
+// cell network. Over h2 they ride one.
+//
+// One connection carries them all, so a dead one would stall them all: the
+// keep-alive ping finds it. Only while a request is waiting
+// (`http2_keep_alive_while_idle` stays off) — a call on a socket that died
+// fails in ~25 s instead of its 60 s budget, and an idle phone sends nothing
+// that keeps its radio awake. And a connection idle for 30 s is let go rather
+// than reused: back from the background, the one in the pool is the one a
+// carrier's NAT has most likely dropped already.
 #[cfg(not(target_arch = "wasm32"))]
 fn client() -> &'static reqwest::Client {
     use std::sync::OnceLock;
+    use std::time::Duration;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(15))
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -289,6 +307,12 @@ async fn rpc_ex_within(
         .post(format!("{base}/{method}"))
         .bearer_auth(token)
         .header("content-type", "application/json")
+        // The browser arm has always had its replies gzipped; this one asked
+        // for nothing and got every reply raw — an agent's chat list that is
+        // 82 KB gzipped came down as 379 KB, ops's own as ~1 MB (by estimate)
+        // on every return to the app (12-12). Asked for by hand and unpacked
+        // by `gunzip` below, not by reqwest (Cargo.toml says why).
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         // Covers the whole request — connect, headers AND body. A reply that
         // starts and then stalls mid-body hangs exactly as hard as one that
         // never arrives, which is why reqwest's total `timeout` (not
@@ -299,7 +323,27 @@ async fn rpc_ex_within(
         .await
         .map_err(&to_err)?;
     let status = resp.status().as_u16();
-    unwrap_envelope_ex(status, method, resp.text().await.map_err(&to_err)?)
+    let gzipped = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+    let bytes = resp.bytes().await.map_err(&to_err)?;
+    let text = if gzipped { gunzip(method, &bytes)? } else { String::from_utf8_lossy(&bytes).into_owned() };
+    unwrap_envelope_ex(status, method, text)
+}
+
+/// A reply that came back `content-encoding: gzip`, unpacked. The same lossy
+/// UTF-8 as a plain reply gets (reqwest's `text()` without its charset
+/// feature), so the two can't disagree about what a reply said.
+#[cfg(not(target_arch = "wasm32"))]
+fn gunzip(method: &str, bytes: &[u8]) -> Result<String, RpcError> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(bytes.len() * 4);
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .map_err(|e| RpcError::Transport(format!("{method}: the reply said gzip but didn't unpack — {e}")))?;
+    Ok(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 // ── plain HTTP, for hosts that are not the Mafold API ──────────────────────
@@ -637,7 +681,7 @@ pub async fn http_post_streaming(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::testutil::{ok, spawn_blackhole, spawn_mock};
+    use crate::testutil::{ok, spawn_blackhole, spawn_mock, spawn_replies, Reply};
 
     // ── the deadline ──
 
@@ -693,6 +737,56 @@ mod tests {
     #[test]
     fn a_sandbox_run_outwaits_its_longest_run() {
         assert!(budget_ms("sandboxRun") >= (300 + 140 + 60) * 1000);
+    }
+
+    // ── compression ──
+
+    fn gzipped(text: &str) -> Reply {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(text.as_bytes()).unwrap();
+        Reply { status: 200, headers: vec![("content-encoding".into(), "gzip".into())], body: e.finish().unwrap() }
+    }
+
+    /// The api is asked for gzip, and its gzipped reply reads exactly as the
+    /// plain one would — non-ASCII text included. Caddy compresses only when
+    /// asked, so until this every native reply came down raw.
+    #[tokio::test]
+    async fn a_gzipped_reply_is_asked_for_and_unpacked() {
+        let mock = spawn_replies(vec![gzipped(r#"{"ok":true,"result":{"items":[{"content":"你好 — hi"}]}}"#)]);
+        let out = rpc_ex(&mock.base, "t", "getChats", "{}").await.expect("getChats");
+        assert_eq!(out, r#"{"items":[{"content":"你好 — hi"}]}"#);
+        assert_eq!(mock.request(0).header("accept-encoding"), Some("gzip"));
+        // A refusal comes gzipped too, and still hands the caller its RAW envelope.
+        let refused = r#"{"ok":false,"error_code":403,"description":"nope"}"#;
+        let mock = spawn_replies(vec![Reply { status: 403, ..gzipped(refused) }]);
+        match rpc_ex(&mock.base, "t", "getChats", "{}").await {
+            Err(RpcError::Api(env)) => assert_eq!(env, refused),
+            other => panic!("expected Api, got {other:?}"),
+        }
+    }
+
+    /// A server (or a proxy on the way) that ignores the ask: the plain reply
+    /// reads as it always did.
+    #[tokio::test]
+    async fn a_plain_reply_still_reads_when_gzip_was_asked_for() {
+        let mock = spawn_mock(vec![ok(r#"{"fine":true}"#)]);
+        assert_eq!(rpc_ex(&mock.base, "t", "getMe", "{}").await.unwrap(), r#"{"fine":true}"#);
+        assert_eq!(mock.request(0).header("accept-encoding"), Some("gzip"));
+    }
+
+    /// A reply that says gzip and isn't reaches nobody as garbage or as a bare
+    /// decoder error: Transport (the request did land), naming the method.
+    #[tokio::test]
+    async fn a_reply_that_says_gzip_and_isnt_names_the_method() {
+        let mock = spawn_replies(vec![Reply { body: br#"{"ok":true,"result":1}"#.to_vec(), ..gzipped("") }]);
+        match rpc_ex(&mock.base, "t", "getChats", "{}").await.unwrap_err() {
+            RpcError::Transport(m) => {
+                assert!(m.contains("getChats"), "must name the method: {m}");
+                assert!(m.contains("gzip"), "must say what went wrong: {m}");
+            }
+            other => panic!("expected Transport, got {other:?}"),
+        }
     }
 
     // ── envelope unwrap (pure) ──
