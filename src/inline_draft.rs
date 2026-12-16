@@ -207,8 +207,10 @@ async fn run(prompt: &str, seat: &[(String, String)], pick: &Pick) -> Result<Str
         .map_err(|_| "timed out".to_string())?
         .map_err(|e| format!("wait: {e}"))?;
     if !out.status.success() {
+        // `claude -p` says some refusals (a signed-out login) on stdout only.
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("claude exited {}: {}", out.status, err.chars().take(300).collect::<String>()));
+        let err = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout) } else { err };
+        return Err(format!("claude exited {}: {}", out.status, err.trim().chars().take(300).collect::<String>()));
     }
     let draft = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if draft.is_empty() {

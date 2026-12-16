@@ -2919,6 +2919,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-12 「增加 mafold/latex 的card」, under harryou's shot of an agent's
+    // report whose equations came out as raw TeX (`\[ u(\omega)=… \]` with the
+    // backslashes the bubble's Markdown ate). From the demo ops picked the plate
+    // look and Unicode for math inside a sentence; the card's notes say both.
+    FlagMeta {
+        key: "latexCard",
+        default: false,
+        dev_default: false,
+        label: "Typeset equations (mafold/latex)",
+        description: "Agents are offered mafold/latex: an equation's TeX in the card is typeset \
+                      by KaTeX on a soft plate, with its TeX and a Copy button, and its notes \
+                      tell them to write math inside a sentence as Unicode text (Mᵢ, ω), never \
+                      $…$. Off = the card isn't offered; it still draws wherever someone writes it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
 ];
 
 pub fn meta(key: &str) -> Option<&'static FlagMeta> {

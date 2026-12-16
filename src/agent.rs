@@ -3420,6 +3420,7 @@ const CONTROL: &[ControlCommand] = &[
     ControlCommand { name: "compact", description: "Summarize this conversation's context to free tokens", arg_hint: None, menu: Menu::Hidden, effect: Effect::Irreversible, who: Who::Anyone, takes: Takes::Text },
     // The account line names the owner's Claude login; the workdir is a path on their disk.
     ControlCommand { name: "status", description: "Agent, session, account & daemon info", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Circle, takes: Takes::Nothing },
+    // A folder the owner set for the chat in the settings, only they move (`cwd_hold`).
     ControlCommand { name: "cwd", description: "Show the working directory — with a path, set it for this chat", arg_hint: Some("[path | default]"), menu: Menu::All, effect: Effect::Reversible, who: Who::Circle, takes: Takes::Path },
     ControlCommand { name: "access", description: "Who may use this bot, and who pays", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Words(1) },
     ControlCommand { name: "help", description: "What this agent can do", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Nothing },
@@ -5074,17 +5075,31 @@ async fn connect_and_run(
                 } else if inline && crate::inline_draft::handles(&action) {
                     // "Let @me help you with this": a draft written for the
                     // tapper, sent only when they press Send (`inline_draft`).
-                    let seat = seat_env_for(harness.id(), card_seat.as_deref());
                     // The draft runs on this chat's own model, as a reply here
                     // would — unless the sheet's Inline draft model names one
                     // (ops 11-30: "用default model … 保留inline的model配置项").
-                    let pick = if action.starts_with("draft|") {
+                    let (seat, pick) = if action.starts_with("draft|") {
                         let cc = TurnConfig::fetch(&client, &conv_id, None, Some(&from), &oc).await;
-                        crate::inline_draft::Pick { model: cc.inline_model.or(st_model).or(cc.model), effort: cc.effort }
+                        let pick = crate::inline_draft::Pick { model: cc.inline_model.or(st_model).or(cc.model), effort: cc.effort };
+                        // A draft is a small turn, so it takes its login the way a
+                        // turn does — stepping over one that is missing, signed out
+                        // or full. `seat_env_for` (for questions ABOUT a login)
+                        // fell back to the machine's own login when the chosen one
+                        // wasn't here, and every draft failed on it while it was
+                        // signed out though replies ran fine on the next (ops 12-16).
+                        let seat = if harness.id() == "claude-code" {
+                            crate::accounts::choose(card_seat.as_deref(), pick.model.as_deref()).await.account.map(|a| a.env())
+                        } else {
+                            Some(Vec::new())
+                        };
+                        (seat, pick)
                     } else {
-                        crate::inline_draft::Pick::default()
+                        (Some(Vec::new()), crate::inline_draft::Pick::default())
                     };
-                    crate::inline_draft::answer(&action, &from, &conv_id, &me, harness.id(), seat, pick)
+                    match seat {
+                        Some(seat) => crate::inline_draft::answer(&action, &from, &conv_id, &me, harness.id(), seat, pick),
+                        None => serde_json::json!({ "kind": "error", "message": "No Claude login on this computer can draft right now." }),
+                    }
                 } else if let Some(command) = action.strip_prefix("refresh|") {
                     // `refresh|<command>` is a contract between the card and THIS
                     // daemon; the server relayed it without knowing what it meant.
@@ -7621,6 +7636,50 @@ async fn effort_verdict(
     }
 }
 
+/// Is this room's working directory one its owner set for it — `cwd` in this
+/// chat's or this channel's settings (`[chat."…"]` in the agent's
+/// mafold.toml), not the agent's default for every chat? Read off a resolved
+/// config (`Client::resolved_config`, asked with no person) the way
+/// [`TurnConfig::fetch`] reads it: `cwd`, else the older `workdir`.
+fn cwd_set_for_room(resolved: &Value) -> bool {
+    let set = |k: &str| resolved["fields"][k].as_str().is_some_and(|v| !v.trim().is_empty());
+    let key = if set("cwd") { "cwd" } else if set("workdir") { "workdir" } else { return false };
+    let from = &resolved["sources"][key];
+    from["conv"].as_str().is_some_and(|c| !c.trim().is_empty()) && from["user"].is_null()
+}
+
+/// [`cwd_set_for_room`] for `chat_id` (in `channel_id`), asked of the room
+/// itself — no person: where the owner lets people pick their own folder, a
+/// person's pick in the chat outranks the room's rung and would hide it from
+/// a resolve made for them. `None`: the server couldn't be asked.
+async fn room_cwd_set(client: &Client, chat_id: &str, channel_id: Option<&str>) -> Option<bool> {
+    client.resolved_config(chat_id, channel_id, None).await.ok().map(|r| cwd_set_for_room(&r))
+}
+
+/// What `/cwd <path>` or `/cwd default` hears instead of running, given
+/// whether the folder here is fenced against whoever typed it — never the
+/// owner; anyone else where the owner set it for the room
+/// ([`room_cwd_set`]). `None`: it runs.
+///
+/// A working directory the owner set for a chat is theirs to move. Anyone
+/// they've whitelisted could otherwise point the chat's replies at any folder
+/// on the owner's computer — and `/resume` after it lists the sessions under
+/// that folder, each with its opening words (linsky 12-10: a group opened to
+/// two collaborators, its folder set to that one project). The caller asks
+/// before the path is looked at, so a refusal says nothing about what is on
+/// disk; when the server can't say, the folder stays put too.
+fn cwd_hold(fenced: Option<bool>) -> Option<&'static str> {
+    match fenced {
+        Some(false) => None,
+        Some(true) => Some(CWD_OWNER_SET),
+        None => Some("I couldn't check this chat's settings just now, so its working directory stays where it is. Try again in a moment."),
+    }
+}
+
+/// What someone other than the owner hears about a working directory the
+/// owner set for the chat ([`cwd_hold`]).
+const CWD_OWNER_SET: &str = "My owner set where replies here run in my settings, so only they can move it.";
+
 /// Run a daemon control command. Replies in-chat; never invokes claude.
 #[allow(clippy::too_many_arguments)]
 async fn handle_control(
@@ -7903,17 +7962,33 @@ async fn handle_control(
             // several projects, one per channel. `default` clears it.
             let a = arg.trim();
             let here = if channel_id.is_some() { "this channel" } else { "this chat" };
+            // Is the folder here fenced against whoever typed it? Never against
+            // the owner; against anyone else where the owner set it for this
+            // chat or channel (`cwd_hold`). `None`: the server couldn't say.
+            let fenced = match standing {
+                Standing::Owner => Some(false),
+                _ => room_cwd_set(client, chat_id, channel_id).await,
+            };
             let text = if a.is_empty() {
                 let pinned = workdirs.lock().await.get(&base_key).cloned();
-                match (&workdir_miss, pinned) {
-                    (Some(m), _) => format!(
+                // Someone it isn't theirs to move isn't offered the ways to.
+                let owner_only = (fenced == Some(true)).then_some(CWD_OWNER_SET);
+                match (&workdir_miss, pinned, owner_only) {
+                    (Some(m), _, Some(o)) => format!("{}\n{o}", m.say("replies here run", &turn_workdir)),
+                    (Some(m), _, None) => format!(
                         "{}\n`/cwd <path>` pins another for {here}; {} sets it for every chat.",
                         m.say("replies here run", &turn_workdir),
                         "`cwd` in my mafold.toml"
                     ),
-                    (None, Some(p)) => format!("Working directory ({here}): {p}\nSet by `/cwd` — `/cwd default` hands it back."),
-                    (None, None) => format!("Working directory: {turn_workdir}\n`/cwd <path>` pins one for {here}."),
+                    (None, Some(p), Some(o)) => format!("Working directory ({here}): {p}\n{o}"),
+                    (None, Some(p), None) => format!("Working directory ({here}): {p}\nSet by `/cwd` — `/cwd default` hands it back."),
+                    (None, None, Some(o)) => format!("Working directory: {turn_workdir}\n{o}"),
+                    (None, None, None) => format!("Working directory: {turn_workdir}\n`/cwd <path>` pins one for {here}."),
                 }
+            } else if let Some(no) = cwd_hold(fenced) {
+                // Before the path is looked at: a refusal says nothing about
+                // what is on this computer's disk.
+                no.to_string()
             } else if matches!(a, "default" | "reset" | "-") {
                 let had = { let mut w = workdirs.lock().await; let had = w.remove(&base_key).is_some(); if had { save_workdirs(&w); } had };
                 if had {
@@ -17543,6 +17618,30 @@ mod gate_tests {
         assert!(m.starts_with("`/model`") && m.contains("only its owner can") && !m.contains("sign-in"), "{m}");
         let c = super::not_yours("cwd", Who::Circle);
         assert!(c.starts_with("`/cwd`") && c.contains("people they've whitelisted"), "{c}");
+    }
+
+    /// A folder the owner set for a room is theirs to move (`cwd_hold`): a
+    /// value from this chat's or this channel's settings fences `/cwd`; the
+    /// agent's default for every chat, a person's own pick, or nothing set
+    /// leaves it open. The sources are `resolveBotConfig`'s, as the server
+    /// answered for a room with `cwd` in its `[chat."…"]` (12-10).
+    #[test]
+    fn a_folder_the_owner_set_for_the_room_is_theirs_to_move() {
+        use serde_json::json;
+        let fenced = |v: serde_json::Value| super::cwd_set_for_room(&v);
+        assert!(fenced(json!({ "fields": { "cwd": "D:\\room" }, "sources": { "cwd": { "conv": "00000000-0000-4000-8000-000000000001" } } })));
+        assert!(fenced(json!({ "fields": { "cwd": "/srv/a" }, "sources": { "cwd": { "conv": "c1", "channel": "ch1" } } })), "a channel's own");
+        assert!(!fenced(json!({ "fields": { "cwd": "/srv/a" }, "sources": { "cwd": {} } })), "the default for every chat");
+        assert!(!fenced(json!({ "fields": { "cwd": "/srv/a" }, "sources": { "cwd": { "conv": "c1", "user": "bob" } } })), "bob's own pick");
+        assert!(!fenced(json!({ "fields": {}, "sources": {} })), "nothing set");
+        assert!(!fenced(json!({ "fields": { "cwd": "  " }, "sources": { "cwd": { "conv": "c1" } } })), "blank is unset");
+        // The older key counts where `cwd` isn't set — and only then, as a turn reads them.
+        assert!(fenced(json!({ "fields": { "workdir": "/srv/a" }, "sources": { "workdir": { "conv": "c1" } } })));
+        assert!(!fenced(json!({ "fields": { "cwd": "/srv/b", "workdir": "/srv/a" }, "sources": { "cwd": {}, "workdir": { "conv": "c1" } } })));
+
+        assert_eq!(super::cwd_hold(Some(false)), None);
+        assert_eq!(super::cwd_hold(Some(true)), Some(super::CWD_OWNER_SET));
+        assert!(super::cwd_hold(None).is_some_and(|m| m.contains("stays where it is")), "couldn't ask → it holds");
     }
 
     /// Build an AllowList directly (bypassing the env var) so the `allows` logic

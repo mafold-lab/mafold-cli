@@ -29,39 +29,22 @@ struct Span<'a> {
     whole: std::ops::Range<usize>,
 }
 
+/// The cards at the top level of `md`, cut the way the client cuts them
+/// ([`crate::prose::card_islands`]): a tag inside code is text. A reply whose
+/// lead said `` `{% mafold/html surface=true %}` `` was read as an HTML card
+/// running to its end (12-08): its lead was cut at the backtick, the rest of
+/// it drew as a broken HTML card, and its result went unseen, so the merged
+/// reply carried two.
 fn spans(md: &str) -> Vec<Span<'_>> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(i) = md[at..].find("{%").map(|i| at + i) {
-        let Some(close) = md[i..].find("%}").map(|c| i + c) else { break };
-        let tag_end = close + 2;
-        let inner = md[i + 2..close].trim();
-        at = tag_end;
-        if inner.starts_with('/') {
-            continue;
-        }
-        let (name, attrs) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
-        if name.is_empty() {
-            continue;
-        }
-        if md[..tag_end].ends_with("/%}") {
-            out.push(Span { name, attrs: attrs.trim_end_matches('/').trim(), body: "", whole: i..tag_end });
-            continue;
-        }
-        let closer = format!("{{% /{name} %}}");
-        let (body, end) = match md[tag_end..].find(&closer) {
-            Some(j) => (&md[tag_end..tag_end + j], tag_end + j + closer.len()),
-            None => (&md[tag_end..], md.len()),
-        };
-        at = end;
-        out.push(Span { name, attrs: attrs.trim(), body, whole: i..end });
-    }
-    out
+    crate::prose::card_islands(md)
+        .into_iter()
+        .map(|c| Span { name: c.name, attrs: c.attrs, body: c.body.map_or("", |b| &md[b]), whole: c.span })
+        .collect()
 }
 
-/// A reply taken apart: its work log, its lead (the words before its first
-/// card), the rest as it stands (other cards and the words between them), and
-/// its stamps.
+/// A reply taken apart: its work log, its lead (the words before the first
+/// card that opens a line), the rest as it stands (other cards and the words
+/// between them), and its stamps.
 struct Parts<'a> {
     log: Option<Span<'a>>,
     lead: String,
@@ -95,9 +78,14 @@ fn parts(md: &str) -> Parts<'_> {
         }
     }
     kept.push_str(&md[at..]);
-    // The lead ends where the next card opens, as `mafold edit --lead` reads it.
+    // The lead ends where the next card opens a line, as `mafold edit --lead`
+    // reads it: a card inside a sentence (a cite) is part of the lead.
     let kept = kept.trim();
-    let cut = kept.find("{%").unwrap_or(kept.len());
+    let cut = spans(kept)
+        .into_iter()
+        .map(|s| s.whole.start)
+        .find(|&at| kept[..at].rsplit('\n').next().is_some_and(|line| line.trim().is_empty()))
+        .unwrap_or(kept.len());
     Parts { log, lead: kept[..cut].trim().to_string(), rest: kept[cut..].trim().to_string(), bgtasks, result }
 }
 
@@ -347,6 +335,38 @@ mod tests {
             fold_reply(older, newer),
             "Done.\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}\n\n{% mafold/ask answered=\"B\" %}\nq|x|0|y\n{% /mafold/ask %}\n\n{% mafold/html %}\n<b>x</b>\n{% /mafold/html %}"
         );
+    }
+
+    /// The 12-08 reply (3d986b5e): its lead quoted a tag in backticks. It
+    /// stays the lead's, the cards after it are still seen, and the two
+    /// turns' results are one.
+    #[test]
+    fn a_tag_in_code_is_part_of_the_lead() {
+        let older = format!(
+            "{{% mafold/brain summary=\"Ran 11 shell commands\" steps=\"11\" %}}\nlog\n{{% /mafold/brain %}}\n\n\
+             Done: writing `{{% mafold/html surface=true %}}` removes it.\n\n\
+             {{% mafold/fold %}}\nrow|Changes|api\n- sent as `{{% mafold/html sid=\"s\" surface=true %}}`\n{{% /mafold/fold %}}\n\
+             {{% mafold/bgtasks n=1 %}}\nt|1|done|x\n{{% /mafold/bgtasks %}}\n\n{}",
+            result(48_700.0, 0.51, 1_300_000)
+        );
+        let newer = format!(
+            "{{% mafold/brain summary=\"Ran 1 shell command\" steps=\"1\" %}}\nlog\n{{% /mafold/brain %}}\n\nPR #2174 is ready.\n\n{}",
+            result(5_700.0, 0.59, 267_200)
+        );
+        let out = fold_reply(&older, &newer);
+        assert!(out.contains("{% /mafold/brain %}\n\nPR #2174 is ready.\n\n{% mafold/fold %}"), "{out}");
+        assert!(!out.contains("removes it"), "the whole old lead goes: {out}");
+        assert!(out.contains("- sent as `{% mafold/html sid=\"s\" surface=true %}`"), "{out}");
+        assert_eq!(out.matches("{% mafold/result").count(), 1, "{out}");
+        assert!(out.contains("cost=\"$1.10\""), "{out}");
+        assert_eq!(out.matches("{% mafold/bgtasks").count(), 1, "{out}");
+    }
+
+    /// A cite at the end of the lead's sentence goes with the lead.
+    #[test]
+    fn a_cite_in_the_lead_goes_with_it() {
+        let older = "Fuse builds pulsed-power machines. {% mafold/cite src=\"https://fuse.energy\" /%}\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}";
+        assert_eq!(fold_reply(older, "Checked again."), "Checked again.\n\n{% mafold/fold %}\nrow|a|b\n{% /mafold/fold %}");
     }
 
     /// A result stamp that can't be read back: the newer one as it was.

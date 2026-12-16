@@ -69,6 +69,8 @@ correct in light and dark without a single media query:\n\
     --mf-border  --mf-accent  --mf-on-accent  --mf-error  --mf-success\n\
   `html[data-theme]` is `light` or `dark` if you need to branch, and the frame's background is \
 TRANSPARENT — the bubble shows through, so don't paint your own page background unless you mean to. \
+A page that draws its own blocks (a row of pills, a board with its own fill) can drop the bubble \
+from behind it: write `surface=true` on the tag, `{% mafold/html surface=true %}`. \
 DON'T hardcode a palette and DON'T write `@media (prefers-color-scheme: …)`: that follows the \
 reader's OPERATING SYSTEM, while the app has its own appearance setting, and the two disagree often \
 enough that it is the single most common way one of these cards comes out unreadable.\n\
