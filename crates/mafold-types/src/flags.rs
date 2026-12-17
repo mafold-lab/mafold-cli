@@ -2195,6 +2195,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // ops 12-05..07, the demo he took through rounds in chat, then «PR behind
+    // a flag» (12-16): the onboarding modal redone, web only for now.
+    FlagMeta {
+        key: "onboardingV2",
+        default: false,
+        dev_default: false,
+        label: "Onboarding modal, redone (web)",
+        description: "Where the onboarding modal shows (flag onboardingModal), the web shows the \
+                      redone one: Before anyone says hi (nickname, user ID, photo, and three \
+                      scenes of how they look), Fill your chat list in three columns (AI \
+                      Friends | Your Agents | Mafold Family, at least one of Your Agents unless \
+                      the account owns an AI), a Shape your agent page for each agent ticked, \
+                      and Say hi in the landing page's ring. Off = the modal as it was. The \
+                      phone keeps the old one either way.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 11-21 「personal agent的接入体验 现在太过粗糙」 + 「知识库可以共享」:
     // an AI you already use (Muse, ChatGPT…) connects through a link and your
     // Approve, and reads the same Mafold guide the other agents get.
@@ -2351,6 +2370,27 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-09 (DEV #左侧区域命名): My Garden's Now as a home — B v4 of the
+    // demo rounds («B会好看点», then «C type Grey … 选中的 type的字体比现在的
+    // 缩到80%», then «Build on preview»).
+    FlagMeta {
+        key: "gardenHome",
+        default: false,
+        dev_default: false,
+        label: "My Garden: Now as a home",
+        description: "My Garden's Now tab opens on your agents (faces, ringed while one is \
+                      working), your spaces as app icons, and four small cards: a site's \
+                      visitors this week, your wallet, your works and what you saved. The tab \
+                      strip is words alone: the picked tab 17.6px bold, the others 15px grey, no \
+                      line; a section's link (Manage, See all) is grey with a chevron. The chat \
+                      list's search finds My Garden too: your spaces, works and saved things join its \
+                      first tab, and a space opens on its page. Off = Now as before (spaces, \
+                      Today's receipts, latest works) under the accent line, and the search as it was.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
     },
     // ops 12-01 「memory这个应该是原生存储到space, 而不是map」, then «Start
     // step 1»: what an agent remembers about a person is its own Space's
@@ -2919,6 +2959,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-16 «Desktop app + wide web», after the demo moments-rail-v2: on a
+    // computer Moments folds the chat list into a rail, the bottom bar flying
+    // into it (mafold-web chats/TabRail.tsx).
+    FlagMeta {
+        key: "momentsRail",
+        default: false,
+        dev_default: false,
+        label: "Moments folds the chat list into a rail",
+        description: "On a computer, opening Moments folds the chat list into a narrow rail at the \
+                      window's left: the window lights, the way back to the list, your avatar \
+                      (your own posts), then the M and the four tabs standing on end. The bar's \
+                      M and tabs fly from the list's foot into the rail, and back when you leave \
+                      Moments. Off = the list stays open beside Moments.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 12-12 「增加 mafold/latex 的card」, under harryou's shot of an agent's
     // report whose equations came out as raw TeX (`\[ u(\omega)=… \]` with the
     // backslashes the bubble's Markdown ate). From the demo ops picked the plate
@@ -2936,6 +2994,77 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-16 「wallet和settings都要壁纸适配」: the wallet and Settings stand on
+    // the reader's chat wallpaper, as Moments has since 12-08, instead of
+    // painting the page colour over it.
+    FlagMeta {
+        key: "wallpaperPages",
+        default: false,
+        dev_default: false,
+        label: "Wallet and Settings on your wallpaper",
+        description: "With a chat wallpaper, the wallet and Settings show it behind them, as \
+                      Moments and the chats do: on a computer the window's picture (the chat \
+                      list keeps standing on it beside them), on a phone the screen's. Their \
+                      groups, wells and cards are the glass Moments' rows are on it; sheets and \
+                      dialogs keep their own ground. Off = both paint the page colour, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-16 «+post 扩大到 profilepage 大小 … 头像 - tabs - send», then on the
+    // demo: tools in a 40 px pill, avatar 36, one ⚙, «Post» as a word, ⚙ animates.
+    // «同样优化原本输入框的全屏»: chat's full screen gets the same bottom row.
+    FlagMeta {
+        key: "postSheet",
+        default: false,
+        dev_default: false,
+        label: "Moments + Post and chat full screen: one writing sheet",
+        description: "+ Post opens a profile-sized sheet that is nearly all writing space: the \
+                      text field fills it, and the last row is your avatar · the tools in a pill \
+                      (blocks, list, table, link, attach, emoji) · ⚙ · Post. ⚙ holds who sees it, \
+                      the link's expiry, the date and tags. Chat's full screen gets the same last \
+                      row, its ⚙ picking Enter or ⌘ Enter to send there. Off = the old form with \
+                      labelled sections and a Save bar, and the old full-screen row.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-16 「moments的评论 做回来 然后相当于底部增加一个输入框 样式和chat里面一致」:
+    // comments, off for everyone since 10-04 (#661), come back one reader at a
+    // time. The api reads it for the caller: who may comment, who reads a
+    // thread, whose posts carry a count, whose author is told.
+    FlagMeta {
+        key: "momentComments",
+        default: false,
+        dev_default: false,
+        label: "Moments: comments",
+        description: "A post opened in Moments shows its comments under it and a box at the bottom                       to write one, drawn like a chat's; the feed shows each post's count. The                       comments written before they were turned off (10-04) are all still there.                       Without it a reader sees no comments, no count, and can't write one; a post's                       author without it isn't told of new ones. Share cards never carry a count.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-16 «Build parity»: sylvia's Carfold (Mafold Harness on her
+    // ChatGPT plan) drew an hourglass card in SVG where ChatGPT painted one —
+    // a Cloud agent on a Codex connection has `imagegen`, the Codex harness
+    // has Codex's own, this runtime had none. Read by the daemon as the bot.
+    FlagMeta {
+        key: "harnessImagegen",
+        default: false,
+        dev_default: false,
+        label: "Agents: Mafold Harness on a ChatGPT plan paints pictures",
+        description: "An agent running Mafold Harness on its owner's ChatGPT Codex plan gets \
+                      `imagegen`: a picture painted with gpt-image-2 on that same plan, kept in \
+                      its working folder and attached to the reply, as a Cloud agent on a Codex \
+                      connection already does. Owner's circle only. Off = no picture tool, as \
+                      before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
     },
 ];
 

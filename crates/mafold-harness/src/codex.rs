@@ -658,6 +658,90 @@ pub async fn read_usage_at(url: &str, auth: &CodexAuth) -> Result<Vec<CodexPool>
     Ok(pools)
 }
 
+// ───────────────────────────── pictures ─────────────────────────────
+
+/// The `imagegen` tool as the model sees it, wherever a Codex login answers:
+/// a Cloud agent on a Codex connection (mafold-api `codex_connection`) and
+/// Mafold Harness on its owner's computer (mafold-cli `codex_images`) offer
+/// the same words, so the two can't drift apart.
+pub fn imagegen_spec() -> crate::ToolSpec {
+    crate::ToolSpec {
+        name: "imagegen".into(),
+        description: "Generate an image (gpt-image-2) on the ChatGPT subscription this \
+                      turn is running on and attach it to your reply. Call it whenever the \
+                      user asks for a picture. The platform attaches the file itself — never \
+                      print base64 and never invent a link."
+            .into(),
+        parameters: json!({"type": "object", "properties": {
+            "prompt": {"type": "string", "description": "what to draw, complete and self-contained"},
+            "size": {"type": "string", "enum": ["1024x1024", "1536x1024", "1024x1536"]},
+            "quality": {"type": "string", "enum": ["low", "medium", "high"]}
+        }, "required": ["prompt"]}),
+        read_only: false,
+    }
+}
+
+/// One picture from the Codex images backend.
+pub struct CodexImage {
+    /// The PNG, base64 as the backend sent it.
+    pub b64: String,
+    /// What the backend reports, in a text turn's shape (`input_tokens`, …).
+    pub usage: Option<Value>,
+}
+
+/// A picture can take a while to draw; a reply waits for it, within reason.
+const IMAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Draw `params` (`prompt`, and `size` / `quality` when given) with
+/// `gpt-image-2` on `creds`' login — the same POST mafold-core's device
+/// driver sends for a Cloud agent (`codex::images`). A 401 renews the login
+/// once and asks again. `Err` says what went wrong, never the token.
+pub async fn generate_image(creds: &dyn CodexCredentials, params: &Value) -> Result<CodexImage, String> {
+    generate_image_at(codex::IMAGES_URL, creds, params).await
+}
+
+/// [`generate_image`] at `url` — a test's stand-in.
+pub async fn generate_image_at(url: &str, creds: &dyn CodexCredentials, params: &Value) -> Result<CodexImage, String> {
+    let prompt = params["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("imagegen needs a prompt")?;
+    let mut body = json!({ "prompt": prompt, "model": "gpt-image-2", "n": 1 });
+    for k in ["size", "quality"] {
+        if let Some(v) = params[k].as_str() {
+            body[k] = json!(v);
+        }
+    }
+    let http = reqwest::Client::new();
+    let mut auth = creds.current().await?;
+    let mut renewed = false;
+    let resp = loop {
+        let headers = codex::models_headers(&auth.access_token, &auth.account_id);
+        let resp = send_once_more(|| {
+            headers
+                .iter()
+                .fold(http.post(url), |r, (k, v)| r.header(k.as_str(), v.as_str()))
+                .header("content-type", "application/json")
+                .timeout(IMAGE_WAIT)
+                .json(&body)
+        })
+        .await
+        .map_err(|e| format!("codex images: {}", transport_error(e)))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !renewed {
+            renewed = true;
+            auth = creds.renew(&auth).await?;
+            continue;
+        }
+        break resp;
+    };
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("codex images: {}", transport_error(e)))?;
+    if !status.is_success() {
+        let snippet: String = text.chars().take(400).collect();
+        return Err(format!("codex images answered {}: {snippet}", status.as_u16()));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| "codex images: not JSON".to_string())?;
+    let b64 = v["data"][0]["b64_json"].as_str().filter(|b| !b.is_empty()).ok_or("codex images: the answer carried no picture")?;
+    Ok(CodexImage { b64: b64.to_string(), usage: v.get("usage").cloned() })
+}
+
 /// Runtime #4 — see the module docs. `Clone` for [`retrying`], like the others.
 #[derive(Clone)]
 pub struct CodexResponsesRuntime {
@@ -1459,6 +1543,32 @@ mod tests {
 
     fn status(code: &str, body: &str) -> String {
         format!("HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    /// A picture is drawn on the turn's own login, renewed once on a 401,
+    /// with gpt-image-2 and only the knobs the model gave; a refusal is said,
+    /// never the token.
+    #[tokio::test]
+    async fn a_picture_is_drawn_on_the_login_and_renewed_once() {
+        let ok = status("200 OK", r#"{"data":[{"b64_json":"iVBORw0"}],"usage":{"input_tokens":18,"output_tokens":229}}"#);
+        let (url, seen) = upstream(vec![status("401 Unauthorized", "{}"), ok]).await;
+        let logins = Logins::new(&["tok-old", "tok-new"]);
+        let got = generate_image_at(&url, logins.as_ref(), &json!({ "prompt": " an hourglass ", "size": "1024x1536", "style": "x" })).await.unwrap();
+        assert_eq!(got.b64, "iVBORw0");
+        assert_eq!(got.usage.unwrap()["output_tokens"], 229);
+        assert_eq!(*logins.renewed.lock().unwrap(), 1);
+        let reqs = seen.lock().unwrap().clone();
+        assert!(reqs[0].to_lowercase().contains("authorization: bearer tok-old"), "{}", reqs[0]);
+        let second = reqs[1].to_lowercase();
+        assert!(second.contains("authorization: bearer tok-new") && second.contains("chatgpt-account-id: acct-fake"), "{second}");
+        let body: Value = serde_json::from_str(reqs[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body, json!({ "prompt": "an hourglass", "model": "gpt-image-2", "n": 1, "size": "1024x1536" }));
+
+        let (url, _) = upstream(vec![status("429 Too Many Requests", r#"{"error":"slow down"}"#)]).await;
+        let err = generate_image_at(&url, Logins::new(&["tok-secret"]).as_ref(), &json!({ "prompt": "x" })).await.err().unwrap();
+        assert!(err.contains("429") && err.contains("slow down") && !err.contains("tok-secret"), "{err}");
+        let err = generate_image_at(&url, Logins::new(&["t"]).as_ref(), &json!({ "prompt": "  " })).await.err().unwrap();
+        assert_eq!(err, "imagegen needs a prompt");
     }
 
     const STEP: &[&str] = &[

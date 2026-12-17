@@ -15,6 +15,7 @@ pub mod claude_code;
 pub mod claude_fuel;
 pub mod codex;
 pub mod codex_fuel;
+pub mod codex_images;
 mod codex_stats;
 // Codex uses this transport for native control data, the live thread/turn path,
 // and reply-scoped server-request approvals.

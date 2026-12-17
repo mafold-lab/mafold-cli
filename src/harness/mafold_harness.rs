@@ -48,6 +48,7 @@ use tokio::sync::watch;
 
 use super::claude_fuel::{self, ClaudeEngine};
 use super::codex_fuel::{self, CodexFuel};
+use super::codex_images;
 use super::computer::{self, Computer};
 use super::server_tools;
 use super::{AgentEvent, CapsSource, CommandOutcome, Harness, HarnessProbe, ModelCap, Turn, TurnOutcome};
@@ -524,6 +525,13 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
             if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, copies.to_path_buf()).await {
                 plugins.push(Arc::new(server));
+            }
+            // …and on a Codex plan, pictures drawn on it, as a Cloud agent on
+            // a Codex connection draws them (flag `harnessImagegen`).
+            if let Engine::Codex(login, _) = &engine {
+                if crate::flags::enabled(codex_images::FLAG) {
+                    plugins.push(Arc::new(codex_images::CodexImages::new(login.clone(), client.clone(), draft.clone(), PathBuf::from(&workdir))));
+                }
             }
         }
     }
