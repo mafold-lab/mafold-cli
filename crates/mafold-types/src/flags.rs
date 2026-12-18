@@ -423,6 +423,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone, Daemon],
         server: NotRead,
     },
+    // The bubble's copy of a picture (`.docs/thumbnail-v1.md` §3.5, owner 12-18
+    // «应该有个压缩版»): beside the view, the sender also uploads a ≤1280 lossy
+    // copy that bubbles and grids load. Readers use one whenever a file has it,
+    // flag or not; this gates only who SENDS one.
+    FlagMeta {
+        key: "photoSmall",
+        default: false,
+        dev_default: false,
+        label: "Pictures: send a small copy for bubbles",
+        description: "Beside the view, a picture also goes up as a ≤1280 lossy copy (never under 720 \
+                      on its short side) that bubbles, grids and reply chips load; full screen still \
+                      loads the view. Off = bubbles load the view, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone, Daemon],
+        server: NotRead,
+    },
     // Inline media in replies (`.docs` design: 回复嵌图方案稿 v4): open_url lists
     // a page's pictures, `unfurlUrl` answers, and the media/cite cards are
     // offered to agents.
@@ -3064,6 +3081,45 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Daemon],
+        server: NotRead,
+    },
+    // ops 12-16 «优化一下new agent的流程», then on the demo: a modal like onboarding
+    // V2's that the ＋ menu grows into, «Make an agent» on the left with the
+    // username editable, the brain on the right, Create at the bottom left (the
+    // phone's at the very end).
+    FlagMeta {
+        key: "newAgentModal",
+        default: false,
+        dev_default: false,
+        label: "New Agent: one sheet, nothing made until Create",
+        description: "New Agent opens a sheet (the ＋ menu grows into it on a computer) with \
+                      the whole agent on one page: its face, name (optional) and username, a \
+                      preview of how it talks, and where its brain runs with the runtime, \
+                      sign-in and model below it. Your computer that already runs agents is \
+                      picked, else Mafold Cloud. Create makes it, brain and all, and opens its \
+                      chat. Off = New Agent makes @you:new-ai-with-nobrain and sets it up in its \
+                      chat (NoBrain).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // The phone's copy of a clip (owner 12-18 «应该有个压缩版… With video too»):
+    // a picked clip is re-encoded to 720 on its short side, ~2 Mbit/s, before it
+    // goes up, the way Telegram sends one. Needs the binary's encoder
+    // (MafoldMedia.shrinkVideo); an app without it sends as picked.
+    FlagMeta {
+        key: "videoSmall",
+        default: false,
+        dev_default: false,
+        label: "Clips: send a 720p copy",
+        description: "On the phone, a clip of 2 MB or more goes up re-encoded to 720 on its short \
+                      side (~2 Mbit/s) — a 9 s 4K clip goes from 42 MB to about 1.5 MB — and \
+                      \"Original\" sends it as picked. Needs app 1.1.29 or later. Off = clips go \
+                      up as picked, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Phone],
         server: NotRead,
     },
 ];

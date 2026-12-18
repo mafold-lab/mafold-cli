@@ -1627,7 +1627,10 @@ retry {attempt}/{} in {delay:?}…",
                     (d.view, retype(&name, d.view_mime), d.view_mime)
                 };
                 let orig = d.orig.map(|b| (b, upload_name.clone(), mime));
-                self.upload_media_parts(view, &view_name, view_mime, d.strip, orig).await?
+                // The bubble's copy rides only behind its own flag (photoSmall)
+                // until it has been seen on every reader.
+                let small = d.small.filter(|_| crate::flags::enabled("photoSmall"));
+                self.upload_media_parts(view, &view_name, view_mime, d.strip, small, orig).await?
             }
             None => self.upload_media(bytes, &upload_name, mime).await?,
         };
@@ -1877,18 +1880,20 @@ retry {attempt}/{} in {delay:?}…",
     /// (`{id, unique_id, mime, size_bytes, filename?, w?, h?}`) — NOT the
     /// `{ok,result}` envelope. The `id` is the handle everything else uses.
     pub async fn upload_media(&self, bytes: Vec<u8>, filename: &str, mime: &str) -> Result<Value> {
-        self.upload_media_parts(bytes, filename, mime, None, None).await
+        self.upload_media_parts(bytes, filename, mime, None, None, None).await
     }
 
     /// [`Self::upload_media`] with the parts that may ride beside a picture
-    /// (`.docs/thumbnail-v1.md`): its inline `strip` (a small JPEG), and `orig`
-    /// — the untouched original (bytes, name, mime) the uploaded view replaces.
+    /// (`.docs/thumbnail-v1.md`): its inline `strip` (a small JPEG), `small` —
+    /// the bubble's ≤1280 JPEG copy (§3.5) — and `orig`, the untouched
+    /// original (bytes, name, mime) the uploaded view replaces.
     pub async fn upload_media_parts(
         &self,
         bytes: Vec<u8>,
         filename: &str,
         mime: &str,
         strip: Option<Vec<u8>>,
+        small: Option<Vec<u8>>,
         orig: Option<(Vec<u8>, String, &str)>,
     ) -> Result<Value> {
         let mut form = reqwest::multipart::Form::new().part(
@@ -1899,6 +1904,9 @@ retry {attempt}/{} in {delay:?}…",
         );
         if let Some(s) = strip {
             form = form.part("strip", reqwest::multipart::Part::bytes(s).file_name("strip.jpg").mime_str("image/jpeg")?);
+        }
+        if let Some(s) = small {
+            form = form.part("small", reqwest::multipart::Part::bytes(s).file_name("small.jpg").mime_str("image/jpeg")?);
         }
         if let Some((b, name, m)) = orig {
             form = form.part("orig", reqwest::multipart::Part::bytes(b).file_name(name).mime_str(m)?);

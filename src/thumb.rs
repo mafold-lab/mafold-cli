@@ -7,7 +7,8 @@
 //! For each picture: the VIEW (fitted into 2560×2560, shrink only — what
 //! everyone is shown and what models read; a picture the box would leave under
 //! 1080px on its short side, a long screenshot, goes as it is), a 40px inline
-//! STRIP, and the original only when asked for (`mafold attach --original`).
+//! STRIP, a SMALL copy for bubbles (≤1280, never under 720 on its short side,
+//! lossy — §3.5), and the original only when asked for (`mafold attach --original`).
 //! Screenshots stay lossless (WebP lossless); photos are JPEG q85 — the `image`
 //! crate encodes WebP losslessly only, and JPEG is the fallback the rule names.
 //! Anything that can't be decoded here (HEIC) goes up as it is, exactly as before.
@@ -22,6 +23,10 @@ pub const STRIP_QUALITY: f64 = 0.6;
 pub const PHOTO_QUALITY: f64 = 0.85;
 pub const SMALL_ENOUGH_BYTES: u64 = 1_000_000;
 pub const MIN_VIEW_SHORT_EDGE: u32 = 1080;
+pub const SMALL_EDGE: u32 = 1280;
+pub const SMALL_MIN_SHORT_EDGE: u32 = 720;
+pub const SMALL_QUALITY: f64 = 0.8;
+pub const SMALL_WORTH_BYTES: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +54,7 @@ pub struct UploadPlan {
     pub view: ViewPlan,
     pub strip: Size,
     pub offers_original: bool,
+    pub small: Option<Size>,
 }
 
 fn base_mime(mime: &str) -> String {
@@ -85,6 +91,20 @@ pub fn fit(w: u32, h: u32, edge: u32) -> Size {
     }
 }
 
+/// `smallSize` in client-shared/thumbPlan.ts: fitted into SMALL_EDGE, widened
+/// back to SMALL_MIN_SHORT_EDGE if the box took it below, `None` when that
+/// would run past the view's own box (a panorama, a long scroll).
+pub fn small_size(w: u32, h: u32) -> Option<Size> {
+    let boxed = fit(w, h, SMALL_EDGE);
+    let floor = SMALL_MIN_SHORT_EDGE.min(w).min(h);
+    if boxed.w.min(boxed.h) >= floor {
+        return Some(boxed);
+    }
+    let k = floor as f64 / w.min(h) as f64;
+    let out = Size { w: ((w as f64 * k).round() as u32).max(1), h: ((h as f64 * k).round() as u32).max(1) };
+    (out.w.max(out.h) <= VIEW_EDGE).then_some(out)
+}
+
 /// `planUpload` in client-shared/thumbPlan.ts.
 pub fn plan_upload(w: u32, h: u32, mime: &str, bytes: u64) -> Option<UploadPlan> {
     if !derivable(mime) || w == 0 || h == 0 {
@@ -93,20 +113,34 @@ pub fn plan_upload(w: u32, h: u32, mime: &str, bytes: u64) -> Option<UploadPlan>
     let strip = fit(w, h, STRIP_EDGE);
     let encoding = encoding_for(mime);
     let fits = w.max(h) <= VIEW_EDGE;
+    // A picture that goes as is needs a small copy only when it is heavy.
+    let as_is = || UploadPlan {
+        view: ViewPlan::Reuse,
+        strip,
+        offers_original: false,
+        small: if bytes > SMALL_WORTH_BYTES { small_size(w, h) } else { None },
+    };
     if fits && (bytes <= SMALL_ENOUGH_BYTES || encoding == Encoding::Lossy) {
-        return Some(UploadPlan { view: ViewPlan::Reuse, strip, offers_original: false });
+        return Some(as_is());
     }
     let size = fit(w, h, VIEW_EDGE);
     // Rule 3: past the box, but the box would leave it too narrow to read.
     if !fits && size.w.min(size.h) < MIN_VIEW_SHORT_EDGE {
-        return Some(UploadPlan { view: ViewPlan::Reuse, strip, offers_original: false });
+        return Some(as_is());
     }
     let quality = if encoding == Encoding::Lossless { 1.0 } else { PHOTO_QUALITY };
     Some(UploadPlan {
         view: ViewPlan::Encode { w: size.w, h: size.h, encoding, quality },
         strip,
         offers_original: !fits || encoding == Encoding::Lossy,
+        small: small_size(size.w, size.h),
     })
+}
+
+/// `keepSmall`: keep the small copy only if it is at most half of what the
+/// bubble would otherwise load.
+pub fn keep_small(plan: &UploadPlan, small_bytes: u64, shown_bytes: u64) -> bool {
+    plan.small.is_some() && small_bytes > 0 && small_bytes * 2 <= shown_bytes
 }
 
 /// One upload's parts: `view` is what everyone is shown.
@@ -114,6 +148,8 @@ pub struct Derived {
     pub view: Vec<u8>,
     pub view_mime: &'static str,
     pub strip: Option<Vec<u8>>,
+    /// The bubble's copy (JPEG), when it came out at most half the view.
+    pub small: Option<Vec<u8>>,
     /// The original, when asked for and the view replaces it.
     pub orig: Option<Vec<u8>>,
 }
@@ -136,9 +172,12 @@ pub fn derive(bytes: &[u8], mime: &str, original: bool) -> Option<Derived> {
     let (w0, h0) = (img.width(), img.height());
     let plan = plan_upload(w0, h0, mime, bytes.len() as u64)?;
     let strip = encode_jpeg(&img.thumbnail(plan.strip.w, plan.strip.h), STRIP_QUALITY);
-    let as_is = |strip| Some(Derived { view: bytes.to_vec(), view_mime: "", strip, orig: None });
+    // JPEG, not WebP: the `image` crate encodes WebP losslessly only.
+    let small = plan.small.and_then(|s| encode_jpeg(&img.resize_exact(s.w, s.h, image::imageops::FilterType::Triangle), SMALL_QUALITY));
+    let small_for = |small: Option<Vec<u8>>, shown: usize| small.filter(|b| keep_small(&plan, b.len() as u64, shown as u64));
+    let as_is = |strip, small| Some(Derived { view: bytes.to_vec(), view_mime: "", strip, small: small_for(small, bytes.len()), orig: None });
     let ViewPlan::Encode { w, h, encoding, quality } = plan.view else {
-        return as_is(strip);
+        return as_is(strip, small);
     };
     let scaled = if (w, h) == (w0, h0) { img } else { img.resize_exact(w, h, image::imageops::FilterType::Lanczos3) };
     let (view, view_mime) = match encoding {
@@ -146,9 +185,10 @@ pub fn derive(bytes: &[u8], mime: &str, original: bool) -> Option<Derived> {
         Encoding::Lossy => (encode_jpeg(&scaled, quality)?, "image/jpeg"),
     };
     if !keep_encoded_view(&plan, view.len() as u64, bytes.len() as u64) {
-        return as_is(strip);
+        return as_is(strip, small);
     }
-    Some(Derived { view, view_mime, strip, orig: (original && plan.offers_original).then(|| bytes.to_vec()) })
+    let small = small_for(small, view.len());
+    Some(Derived { view, view_mime, strip, small, orig: (original && plan.offers_original).then(|| bytes.to_vec()) })
 }
 
 /// Decode with the EXIF orientation applied, so w×h are as displayed.

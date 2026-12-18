@@ -12560,18 +12560,30 @@ pub async fn current_draft(env_id: String) -> anyhow::Result<String> {
 /// working card at the bottom and then «vanished» up the timeline — so the
 /// draft at the bottom is finished with the fold instead and `into` is
 /// withdrawn: cut to its cards, then `withdrawCard`, which leaves no «deleted»
-/// line. Some(the message the reply now is); None, and nothing touched, when
-/// `into` can't be read as ours or won't take the edit: the draft is then
-/// finished as it is.
+/// line. A draft holding files (`mafold attach` in the update turn) is never
+/// discarded — the files would go with it (ops 12-16 「movedraft会导致图片丢失」):
+/// the fold always comes down into it, and when `into` can't move either, the
+/// draft is finished as it is beside it. Some(the message the reply now is);
+/// None, and nothing touched, when `into` can't be read as ours or won't take
+/// the edit: the draft is then finished as it is.
 async fn fold_into_reply(client: &Client, at: Dest<'_>, me: &str, into: &str, draft: &str, content: &str) -> Option<String> {
     let older_msg = message_by_id(client, at, into, 50).await?;
     let older = own_content(&older_msg, into, me)?;
     let merged = mafold_transcript::merge::fold_reply(&older, content);
-    if bump_wanted(client, at, &older_msg, into, draft).await {
+    let keep = message_by_id(client, at, draft, 50).await.is_some_and(|m| hangs_on(&m, "attachments"));
+    if keep && held_in_place(&older_msg) {
+        println!("· {draft} holds files and {into} can't move — finished beside it, not folded");
+        return None;
+    }
+    if keep || bump_wanted(client, at, &older_msg, into, draft).await {
         match client.finish_draft(draft, &merged, None, None).await {
             Ok(_) => {
                 withdraw_folded(client, into, &older).await;
                 return Some(draft.to_string());
+            }
+            Err(e) if keep => {
+                eprintln!("could not finish {draft} with the fold of {into}: {e:#} — it holds files, so not folding");
+                return None;
             }
             Err(e) => eprintln!("could not finish {draft} with the fold of {into}: {e:#} — folding in place"),
         }
@@ -12603,13 +12615,7 @@ fn own_content(msg: &serde_json::Value, message_id: &str, me: &str) -> Option<St
 /// nothing hangs on `into` that moving it would lose — files, a thread,
 /// reactions, card state, a reply quoting it. Unreadable surface ⇒ stay put.
 async fn bump_wanted(client: &Client, at: Dest<'_>, older: &serde_json::Value, into: &str, draft: &str) -> bool {
-    let hangs = |k: &str| older.get(k).is_some_and(|v| match v {
-        serde_json::Value::Null => false,
-        serde_json::Value::Array(a) => !a.is_empty(),
-        serde_json::Value::Object(o) => !o.is_empty(),
-        _ => true,
-    });
-    if ["attachments", "thread_summary", "reactions", "sidecar"].into_iter().any(hangs) {
+    if held_in_place(older) {
         return false;
     }
     let Some(page) = surface_page(client, at, 30).await else { return false };
@@ -12621,6 +12627,22 @@ async fn bump_wanted(client: &Client, at: Dest<'_>, older: &serde_json::Value, i
     };
     let under: Vec<_> = items[pos + 1..].iter().filter(|m| id(m).as_deref() != Some(draft)).collect();
     !under.is_empty() && !under.iter().any(|m| m.get("reply_to_id").and_then(|v| v.as_str()) == Some(into))
+}
+
+/// Whether `msg` carries `k` (files, a thread, reactions, card state): a
+/// field that is there and not empty.
+fn hangs_on(msg: &serde_json::Value, k: &str) -> bool {
+    msg.get(k).is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+        _ => true,
+    })
+}
+
+/// Something hangs on `msg` that withdrawing it would lose (`bump_wanted`).
+fn held_in_place(msg: &serde_json::Value) -> bool {
+    ["attachments", "thread_summary", "reactions", "sidecar"].into_iter().any(|k| hangs_on(msg, k))
 }
 
 /// `into`, whose words and work log went down into the fold, off everyone's
@@ -21034,6 +21056,8 @@ mod bgtask_watch_tests {
         reply_cost: Option<Value>,
         /// What `getChatHistory` answers as its items, oldest first; `{}` when unset.
         history: Option<Vec<Value>>,
+        /// Files on a message, by id: what `getMessage` answers as its `attachments`.
+        files: HashMap<String, Value>,
     }
 
     impl Api {
@@ -21104,6 +21128,7 @@ mod bgtask_watch_tests {
                             "getMessage" => match req["message_id"].as_str().and_then(|id| api.messages.get(id).map(|c| (id, c))) {
                                 Some((id, c)) => serde_json::json!({
                                     "id": id, "content": c, "sender": { "username": BOT, "kind": "bot" },
+                                    "attachments": api.files.get(id).cloned().unwrap_or(Value::Null),
                                 }),
                                 None => serde_json::json!({}),
                             },
@@ -21937,6 +21962,44 @@ mod bgtask_watch_tests {
         }
         assert_eq!(fold_into_reply(&client, at, BOT, "r-2", "d-2", newer).await.as_deref(), Some("r-2"));
         assert!(!api.lock().unwrap().calls.iter().any(|(m, b)| m == "withdrawCard" && b["message_id"] == "r-2"));
+    }
+
+    /// ops 12-16 「movedraft会导致图片丢失」: a picture the update turn attached
+    /// sits on its own bubble, so discarding that bubble lost it. A draft with
+    /// files is kept: the fold comes down into it even with nothing posted
+    /// under the reply — and when the reply can't move either (its own files),
+    /// the draft is finished on its own beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_bubble_holding_files_is_never_discarded() {
+        let (base, api) = fake_api().await;
+        let client = Client::new(base, "test".into());
+        let older = "{% mafold/run summary=\"Ran 3 shell commands\" %}\n{% mafold/bash cmd=\"a\" /%}\n{% /mafold/run %}\n\nSim run going.";
+        let newer = "{% mafold/run summary=\"Ran 1 shell command\" %}\n{% mafold/bash cmd=\"b\" /%}\n{% /mafold/run %}\n\nSim run done, sheet attached.";
+        let at = Dest::chat("c-1");
+        let shot = serde_json::json!([{ "id": "f-1", "kind": "photo" }]);
+        {
+            let mut a = api.lock().unwrap();
+            for id in ["r-1", "r-2"] {
+                a.messages.insert(id.into(), older.into());
+            }
+            for id in ["d-1", "d-2"] {
+                a.messages.insert(id.into(), String::new());
+                a.files.insert(id.into(), shot.clone());
+            }
+            a.history = Some(vec![serde_json::json!({ "id": "r-1" }), serde_json::json!({ "id": "d-1" })]);
+        }
+        assert_eq!(fold_into_reply(&client, at, BOT, "r-1", "d-1", newer).await.as_deref(), Some("d-1"));
+        let (msgs, calls) = { let a = api.lock().unwrap(); (a.messages.clone(), a.calls.clone()) };
+        assert!(msgs["d-1"].ends_with("Sim run done, sheet attached."), "{}", msgs["d-1"]);
+        assert!(!calls.iter().any(|(m, _)| m == "discardDraft"));
+        assert!(calls.iter().any(|(m, b)| m == "withdrawCard" && b["message_id"] == "r-1"));
+
+        // The reply has files of its own: neither goes, the fold doesn't happen.
+        api.lock().unwrap().files.insert("r-2".into(), shot.clone());
+        assert!(fold_into_reply(&client, at, BOT, "r-2", "d-2", newer).await.is_none());
+        let (msgs, calls) = { let a = api.lock().unwrap(); (a.messages.clone(), a.calls.clone()) };
+        assert_eq!(msgs["r-2"], older);
+        assert!(!calls.iter().any(|(m, b)| ["discardDraft", "withdrawCard"].contains(&m.as_str()) && (b["message_id"] == "d-2" || b["message_id"] == "r-2")));
     }
 
     /// At work past `QUIET_WORK` (1.5s in a test): the bubble shows what it is

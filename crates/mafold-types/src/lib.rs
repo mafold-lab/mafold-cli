@@ -144,6 +144,11 @@ pub struct FileRef {
     /// One level: a cover's own `cover` is always `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<Box<FileRef>>,
+    /// The same picture small enough for a bubble: ≤1280 on its long edge,
+    /// lossy. Bubbles and grids load it, full screen loads the file itself.
+    /// `None` = show the file as it is. One level deep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small: Option<Box<FileRef>>,
 }
 
 impl FileRef {
@@ -162,7 +167,7 @@ impl FileRef {
             local: false,
             strip: None,
             orig: None,
-            cover: None,
+            cover: None, small: None,
         }
     }
 }
