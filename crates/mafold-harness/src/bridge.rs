@@ -49,6 +49,15 @@ use tokio::sync::mpsc;
 use crate::kernel::{assistant_value, draw_thought, Turn};
 use crate::runtime::{unrunnable_call, ChatEvent, ToolCall};
 
+/// The `@mafold/harness` SDK a host writes out for a TypeScript loop. Read
+/// here, relative to this crate, so they travel wherever the crate is
+/// vendored — the public cli mirror carries `crates/mafold-harness/` but
+/// nothing at the monorepo's root (cli@0.9.205's public build died on a
+/// `../../../mafold-harness/ts` path from mafold-cli).
+pub const SDK_INDEX: &str = include_str!("../ts/src/index.mjs");
+pub const SDK_TYPES: &str = include_str!("../ts/src/index.d.ts");
+pub const SDK_HOOKS: &str = include_str!("../ts/src/hooks.mjs");
+
 /// The wire's version, in `turn.start`. A loop that needs more says so.
 pub const PROTOCOL: u32 = 1;
 

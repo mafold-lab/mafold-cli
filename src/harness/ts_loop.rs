@@ -52,9 +52,7 @@ pub const FLAG: &str = "tsHarness";
 /// The names a loop goes by in the working folder, first found wins.
 pub const ENTRIES: &[&str] = &["mafold.harness.ts", "mafold.harness.mts", "mafold.harness.js", "mafold.harness.mjs"];
 
-const SDK_INDEX: &str = include_str!("../../../mafold-harness/ts/src/index.mjs");
-const SDK_TYPES: &str = include_str!("../../../mafold-harness/ts/src/index.d.ts");
-const SDK_HOOKS: &str = include_str!("../../../mafold-harness/ts/src/hooks.mjs");
+use mafold_harness::bridge::{SDK_HOOKS, SDK_INDEX, SDK_TYPES};
 
 /// What a turn answers when Node isn't here to run its loop.
 pub const NO_NODE: &str = "This agent's loop is TypeScript (mafold.harness.ts), and Node.js 22.18 or newer isn't installed on its computer, so nothing ran.";
