@@ -67,7 +67,16 @@ export default harness({
 - A package name is looked for in the agent's folder (`node_modules`, as `npm i` puts it). If it isn't there, the daemon fetches it into `~/.mafold/harness-ts/plugins/<agent>` with `npm install --ignore-scripts`, so nothing in it runs until your file loads it.
 - Its default export is a plugin, or `(options) => plugin` for the `[name, options]` form.
 - A package that names `@mafold/harness` in `peerDependencies` must accept this SDK's `VERSION`; one that doesn't load is skipped, and the reply says why.
-- Every plugin the file loads is listed in the agent's `mafold.toml` as `[run] plugins`, with where it came from. Web ▸ the agent's Settings ▸ Plugins switches each one on or off (so does editing that line). An off plugin isn't set up from the next reply on. A plugin's `about` is the line shown under its name.
+- Every plugin the file loads is listed in the agent's `mafold.toml` as `[run] plugins`, with where it came from. That line is where plugins are managed (ops 12-19 «plugin 等等的管理 第一性是通过cli或配置文件来修改»): edit it, or use `mafold plugins` on the agent's computer:
+
+  ```sh
+  mafold plugins                       # what is listed, on or off, and where each came from
+  mafold plugins add mafold-plugin-x@^1  # loaded from the next reply on, beside the file's own
+  mafold plugins off <id>              # not set up from the next reply on; `on` turns it back
+  mafold plugins remove <id>           # one `add` put there (a file's own plugin is switched off instead)
+  ```
+
+  `--agent <handle>` picks the agent when this login isn't it. A plugin's `about` is the line shown under its name.
 
 ## Past one turn
 

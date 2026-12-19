@@ -55,6 +55,7 @@ mod pair;
 mod pending;
 mod permission_mcp;
 mod platform;
+mod plugincmd;
 mod runtime_login;
 mod sandbox;
 mod browser;
@@ -555,6 +556,16 @@ enum Cmd {
     Flags {
         #[command(subcommand)]
         cmd: Option<flagcmd::FlagsCmd>,
+    },
+    /// The plugins of an agent's TypeScript loop (`mafold.harness.ts`), kept
+    /// as `[run] plugins` in its mafold.toml on this computer: list / add
+    /// <npm package> / remove / on / off. Takes effect from its next reply.
+    Plugins {
+        /// Whose: an agent's handle (`ada:lily`). Default: this login's own.
+        #[arg(long, global = true)]
+        agent: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<plugincmd::PluginsCmd>,
     },
     /// Token wallet: balances / transfer / convert / rates / history / grants.
     Wallet {
@@ -1346,6 +1357,13 @@ async fn main() -> Result<()> {
         }
         Cmd::Wallet { cmd } => wallet::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Mail { cmd } => mail::run(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Plugins { agent, cmd } => {
+            let me = match (&agent, &token) {
+                (None, Ok(t)) => Client::new(cli.base, t.clone()).me().await.ok().and_then(|m| m["username"].as_str().map(str::to_string)),
+                _ => None,
+            };
+            plugincmd::run(cmd.unwrap_or(plugincmd::PluginsCmd::List), &plugincmd::agent_dir_or_hint(agent, me)?)?
+        }
         Cmd::Flags { cmd } => flagcmd::run(cmd.unwrap_or(flagcmd::FlagsCmd::List), &Client::new(cli.base, token?)).await?,
         #[cfg(debug_assertions)]
         Cmd::DevWalletTurn { draft, workdir, prompt, model, stop_after_ms, bot, chat } => {

@@ -24,8 +24,8 @@
 // name in `plugins` is found in the agent's folder, else fetched by the
 // daemon into its own folder for this agent (`npm install --ignore-scripts`),
 // checked against this SDK's version, and switched on or off by the agent's
-// settings (`[run] plugins` in mafold.toml — web ▸ the agent's Settings ▸
-// Plugins).
+// settings (`[run] plugins` in mafold.toml — the file itself, or `mafold
+// plugins`, which may also add an npm plugin this file doesn't name).
 //
 // Plain JavaScript with types beside it (index.d.ts): the CLI carries this
 // file inside itself and hands it to `import "@mafold/harness"`, so the SDK
@@ -696,9 +696,23 @@ export function harness(config = {}) {
           rows.push({ failed: nameOf(entry) });
         }
       }
+      // Added in the agent's settings (`mafold plugins add`): loaded beside
+      // this file's own, unless the file already names the package.
+      const named = new Set(plugins.map((e) => (typeof e === "object" && !Array.isArray(e) ? null : splitSpec(nameOf(e))[0])));
+      for (const spec of ctx.turn.plugins_added ?? []) {
+        if (named.has(splitSpec(spec)[0])) continue;
+        try {
+          rows.push({ ...(await loadPlugin(spec, ctx)), npm: spec });
+        } catch (e) {
+          ctx.notice(`Plugin ${spec} didn't load: ${e?.message ?? e}`);
+          rows.push({ failed: spec });
+        }
+      }
       const on = await switchedOn(
         ctx,
-        rows.map((r) => (r.failed ? { id: r.failed, failed: true } : { id: r.plugin.id, from: r.from, about: r.plugin.about ?? r.about })),
+        rows.map((r) =>
+          r.failed ? { id: r.failed, failed: true } : { id: r.plugin.id, from: r.from, about: r.plugin.about ?? r.about, npm: r.npm },
+        ),
       );
       for (const r of rows) if (r.plugin && on[r.plugin.id] !== false) await r.plugin.setup(built.api);
       if (!(await admitted(ctx))) return send({ id, result: { messages: ctx.messages, declined: true } });

@@ -37,6 +37,8 @@ export interface TurnFacts {
   history_from?: number;
   /** Where the daemon keeps the npm plugins it fetched for this agent. */
   plugins_dir?: string;
+  /** npm plugins the agent's settings add and keep on (`mafold plugins add`), loaded beside this file's own. */
+  plugins_added?: string[];
 }
 
 export interface StepRequest {

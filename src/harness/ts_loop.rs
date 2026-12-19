@@ -273,7 +273,7 @@ fn file_name(agent: &str) -> String {
 
 /// An npm package by name, maybe with a version or range: never a path, a
 /// URL or a git remote — those are the file's own `import`s to make.
-fn npm_spec_ok(spec: &str) -> bool {
+pub(crate) fn npm_spec_ok(spec: &str) -> bool {
     let (name, version) = match spec[1.min(spec.len())..].find('@') {
         Some(at) => (&spec[..at + 1], Some(&spec[at + 2..])),
         None => (spec, None),
@@ -312,15 +312,13 @@ fn plugins_report(agent: &str, rows: &Value) -> Result<Value, String> {
 }
 
 /// `text` with `[run] plugins` brought up to `rows` (None: already says
-/// so), and each plugin's on/off.
+/// so), and each plugin's on/off. A plugin added in the settings (`npm =`,
+/// `mafold plugins add`) stays listed whether or not it loaded this turn.
 fn plugins_merge(text: &str, rows: &Value) -> Result<(Option<String>, serde_json::Map<String, Value>), String> {
-    let doc: toml::Value = text.parse().map_err(|e| format!("{}: {e}", crate::settings::TOML))?;
-    let had = doc.get("run").and_then(|r| r.get(PLUGINS_KEY)).and_then(toml::Value::as_table).cloned().unwrap_or_default();
-    let on_of = |id: &str| match had.get(id) {
-        Some(toml::Value::Boolean(b)) => *b,
-        Some(toml::Value::Table(t)) => t.get("on").and_then(toml::Value::as_bool).unwrap_or(true),
-        _ => true,
-    };
+    let had = plugins_table(text)?;
+    let on_of = |id: &str| plugin_on(had.get(id));
+    let added: Vec<(&String, &str)> = had.iter().filter_map(|(k, v)| Some((k, v.get("npm")?.as_str()?))).collect();
+    let mut taken = std::collections::BTreeSet::new();
     let mut on = serde_json::Map::new();
     let mut next = toml::value::Table::new();
     for r in rows.as_array().into_iter().flatten() {
@@ -332,24 +330,66 @@ fn plugins_merge(text: &str, rows: &Value) -> Result<(Option<String>, serde_json
             }
             continue;
         }
+        // Loaded because the settings name it: listed under its own id from
+        // now on, switched as it was added.
+        let npm = r["npm"].as_str().filter(|s| !s.trim().is_empty());
+        let from_settings = npm.and_then(|spec| added.iter().find(|(_, s)| *s == spec)).map(|(k, _)| k.as_str());
+        let is_on = if had.contains_key(id) { on_of(id) } else { from_settings.map_or(true, on_of) };
+        taken.extend(from_settings);
         let mut t = toml::value::Table::new();
-        t.insert("on".into(), toml::Value::Boolean(on_of(id)));
+        t.insert("on".into(), toml::Value::Boolean(is_on));
+        if let Some(spec) = npm {
+            t.insert("npm".into(), toml::Value::String(spec.to_string()));
+        }
         for k in ["from", "about"] {
             if let Some(v) = r[k].as_str().map(|v| v.chars().take(140).collect::<String>()).filter(|v| !v.trim().is_empty()) {
                 t.insert(k.into(), toml::Value::String(v));
             }
         }
-        on.insert(id.to_string(), Value::Bool(on_of(id)));
+        on.insert(id.to_string(), Value::Bool(is_on));
         next.insert(id.to_string(), toml::Value::Table(t));
+    }
+    for (k, _) in added {
+        if !taken.contains(k.as_str()) && !next.contains_key(k) {
+            next.insert(k.clone(), had[k].clone());
+        }
     }
     if next == had {
         return Ok((None, on));
     }
-    let line = if next.is_empty() { None } else { Some(format!("{PLUGINS_KEY} = {}", inline(&toml::Value::Table(next)))) };
+    Ok((Some(with_plugins(text, &next)?), on))
+}
+
+/// `[run] plugins` in a `mafold.toml`, as a table (empty: none).
+pub(crate) fn plugins_table(text: &str) -> Result<toml::value::Table, String> {
+    let doc: toml::Value = text.parse().map_err(|e| format!("{}: {e}", crate::settings::TOML))?;
+    Ok(doc.get("run").and_then(|r| r.get(PLUGINS_KEY)).and_then(toml::Value::as_table).cloned().unwrap_or_default())
+}
+
+/// A row of `[run] plugins` on or off: `x = false`, `x = { on = false }`; anything else is on.
+pub(crate) fn plugin_on(row: Option<&toml::Value>) -> bool {
+    match row {
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(toml::Value::Table(t)) => t.get("on").and_then(toml::Value::as_bool).unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// `text` with `[run] plugins` set to `table` (empty: the line gone), the
+/// rest of the file as it was — never a file the server couldn't read.
+pub(crate) fn with_plugins(text: &str, table: &toml::value::Table) -> Result<String, String> {
+    let line = if table.is_empty() { None } else { Some(format!("{PLUGINS_KEY} = {}", inline(&toml::Value::Table(table.clone())))) };
     let out = with_run_line(text, PLUGINS_KEY, line.as_deref());
-    // Never write a file the server couldn't read.
     out.parse::<toml::Value>().map_err(|e| format!("couldn't list the plugins in {} ({e})", crate::settings::TOML))?;
-    Ok((Some(out), on))
+    Ok(out)
+}
+
+/// The npm plugins the settings add (`npm =`) and keep on: the loop loads
+/// them beside its file's own (facts `plugins_added`).
+fn plugins_added(agent: &str) -> Vec<String> {
+    let Ok((_, path)) = settings_file(agent, None) else { return vec![] };
+    let Ok(table) = plugins_table(&std::fs::read_to_string(path).unwrap_or_default()) else { return vec![] };
+    table.values().filter(|v| plugin_on(Some(v))).filter_map(|v| Some(v.get("npm")?.as_str()?.to_string())).collect()
 }
 
 /// A value on one line, tables inline — the way the server writes a `[run]`
@@ -414,7 +454,7 @@ fn with_run_line(text: &str, key: &str, line: Option<&str>) -> String {
 
 /// `mafold.toml` or `prompt.md` in the agent's settings, as this computer
 /// keeps them (`crate::settings`). Written here, it goes up when the turn ends.
-fn settings_file(agent: &str, file: Option<&str>) -> Result<(String, PathBuf), String> {
+pub(crate) fn settings_file(agent: &str, file: Option<&str>) -> Result<(String, PathBuf), String> {
     let file = file.unwrap_or(crate::settings::TOML);
     if file != crate::settings::TOML && file != crate::settings::PROMPT {
         return Err(format!("the settings files are {} and {}", crate::settings::TOML, crate::settings::PROMPT));
@@ -662,6 +702,7 @@ pub async fn drive(
         }
     };
     facts["plugins_dir"] = json!(plugins_dir(&host.agent));
+    facts["plugins_added"] = json!(plugins_added(&host.agent));
     let host = Arc::new(host);
     let _serving = proc.serve(p.pid);
     *p.host.lock().unwrap() = Some(host.clone());
@@ -772,6 +813,26 @@ mod tests {
         // Nothing loaded any more: the line goes.
         let (gone, _) = plugins_merge(&next, &json!([])).unwrap();
         assert!(!gone.unwrap().contains("plugins ="));
+    }
+
+    #[test]
+    fn a_plugin_added_in_the_settings_stays_listed_and_moves_to_its_id_once_loaded() {
+        let file = "[run]\nplugins = { mafold-plugin-memory = { on = false, npm = \"mafold-plugin-memory@^1\" } }\n";
+        // Off, so the loop didn't load it: kept as it was.
+        let (same, on) = plugins_merge(file, &json!([])).unwrap();
+        assert!(same.is_none() && on.is_empty());
+        // Loaded (on again by hand): listed by its id, switched as it was added.
+        let file = file.replace("on = false", "on = true");
+        let rows = json!([{ "id": "memory", "from": "mafold-plugin-memory@1.2.0", "npm": "mafold-plugin-memory@^1" }]);
+        let (next, on) = plugins_merge(&file, &rows).unwrap();
+        let next = next.unwrap();
+        let t = plugins_table(&next).unwrap();
+        assert_eq!(t.keys().collect::<Vec<_>>(), vec!["memory"]);
+        assert_eq!(t["memory"]["npm"].as_str(), Some("mafold-plugin-memory@^1"));
+        assert_eq!(on["memory"], json!(true));
+        // Failed to load this turn: still listed.
+        let (kept, _) = plugins_merge(&next, &json!([{ "id": "mafold-plugin-memory@^1", "failed": true }])).unwrap();
+        assert!(kept.is_none());
     }
 
     #[test]

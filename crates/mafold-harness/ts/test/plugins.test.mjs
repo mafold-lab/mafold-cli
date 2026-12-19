@@ -137,6 +137,39 @@ export default harness({ plugins: ["mafold-plugin-near", ["mafold-plugin-opts", 
   assert.equal(report[3].failed, true);
 });
 
+test("plugins the settings add (`mafold plugins add`) load beside the file's own, unless the file names the package", async () => {
+  const dir = folder(
+    {
+      "mafold-plugin-near": { pkg: { version: "1.0.0" }, code: plugin("near", "NEAR") },
+      "mafold-plugin-added": { pkg: { version: "2.1.0", description: "Added by hand" }, code: plugin("added", "ADDED") },
+    },
+    `import { harness } from "@mafold/harness"
+export default harness({ plugins: ["mafold-plugin-near"] })`,
+  );
+  const { answer: a, seen } = await host(join(dir, "mafold.harness.ts"), (m) => {
+    if (m.method === "steer.take") return { result: { messages: [] } };
+    if (m.method === "steer.waiting") return { result: { waiting: false } };
+    if (m.method === "plugins.install") return { error: { code: -32000, message: "no such package" } };
+    if (m.method === "plugins.report") return { result: { on: {} } };
+    if (m.method === "model.step") {
+      const system = m.params.messages[0].content;
+      assert.match(system, /NEAR/);
+      assert.match(system, /ADDED/);
+      return answer("ok");
+    }
+    return undefined;
+  }, { cwd: dir, turn: { plugins_added: ["mafold-plugin-added@^2", "mafold-plugin-near@^1", "mafold-plugin-gone"] } });
+  assert.equal(a.error, undefined, a.error);
+  const report = seen.find((m) => m.method === "plugins.report").params.plugins;
+  assert.deepEqual(report, [
+    { id: "near", from: "mafold-plugin-near@1.0.0" },
+    { id: "added", from: "mafold-plugin-added@2.1.0", about: "Added by hand", npm: "mafold-plugin-added@^2" },
+    { id: "mafold-plugin-gone", failed: true },
+  ]);
+  const notice = seen.find((m) => m.method === "emit" && m.params.type === "notice");
+  assert.match(notice.params.text, /mafold-plugin-gone didn't load/);
+});
+
 test("satisfies reads the ranges npm writes", () => {
   assert.ok(satisfies("0.2.0", "^0.2"));
   assert.ok(!satisfies("0.3.0", "^0.2.0"));
