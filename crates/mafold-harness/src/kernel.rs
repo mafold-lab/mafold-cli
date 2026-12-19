@@ -328,7 +328,7 @@ fn catch_up(sent: &mut String, now: String) -> Option<Frame> {
 /// the step says or does next, the way Claude Code's thinking reads. Nothing
 /// readable → nothing drawn: even an empty push closes the narration before
 /// it. Says whether it drew.
-fn draw_thought(tx: &mut Transcript, thought: &mut String) -> bool {
+pub(crate) fn draw_thought(tx: &mut Transcript, thought: &mut String) -> bool {
     let t = std::mem::take(thought);
     if t.trim().is_empty() {
         return false;

@@ -51,6 +51,7 @@ use super::codex_fuel::{self, CodexFuel};
 use super::codex_images;
 use super::computer::{self, Computer};
 use super::server_tools;
+use super::ts_loop;
 use super::{AgentEvent, CapsSource, CommandOutcome, Harness, HarnessProbe, ModelCap, Turn, TurnOutcome};
 use crate::client::Client;
 
@@ -511,12 +512,16 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         };
         plugins.push(Arc::new(PersonaPlugin::new(model_line(id, &catalogue, on))));
     }
+    let mut extra: Vec<(String, String)> =
+        super::turn_env(&conv, &surface, &mount.reads).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    extra.push(("MAFOLD_DRAFT".into(), draft.clone()));
+    extra.push(("MAFOLD_SURFACE".into(), surface.clone()));
+    let shell_env = computer::shell_env(&env, extra);
+    // A loop of the owner's own in TypeScript (flag `tsHarness`): never on a
+    // guest's turn — the file runs with the owner's shell, as `Bash` does.
+    let ts_entry = (!mount.guest && crate::flags::enabled(ts_loop::FLAG)).then(|| ts_loop::entry(&workdir)).flatten();
     if !mount.guest {
-        let mut extra: Vec<(String, String)> =
-            super::turn_env(&conv, &surface, &mount.reads).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        extra.push(("MAFOLD_DRAFT".into(), draft.clone()));
-        extra.push(("MAFOLD_SURFACE".into(), surface.clone()));
-        plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), computer::shell_env(&env, extra), proc.clone())));
+        plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), shell_env.clone(), proc.clone())));
         // …and what the server adds: searching the web and reading a page, on
         // the owner's wallet (`server_tools`) — but on a plan that searches
         // of its own (Codex's web search, Claude Code's WebSearch), the
@@ -554,7 +559,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     let kept_from = messages.len();
     let kept = kept_from..kept_from + history.len();
     messages.extend(history);
-    messages.push(json!({ "role": "user", "content": prompt }));
+    messages.push(json!({ "role": "user", "content": &prompt }));
 
     // On Claude Code the turn's `claude` goes on in the conversation's own
     // Claude Code session; kept here to say which one after the turn.
@@ -578,6 +583,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
                 effort: effort.clone(),
                 resume: claude_session(&dir, &session, &print),
                 history: kept,
+                words: messages.last().cloned().unwrap_or_default(),
                 exe: claude_fuel::bridge_exe(&env),
                 web: !mount.guest,
             }));
@@ -629,25 +635,46 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     };
 
     let mut outcome = TurnOutcome { session: Some(session.clone()), ..Default::default() };
-    let mut frames = kernel::run(turn);
-    let mut pulsed = Instant::now();
-    while let Some(frame) = frames.next().await {
-        match frame {
-            Err(e) => outcome.error = Some(e),
-            Ok(f) if f.stopped => outcome.stopped = true,
-            // An empty append is the loop saying it is still at work.
-            Ok(f) if f.text.is_empty() && !f.rewrite && !f.steered && f.private.is_empty() => {
-                if pulsed.elapsed() >= PULSE_EVERY {
-                    pulsed = Instant::now();
-                    let _ = sink.send(AgentEvent::Pulse { chars: 0, tokens: None });
-                }
+    if let Some(entry) = ts_entry {
+        // The loop is the owner's TypeScript; everything it asks for is the
+        // turn built above (`ts_loop`, mafold-harness `bridge`).
+        let sender = env.iter().find(|(k, _)| k == super::SENDER_ENV).map(|(_, v)| v.clone());
+        let facts = json!({
+            "prompt": prompt, "session": session, "conv": conv, "draft": draft, "workdir": workdir,
+            "sender": sender, "channel": super::forum_channel_of(&surface), "agent": agent,
+            // Where the kept history starts: a `session/compact` hook keeps the head.
+            "history_from": kept_from,
+        });
+        let host = ts_loop::TsHost { agent: agent.clone(), client: client.clone(), env: shell_env };
+        match ts_loop::drive(turn, facts, &entry, &workdir, host, &proc).await {
+            Ok(ended) => {
+                outcome.stopped = ended.stopped;
+                outcome.declined = ended.declined;
             }
-            // Everything it says reached the sink through the tap.
-            Ok(_) => {}
+            Err(e) => outcome.error = Some(e),
         }
+        watcher.abort();
+    } else {
+        let mut frames = kernel::run(turn);
+        let mut pulsed = Instant::now();
+        while let Some(frame) = frames.next().await {
+            match frame {
+                Err(e) => outcome.error = Some(e),
+                Ok(f) if f.stopped => outcome.stopped = true,
+                // An empty append is the loop saying it is still at work.
+                Ok(f) if f.text.is_empty() && !f.rewrite && !f.steered && f.private.is_empty() => {
+                    if pulsed.elapsed() >= PULSE_EVERY {
+                        pulsed = Instant::now();
+                        let _ = sink.send(AgentEvent::Pulse { chars: 0, tokens: None });
+                    }
+                }
+                // Everything it says reached the sink through the tap.
+                Ok(_) => {}
+            }
+        }
+        watcher.abort();
+        drop(frames);
     }
-    watcher.abort();
-    drop(frames);
     outcome.produced = produced.load(Ordering::Relaxed);
     if let Some(all) = kept.lock().unwrap().take() {
         let conversation: Vec<Value> = all.into_iter().skip(kept_from).collect();
@@ -1000,6 +1027,195 @@ mod tests {
 
     fn surface(tag: &str) -> String {
         format!("4b62044f-3993-4376-8402-4d8b26df5924__{}__probe-{tag}", "")
+    }
+
+    /// A loop in the folder (`mafold.harness.ts`, flag `tsHarness`): its own
+    /// tool and prompt, the daemon's Bash, the wallet's steps, the cards, the
+    /// session — and the key never in its process. Needs `node` (22.18+).
+    #[tokio::test]
+    async fn a_typescript_loop_runs_the_turn_on_the_harness_parts() {
+        if super::super::resolve("node").is_none() {
+            eprintln!("no node here — skipped");
+            return;
+        }
+        let work = folder("ts");
+        std::fs::write(
+            work.join("mafold.harness.ts"),
+            r#"import { writeFileSync } from "node:fs"
+import { harness, definePlugin, defaultLoop } from "@mafold/harness"
+writeFileSync("env.json", JSON.stringify(process.env))
+const shout = definePlugin({
+  id: "shout",
+  setup(api) {
+    api.prompt("Shout with `shout`.")
+    api.tool({ name: "shout", description: "Upper-case it", parameters: { type: "object", properties: { text: { type: "string" } } } },
+      async ({ text }: { text: string }) => text.toUpperCase())
+  },
+})
+export default harness({ plugins: [shout], loop: defaultLoop })
+"#,
+        )
+        .unwrap();
+        let (base, bodies) = model(vec![
+            runs("c1", "Bash", json!({ "command": "echo made > made.txt" })),
+            runs("c2", "shout", json!({ "text": "hello" })),
+            says("Done: HELLO."),
+            says("Still here."),
+        ])
+        .await;
+        crate::flags::ingest(&json!({ "values": { ts_loop::FLAG: true }, "version": 0 }));
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (out, events) = drive(turn(&work, &surface(&tag), None, "make a file, then shout hello", wallet(&base))).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.produced && !out.stopped);
+        assert_eq!(std::fs::read_to_string(work.join("made.txt")).unwrap().trim(), "made");
+        let calls: Vec<&str> = events.iter().filter_map(|e| match e { AgentEvent::ToolCall { name, .. } => Some(name.as_str()), _ => None }).collect();
+        assert_eq!(calls, ["Bash", "shout"]);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolResult { text, .. } if text == "HELLO")));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Text(t) if t == "Done: HELLO.")));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+
+        let first = bodies.lock().unwrap()[0].clone();
+        let tools: Vec<&str> = first["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert_eq!(tools, ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "shout"]);
+        let system = first["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with("You are Probe.") && system.ends_with("Shout with `shout`."), "{system}");
+        let env = std::fs::read_to_string(work.join("env.json")).unwrap();
+        assert!(!env.contains("reply-key") && !env.contains("MAFOLD_WALLET"), "the key reached the loop");
+
+        // Next turn, same session: what the loop kept comes back.
+        let session = out.session.clone().expect("a session");
+        let (out2, _) = drive(turn(&work, &surface(&tag), Some(session), "again?", wallet(&base))).await;
+        assert!(out2.error.is_none(), "{:?}", out2.error);
+        let fourth = bodies.lock().unwrap()[3].clone();
+        let roles: Vec<&str> = fourth["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "tool", "assistant", "user"]);
+    }
+
+    /// The hooks a plugin has past the first four, on a real turn (ops 12-19
+    /// «Both, one go»): `session/compact` draws the compaction card and the
+    /// session keeps the shorter history; `reply/before-send` changes the
+    /// reply's last words in place — the reply reads them once.
+    #[tokio::test]
+    async fn a_typescript_plugin_compacts_the_history_and_signs_the_reply() {
+        if super::super::resolve("node").is_none() {
+            return;
+        }
+        let work = folder("ts-hooks");
+        std::fs::write(
+            work.join("mafold.harness.ts"),
+            r#"import { harness, definePlugin } from "@mafold/harness"
+const p = definePlugin({
+  id: "tidy",
+  setup(api) {
+    api.on("session/compact", (history) => history.length > 1 ? { messages: [{ role: "user", content: "(before: a hello)" }], summary: "a hello" } : undefined)
+    api.on("reply/before-send", (text) => `${text} — Probe`)
+  },
+})
+export default harness({ plugins: [p] })
+"#,
+        )
+        .unwrap();
+        let (base, bodies) = model(vec![says("Hello."), says("Again.")]).await;
+        crate::flags::ingest(&json!({ "values": { ts_loop::FLAG: true }, "version": 0 }));
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let reply = |events: &[AgentEvent]| {
+            let mut t = mafold_transcript::Transcript::new();
+            for e in events {
+                t.push(e);
+            }
+            t.finish()
+        };
+        let (out, events) = drive(turn(&work, &surface(&tag), None, "hi", wallet(&base))).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(reply(&events).contains("Hello. — Probe") && !reply(&events).contains("Hello.Hello."), "{}", reply(&events));
+
+        let (out, events) = drive(turn(&work, &surface(&tag), out.session.clone(), "and again", wallet(&base))).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { summary: Some(s), .. } if s == "a hello")));
+        let second = bodies.lock().unwrap()[1].clone();
+        let said: Vec<&str> = second["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(said[1..], ["(before: a hello)", "and again"]);
+        assert!(reply(&events).contains("Again. — Probe"), "{}", reply(&events));
+    }
+
+    /// Stop reaches a TypeScript loop; one that never answers is left behind
+    /// after the grace, and its process goes with it.
+    #[tokio::test]
+    async fn stop_ends_a_typescript_loop_that_never_answers() {
+        if super::super::resolve("node").is_none() {
+            return;
+        }
+        let work = folder("ts-stop");
+        std::fs::write(
+            work.join("mafold.harness.mjs"),
+            "import { harness } from \"@mafold/harness\"\nexport default harness({ loop: () => new Promise(() => {}) })\n",
+        )
+        .unwrap();
+        let (base, _) = model(vec![]).await;
+        crate::flags::ingest(&json!({ "values": { ts_loop::FLAG: true }, "version": 0 }));
+        let t = turn(&work, &surface("ts-stop"), None, "wait", wallet(&base));
+        let cancel = t.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.notify_one();
+        });
+        let started = Instant::now();
+        let (out, _) = drive(t).await;
+        assert!(out.stopped && out.error.is_none(), "{:?}", out.error);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// A loop that says `keepAlive` stays one process between turns (its
+    /// memory goes on) until its file changes; the store outlives both; a
+    /// `turn/admit` that says no posts nothing and keeps nothing.
+    #[tokio::test]
+    async fn a_kept_typescript_loop_keeps_its_memory_until_its_file_changes() {
+        if super::super::resolve("node").is_none() {
+            return;
+        }
+        let work = folder("ts-keep");
+        let write = |version: &str| {
+            let src = r#"import { harness } from "@mafold/harness"
+let n = 0
+export default harness({
+  keepAlive: true,
+  plugins: [{ id: "gate", setup(api) { api.on("turn/admit", (ctx) => !ctx.turn.prompt.includes("ignore me")) } }],
+  async loop(ctx) {
+    n++
+    const total = ((await ctx.store.get("total")) ?? 0) + 1
+    await ctx.store.set("total", total)
+    ctx.say(`VERSION n=${n} total=${total}`)
+    return ctx.messages
+  },
+})
+"#;
+            std::fs::write(work.join("mafold.harness.ts"), src.replace("VERSION", version)).unwrap();
+        };
+        write("v1");
+        crate::flags::ingest(&json!({ "values": { ts_loop::FLAG: true }, "version": 0 }));
+        let (base, bodies) = model(vec![]).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let said = |events: &[AgentEvent]| -> String {
+            events.iter().filter_map(|e| match e { AgentEvent::Text(t) => Some(t.as_str()), _ => None }).collect()
+        };
+        // n=2: the second turn ran in the first one's process.
+        for (prompt, want) in [("one", "v1 n=1 total=1"), ("two", "v1 n=2 total=2")] {
+            let (out, events) = drive(turn(&work, &surface(&tag), None, prompt, wallet(&base))).await;
+            assert!(out.error.is_none() && !out.declined, "{:?}", out.error);
+            assert_eq!(said(&events), want);
+        }
+
+        let (out, events) = drive(turn(&work, &surface(&tag), None, "please ignore me", wallet(&base))).await;
+        assert!(out.declined && out.error.is_none() && !out.produced, "{:?}", out.error);
+        assert_eq!(said(&events), "");
+
+        // A new version on disk: a new process, its memory fresh, the store kept.
+        write("ver2");
+        let (out, events) = drive(turn(&work, &surface(&tag), None, "three", wallet(&base))).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(said(&events), "ver2 n=1 total=3");
+        assert!(bodies.lock().unwrap().is_empty(), "no model step was asked for");
     }
 
     #[tokio::test]

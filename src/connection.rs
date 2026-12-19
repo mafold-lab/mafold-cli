@@ -137,6 +137,19 @@ pub enum ConnectionCmd {
         /// Arguments as a JSON object. Omit for methods that take none.
         #[arg(long, default_value = "{}")]
         params: String,
+        /// Print what it answered as one line of JSON, as it came.
+        #[arg(long)]
+        json: bool,
+    },
+    /// (internal) One HTTP request with a connection's credential on it, for
+    /// a TypeScript harness loop (`ctx.fetch`, `harness/ts_loop.rs`): the
+    /// request as JSON in, the response as one JSON line out, the secret
+    /// masked in it — sent only to the hosts the request allows. Not for humans.
+    #[command(hide = true)]
+    Fetch {
+        name: String,
+        #[arg(long)]
+        request: String,
     },
     /// Forget a connection (Mafold's copy only — never the provider's).
     Rm { name: String },
@@ -613,9 +626,10 @@ pub async fn run(base: &str, cmd: ConnectionCmd) -> Result<()> {
         ConnectionCmd::Methods { name, schema } => {
             methods(base, &client, &sess, &name, schema).await
         }
-        ConnectionCmd::Call { name, method, params } => {
-            call(base, &client, &sess, &name, &method, &params).await
+        ConnectionCmd::Call { name, method, params, json } => {
+            call(base, &client, &sess, &name, &method, &params, json).await
         }
+        ConnectionCmd::Fetch { name, request } => fetch_with(base, &client, &sess, &name, &request).await,
         ConnectionCmd::Rm { name } => rm(&client, &name).await,
         ConnectionCmd::Devices => devices(&client, &sess).await,
         ConnectionCmd::Approve { device_id, yes } => approve(&client, &sess, &device_id, yes).await,
@@ -1589,6 +1603,140 @@ async fn run_with(
     std::process::exit(code);
 }
 
+/// What `ctx.fetch` asks for (`mafold connection fetch`, `harness/ts_loop.rs`).
+#[derive(serde::Deserialize)]
+struct FetchRequest {
+    url: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    body_base64: Option<String>,
+    /// The hosts the harness file allows this connection to be sent to.
+    #[serde(default)]
+    hosts: Vec<String>,
+    /// Where the credential goes, for a provider that doesn't say
+    /// (a secret typed into a card).
+    #[serde(default)]
+    auth: Option<FetchAuth>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct FetchAuth {
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+/// The hosts a connection may be sent to: the ones the harness file names,
+/// and its provider's own server (`mcp_url`). Nothing else, whatever URL the
+/// model wrote into a tool call.
+fn fetch_hosts(declared: &[String], spec: &ProviderInfo) -> Vec<String> {
+    let mut hosts: Vec<String> = declared.iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    if let Some(h) = spec.mcp_url.as_deref().and_then(|u| reqwest::Url::parse(u).ok()).and_then(|u| u.host_str().map(str::to_ascii_lowercase)) {
+        hosts.push(h);
+    }
+    hosts
+}
+
+/// Whether `url` may carry the credential: https to an allowed host (`*.x.com`
+/// takes its subdomains), or plain http to this computer.
+fn fetch_target_refused(url: &reqwest::Url, hosts: &[String]) -> Option<String> {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        return Some(format!("{url} isn't https, so the credential isn't sent there"));
+    }
+    let allowed = hosts.iter().any(|h| match h.strip_prefix("*.") {
+        Some(base) => host.ends_with(&format!(".{base}")),
+        None => *h == host,
+    });
+    (!allowed).then(|| {
+        if hosts.is_empty() {
+            format!("{host} isn't allowed for this connection: name its hosts in the harness file (`harness({{ fetch: {{ <connection>: [\"{host}\"] }} }})`)")
+        } else {
+            format!("{host} isn't one of this connection's hosts ({})", hosts.join(", "))
+        }
+    })
+}
+
+/// The header the credential rides in, and its value.
+fn fetch_auth(spec: &ProviderInfo, fields: &serde_json::Map<String, Value>, asked: &FetchAuth) -> Result<(String, String)> {
+    let header = asked.header.clone().unwrap_or_else(|| spec.auth.header.clone());
+    if header.trim().is_empty() {
+        bail!("{} doesn't say which header its credential goes in — pass `auth: {{ header }}`", spec.id);
+    }
+    let prefix = asked.prefix.clone().unwrap_or_else(|| spec.auth.prefix.clone());
+    let field = [spec.auth.field.as_str(), spec.fields.first().map(|f| f.key.as_str()).unwrap_or(""), "api_key", "access_token"]
+        .into_iter()
+        .find(|f| !f.is_empty() && fields.get(*f).and_then(Value::as_str).is_some_and(|v| !v.is_empty()))
+        .ok_or_else(|| anyhow!("connection holds no credential to send"))?;
+    let value = fields[field].as_str().unwrap_or_default();
+    Ok((header, format!("{prefix}{value}")))
+}
+
+/// `mafold connection fetch <name> --request <json>`: one request with the
+/// connection's credential in its header, the answer as one JSON line —
+/// `{status, headers, body}` (`body_base64` when it isn't text), every
+/// spelling of the secret masked. Redirects aren't followed: the credential
+/// goes to the host that was allowed and nowhere it points on to.
+async fn fetch_with(base: &str, client: &Client, sess: &session::Session, name: &str, request: &str) -> Result<()> {
+    let req: FetchRequest = serde_json::from_str(request).context("--request isn't a fetch request")?;
+    let url = reqwest::Url::parse(&req.url).with_context(|| format!("not a URL: {}", req.url))?;
+    require_connection_use(base, client, &sess.username, name).await?;
+    let conn = fetch(client, name).await?;
+    let spec = descriptor(client, &s(&conn, "provider")).await?;
+    refuse_if_spend_only(name, &spec)?;
+    if let Some(why) = fetch_target_refused(&url, &fetch_hosts(&req.hosts, &spec)) {
+        bail!(why);
+    }
+    let (umk, key_id, _) = unlock(client, sess).await?;
+    let fields = open_payload(&umk, &key_id, &conn)?;
+    let (header, value) = fetch_auth(&spec, &fields, req.auth.as_ref().unwrap_or(&FetchAuth::default()))?;
+    let secrets: Vec<String> = fields.values().filter_map(Value::as_str).filter(|v| v.len() >= crate::conceal::MIN_MASKED).map(str::to_string).chain([value.clone()]).collect();
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let method = reqwest::Method::from_bytes(req.method.as_deref().unwrap_or("GET").to_ascii_uppercase().as_bytes())
+        .context("not an HTTP method")?;
+    let mut rb = http.request(method, url);
+    for (k, v) in &req.headers {
+        if !k.eq_ignore_ascii_case(&header) {
+            rb = rb.header(k, v);
+        }
+    }
+    rb = rb.header(&header, &value);
+    if let Some(b) = req.body_base64 {
+        rb = rb.body(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b).context("body_base64 isn't base64")?);
+    } else if let Some(b) = req.body {
+        rb = rb.body(b);
+    }
+    let resp = rb.send().await.map_err(|e| anyhow!("{}", crate::conceal::Concealer::mask_text(&e.to_string(), &secrets)))?;
+    let status = resp.status().as_u16();
+    let headers: serde_json::Map<String, Value> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), json!(crate::conceal::Concealer::mask_text(&String::from_utf8_lossy(v.as_bytes()), &secrets))))
+        .collect();
+    let bytes = resp.bytes().await?;
+    let mut c = crate::conceal::Concealer::new(secrets.iter().map(String::as_str));
+    let mut body = c.feed(&bytes);
+    body.extend(c.finish());
+    let mut out = json!({ "status": status, "headers": headers });
+    match String::from_utf8(body) {
+        Ok(text) => out["body"] = json!(text),
+        Err(e) => out["body_base64"] = json!(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, e.into_bytes())),
+    }
+    println!("{out}");
+    Ok(())
+}
+
 /// A device-side runtime, unlocked.
 ///
 /// The master key is passed in rather than reachable from the runtime, so the
@@ -2238,6 +2386,7 @@ async fn call(
     name: &str,
     method: &str,
     params: &str,
+    json: bool,
 ) -> Result<()> {
     // Parse before unlocking: a typo in `--params` should not cost a vault
     // round trip, and the error should point at the JSON rather than arriving
@@ -2253,6 +2402,10 @@ async fn call(
     require_connection_use(base, client, &sess.username, name).await?;
     let mut rt = runtime(base, client, sess).await?;
     let out = call_native(&mut rt, client, name, method, &args).await?;
+    if json {
+        println!("{out}");
+        return Ok(());
+    }
 
     // MCP wraps results in `content: [{type, text}]`. Unwrap the common
     // all-text case so a shell pipeline gets the payload rather than the
@@ -3068,6 +3221,23 @@ mod tests {
             _ => panic!("not run"),
         }
         assert!(Cli::try_parse_from(["x", "run", "notion"]).is_err(), "a command is required");
+    }
+
+    /// `ctx.fetch` sends a credential only over https to a host the harness
+    /// file allowed (or this computer), whatever URL the model wrote.
+    #[test]
+    fn a_fetch_goes_only_to_an_allowed_host() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        let hosts = vec!["api.github.com".to_string(), "*.notion.com".to_string()];
+        assert_eq!(fetch_target_refused(&url("https://api.github.com/user"), &hosts), None);
+        assert_eq!(fetch_target_refused(&url("https://API.GITHUB.COM/user"), &hosts), None);
+        assert_eq!(fetch_target_refused(&url("https://api.notion.com/v1"), &hosts), None);
+        assert!(fetch_target_refused(&url("https://notion.com.evil.io/"), &hosts).is_some());
+        assert!(fetch_target_refused(&url("https://evil.io/?api.github.com"), &hosts).is_some());
+        assert!(fetch_target_refused(&url("https://api.github.com.evil.io/"), &hosts).is_some());
+        assert!(fetch_target_refused(&url("http://api.github.com/user"), &hosts).unwrap().contains("isn't https"));
+        assert_eq!(fetch_target_refused(&url("http://127.0.0.1:8080/x"), &["127.0.0.1".to_string()]), None);
+        assert!(fetch_target_refused(&url("https://api.github.com/"), &[]).unwrap().contains("name its hosts"));
     }
 
     #[test]

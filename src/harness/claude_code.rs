@@ -635,7 +635,7 @@ impl Harness for ClaudeCode {
             conn.kill(); // a turn that ended badly never goes back in the pool
             conn.wait_exit(std::time::Duration::from_secs(5)).await;
             crate::turnenv::remove(&crate::turnenv::path_for(&conn.id));
-            return Ok(TurnOutcome { limit: limit_hit(limit.clone(), error.as_deref()), produced, stopped, session: session_id, error });
+            return Ok(TurnOutcome { limit: limit_hit(limit.clone(), error.as_deref()), produced, stopped, session: session_id, error, declined: false });
         }
         // `claude` normally exits within a beat of its final `result`. When it
         // does NOT — more queued input behind us, a background task it is still
@@ -656,7 +656,7 @@ impl Harness for ClaudeCode {
         if cc_conn::enabled() && conn.alive() {
             conn.end_turn();
             cc_conn::put(conn);
-            return Ok(TurnOutcome { produced, stopped, session: session_id, error: None, limit: None });
+            return Ok(TurnOutcome { produced, stopped, session: session_id, error: None, limit: None, declined: false });
         }
 
         const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
@@ -665,7 +665,7 @@ impl Harness for ClaudeCode {
             Some(s) => s,
             None => {
                 crate::turnenv::remove(&crate::turnenv::path_for(&conn.id));
-                return Ok(TurnOutcome { limit: limit_hit(limit.clone(), error.as_deref()), produced, stopped, session: session_id, error });
+                return Ok(TurnOutcome { limit: limit_hit(limit.clone(), error.as_deref()), produced, stopped, session: session_id, error, declined: false });
             }
         };
         crate::turnenv::remove(&crate::turnenv::path_for(&conn.id));
@@ -696,9 +696,10 @@ impl Harness for ClaudeCode {
                 session: session_id,
                 limit: limit_hit(limit, Some(&reason)),
                 error: Some(reason),
+                declined: false,
             });
         }
-        Ok(TurnOutcome { produced, stopped, session: session_id, error: None, limit: None })
+        Ok(TurnOutcome { produced, stopped, session: session_id, error: None, limit: None, declined: false })
     }
 
     fn discover(&self, workdir: &str) -> Value {

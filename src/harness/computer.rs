@@ -76,7 +76,7 @@ impl Computer {
 /// wallet, Go or Codex value the daemon itself inherited:
 /// none of it reaches the shell, from the daemon's environment or the seat's.
 /// Everything else (PATH, HOME, tool logins) stays, so the agent's tools work.
-const SCRUB: &[&str] =
+pub(crate) const SCRUB: &[&str] =
     &["OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GEMINI_", "OPENROUTER_", "OPENCODE_", "MAFOLD_WALLET_", "MAFOLD_GO_", "MAFOLD_CODEX_"];
 
 /// What the shell's environment adds to the daemon's: `seat` (the turn's env)

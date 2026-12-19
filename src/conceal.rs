@@ -313,6 +313,11 @@ fn scrub_value(v: &mut serde_json::Value, values: &[String]) -> usize {
 }
 
 impl Concealer {
+    /// `text` with every spelling of `values` masked.
+    pub fn mask_text(text: &str, values: &[String]) -> String {
+        Concealer::new(values.iter().map(String::as_str)).conceal_str(text).unwrap_or_else(|| text.to_string())
+    }
+
     /// A whole string at once rather than a stream. `None` when nothing in it
     /// is hidden — the common case, settled by one substring search per
     /// spelling instead of the byte-by-byte walk (a draft is pushed every few

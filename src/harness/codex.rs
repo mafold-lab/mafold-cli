@@ -675,7 +675,7 @@ async fn run_once(
                 t.abort();
             }
             return Ok(LegEnd {
-                outcome: TurnOutcome { produced, stopped, session: session_id, error, limit: None },
+                outcome: TurnOutcome { produced, stopped, session: session_id, error, limit: None, declined: false },
                 answered,
                 held: None,
             });
@@ -704,7 +704,7 @@ async fn run_once(
             t.abort();
         }
         Ok(LegEnd {
-            outcome: TurnOutcome { produced, stopped, session: session_id, error: None, limit: None },
+            outcome: TurnOutcome { produced, stopped, session: session_id, error: None, limit: None, declined: false },
             answered,
             held,
         })

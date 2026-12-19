@@ -11083,6 +11083,8 @@ async fn handle(
     let no_usable_account = on_claude_login && seat.is_none();
     let mut env = claude_fuel_env(seat.as_ref().map(|a| a.env()).unwrap_or_default(), claude_fuel);
     let mut attempted_credential = seat.as_ref().and_then(|_| crate::commands::credential_fingerprint(&env));
+    // Who this turn answers, for a loop that decides whether to (`ts_loop`).
+    env.push((crate::harness::SENDER_ENV.to_string(), turn_sender.to_string()));
     // The reasoning tier, held to what THIS machine's binary says the turn's
     // model takes (`harness::effort_for_turn`) — before anything is started
     // for it. Passed as picked, or refused out loud; never run at another.
@@ -11951,7 +11953,7 @@ async fn handle(
     // drains the queue and answers the real message. (A stall lands in the
     // error path — the watchdog — and an intentional /stop sets `stopped`;
     // neither retries.)
-    if matches!(&result, Ok(o) if !o.produced && !o.stopped && o.error.is_none()) {
+    if matches!(&result, Ok(o) if !o.produced && !o.stopped && o.error.is_none() && !o.declined) {
         let session = match &result {
             Ok(o) => o.session.clone().or_else(|| prior.clone()),
             Err(_) => None,
@@ -12126,6 +12128,9 @@ async fn handle(
     // Completion-wakeup eligibility: only a CLEAN end (not /stop, not an error
     // path) with background shells left running arms the monitor below.
     let clean_end = matches!(&result, Ok(o) if !o.stopped && o.error.is_none());
+    // The agent turned the message down (`TurnOutcome::declined`): its reply
+    // is taken back below, nothing posted.
+    let declined = matches!(&result, Ok(o) if o.declined);
     // …and how it ended when it wasn't clean, for whoever reads the reply as
     // done work (the garden's 动态): the notice appended below is all the text
     // says, and a stopped turn's text may be nothing else.
@@ -12299,7 +12304,14 @@ async fn handle(
             }
         }
     }
-    if silent {
+    if declined {
+        if !is_held_draft(&msg_id) {
+            if let Err(e) = client.discard_draft(&msg_id).await {
+                eprintln!("the agent declined the turn in chat {chat_id}, but its reply {msg_id} wouldn't go: {e:#}");
+            }
+        }
+        println!("· the agent declined the message in chat {chat_id} — no message");
+    } else if silent {
         println!("· the update turn in chat {chat_id} had nothing to say — no message");
     } else if folded {
         // The reply it went into was finished already; what only some
@@ -12370,7 +12382,7 @@ async fn handle(
         }
     }
     let lost = quiet && (outcome == Some(crate::client::TurnEnd::Failed) || (!silent && is_held_draft(&msg_id)));
-    Ok(Turned { leftover, lost, draft: if is_held_draft(&msg_id) { String::new() } else { msg_id }, led, verdict })
+    Ok(Turned { leftover, lost, draft: if is_held_draft(&msg_id) || declined { String::new() } else { msg_id }, led, verdict })
 }
 
 /// How many background tasks are registered on a surface — what a clean turn

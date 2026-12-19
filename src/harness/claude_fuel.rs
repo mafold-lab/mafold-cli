@@ -91,6 +91,11 @@ pub struct Spawn {
     /// system prompt and the turn's data, before this turn's words): told to
     /// a `claude` that starts without the session.
     pub history: Range<usize>,
+    /// This turn's words as the kernel's messages hold them, right after
+    /// `history`: where they are when `claude` starts says where the kept
+    /// conversation ends, should a `session/compact` hook (a TypeScript
+    /// loop's) have shortened it since ([`kept_range`]).
+    pub words: Value,
     /// This program, which `claude` starts as the bridge.
     pub exe: PathBuf,
     /// Claude Code's own web search and fetch ([`OWN_TOOLS`]) — for the
@@ -345,8 +350,8 @@ impl Proc {
     }
 
     /// What the kernel added since the last step: results for the calls
-    /// `claude` waits on — what the person said meanwhile riding along with
-    /// the last of them — or, with nothing waiting, a new message.
+    /// `claude` waits on, and what the person said meanwhile as a message of
+    /// its own — or, with nothing waiting, just that message.
     async fn deliver(&mut self, messages: &[Value]) -> Result<(), String> {
         let mut results: HashMap<&str, &Value> = HashMap::new();
         let mut said: Vec<&Value> = Vec::new();
@@ -360,24 +365,20 @@ impl Proc {
                 _ => {}
             }
         }
-        if self.waiting.is_empty() {
-            if said.is_empty() {
-                return Ok(());
-            }
+        // Said as the person's own message, never inside a tool's result: a
+        // model reads words in a tool's output as the tool's, and turned a
+        // «PS: also say banana» down as an injection (12-19 devapi run). Sent
+        // before the results, `claude` holds it and reads it with them, at
+        // the same boundary, in the same turn.
+        if !said.is_empty() {
             let content: Vec<Value> = said.iter().flat_map(|c| message_blocks(c)).collect();
-            return self.send(content).await;
+            self.send(content).await?;
         }
-        let last = self.waiting.len() - 1;
-        for (i, (id, reply)) in self.waiting.drain(..).enumerate() {
-            let mut content = match results.get(id.as_str()) {
+        for (id, reply) in self.waiting.drain(..) {
+            let content = match results.get(id.as_str()) {
                 Some(c) => tool_blocks(c),
                 None => vec![json!({ "type": "text", "text": "(not run: the turn moved on without it)" })],
             };
-            if i == last {
-                for c in &said {
-                    content.extend(tool_blocks(c));
-                }
-            }
             let _ = reply.send(json!({ "content": content }));
         }
         Ok(())
@@ -618,6 +619,18 @@ fn usage_stats(u: &Value) -> RunStats {
 /// session when there is one, else — or when `claude` can't find it — afresh,
 /// told the conversation so far.
 async fn start(spawn: &Spawn, messages: &[Value], tools: Option<&Value>, session: &Arc<Mutex<Option<String>>>) -> Result<Proc, String> {
+    // A `session/compact` hook shortened the kept conversation: the session
+    // `claude` would go on in holds the long one, so it starts afresh, told
+    // the short one — and that new session is the one kept for next time.
+    let history = kept_range(messages, spawn);
+    let compacted;
+    let spawn = if history == spawn.history {
+        spawn
+    } else {
+        *session.lock().unwrap() = None;
+        compacted = Spawn { resume: None, history, ..spawn.clone() };
+        &compacted
+    };
     if let Some(id) = spawn.resume.as_deref() {
         match launch(spawn, messages, tools, Some(id)).await {
             Ok(p) => return Ok(p),
@@ -798,6 +811,20 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd
+}
+
+/// Where the kept conversation is in `messages` now: as the turn was built,
+/// unless a `session/compact` hook replaced it since — then it ends where
+/// this turn's words now are.
+fn kept_range(messages: &[Value], spawn: &Spawn) -> Range<usize> {
+    let Range { start, end } = spawn.history.clone();
+    if spawn.words.is_null() || messages.get(end) == Some(&spawn.words) {
+        return start..end;
+    }
+    match messages.iter().enumerate().skip(start).rev().find(|(_, m)| **m == spawn.words) {
+        Some((at, _)) => start..at,
+        None => start..end,
+    }
 }
 
 /// The turn's first message to `claude`: the turn's data, the conversation so
@@ -1164,6 +1191,40 @@ mod tests {
         assert_eq!(fresh[2], "now this");
     }
 
+    /// A `session/compact` hook (a TypeScript loop's) shortened the kept
+    /// conversation after the turn was built: it now ends where the turn's
+    /// words are, not where it did — else the opening cut the words off and
+    /// `claude` was told «(no message)» (12-19 devapi run).
+    #[test]
+    fn the_kept_conversation_ends_where_the_turns_words_now_are() {
+        let words = json!({ "role": "user", "content": "now this" });
+        let spawn = Spawn {
+            workdir: PathBuf::from("."),
+            env: Vec::new(),
+            model: None,
+            effort: None,
+            resume: Some("s-1".into()),
+            history: 2..6,
+            words: words.clone(),
+            exe: PathBuf::from("mafold"),
+            web: false,
+        };
+        let head = [json!({ "role": "system", "content": "persona" }), json!({ "role": "user", "content": "data" })];
+        let said = |s: &str| json!({ "role": "user", "content": s });
+        let answered = |s: &str| json!({ "role": "assistant", "content": s });
+        let built: Vec<Value> = head.iter().cloned().chain([said("a"), answered("A"), said("now this"), answered("B"), words.clone()]).collect();
+        assert_eq!(kept_range(&built, &spawn), 2..6, "as built");
+        let steered: Vec<Value> = built.iter().cloned().chain([said("PS")]).collect();
+        assert_eq!(kept_range(&steered, &spawn), 2..6, "words said after it don't move it");
+        let compacted: Vec<Value> = head.iter().cloned().chain([answered("B"), words.clone(), said("PS")]).collect();
+        assert_eq!(kept_range(&compacted, &spawn), 2..3);
+        let texts = |b: Vec<Value>| b.iter().map(|x| x["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let told = texts(opening(&compacted, &(2..3), false));
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert_eq!(&told[2..], ["now this", "PS"]);
+        assert!(told[1].contains("<assistant>\nB\n</assistant>") && !told[1].contains("<user>\na\n</user>"), "{told:?}");
+    }
+
     /// A `claude` that starts without the conversation is shown its pictures
     /// again where they were — a photo someone sent, one `Read` handed back —
     /// not told "<image …>" about them; past [`REPLAY_PICTURES`], only the
@@ -1315,6 +1376,7 @@ mod tests {
                 effort: None,
                 resume: None,
                 history: 0..0,
+                words: Value::Null,
                 exe: PathBuf::from("mafold"),
                 web,
             };

@@ -25,6 +25,7 @@ pub mod computer;
 pub mod kimi_code;
 pub mod mafold_harness;
 pub mod server_tools;
+pub mod ts_loop;
 pub mod unsupported;
 
 use async_trait::async_trait;
@@ -278,6 +279,10 @@ impl Mount {
 /// what `mafold read`, `msg`, `chats` and `access` may open beyond this room.
 /// Always exported, for the same reason — an inherited value must never stand
 /// in for the turn's own.
+/// Who sent the message a turn answers (lowercased handle), in the turn's
+/// environment — what a TypeScript loop's `turn/admit` judges by.
+pub const SENDER_ENV: &str = "MAFOLD_SENDER";
+
 pub fn turn_env(conv: &str, surface: &str, reads: &crate::chat::ReadsFor) -> [(&'static str, String); 3] {
     [
         ("MAFOLD_CONV", conv.to_string()),
@@ -428,6 +433,9 @@ pub struct TurnOutcome {
     /// session as broken: nothing about the conversation is wrong, only the
     /// account is out of quota.
     pub limit: Option<LimitHit>,
+    /// The agent turned the message down (a TypeScript loop's `turn/admit`,
+    /// `ts_loop`): its reply is taken back, nothing is posted.
+    pub declined: bool,
 }
 
 /// Where a slash command lands when not a daemon control command.

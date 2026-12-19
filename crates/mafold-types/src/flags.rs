@@ -1556,7 +1556,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         description: "Drag a chat row onto another and the two become a stack, its name ready \
                       to type; drop a row on a stack to add it, drag it out (or \"Remove from\" \
                       in its menu) to take it out. On the phone, hold a row until it lifts, then \
-                      move it; let go without moving and its menu opens. Folded, a stack is one \
+                      move it; hold on without moving (or let go) and its menu opens. Folded, a stack is one \
                       row with its first three faces piled up and the chats' unread added \
                       together; tapped, the faces fan out into its rows on a card. Right-click \
                       (or hold) a stack for Rename, Pin, Mute all, Mark all as read and Unstack. \
@@ -3063,6 +3063,27 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-17 «@mafold/harness … 用ts来拼一个完整的harness 能借力原本rust基建的»:
+    // a Mafold Harness agent whose working folder has `mafold.harness.ts` runs
+    // that loop instead of the built-in one, on the same fuel, tools, session
+    // and cards (mafold-harness `bridge.rs`). Read by the daemon as the bot.
+    FlagMeta {
+        key: "tsHarness",
+        default: false,
+        dev_default: false,
+        label: "Agents: a Mafold Harness loop written in TypeScript",
+        description: "An agent on Mafold Harness whose working folder has a `mafold.harness.ts` \
+                      (or .mts/.js/.mjs) runs that file's loop, written with `@mafold/harness`, \
+                      instead of the built-in one — on the same model fuel, tools, session and \
+                      cards. The file is read again each turn. Its plugins (its own, or npm \
+                      packages the daemon fetches) are listed in the agent's Settings ▸ Plugins \
+                      on the web, each switched on or off. Off = the file is ignored and the \
+                      built-in loop runs, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon, Web],
+        server: NotRead,
     },
     // ops 12-16 «Build parity»: sylvia's Carfold (Mafold Harness on her
     // ChatGPT plan) drew an hourglass card in SVG where ChatGPT painted one —

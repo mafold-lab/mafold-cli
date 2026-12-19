@@ -15,6 +15,7 @@
 //! ([`kernel::Settle`]) — never the loop itself.
 
 pub mod anthropic;
+pub mod bridge;
 pub mod codex;
 pub mod fields;
 pub mod kernel;

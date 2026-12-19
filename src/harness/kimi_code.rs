@@ -350,15 +350,15 @@ async fn run_once(p: &RunParams<'_>, session: Option<&str>) -> Result<TurnOutcom
     }
 
     if stopped {
-        return Ok(TurnOutcome { produced, stopped: true, session: session_id, error, limit: None });
+        return Ok(TurnOutcome { produced, stopped: true, session: session_id, error, limit: None, declined: false });
     }
     if let Some(e) = error {
-        return Ok(TurnOutcome { produced, stopped: false, session: session_id, error: Some(e), limit: None });
+        return Ok(TurnOutcome { produced, stopped: false, session: session_id, error: Some(e), limit: None, declined: false });
     }
     match status {
         Ok(s) if s.success() => {
             let _ = sink.send(AgentEvent::Done { duration_ms: None, cost_usd: None, tokens: None });
-            Ok(TurnOutcome { produced, stopped: false, session: session_id, error: None, limit: None })
+            Ok(TurnOutcome { produced, stopped: false, session: session_id, error: None, limit: None, declined: false })
         }
         Ok(s) => Ok(TurnOutcome {
             produced,
@@ -366,6 +366,7 @@ async fn run_once(p: &RunParams<'_>, session: Option<&str>) -> Result<TurnOutcom
             session: session_id,
             error: Some(build_error(&plain_text, &stderr_buf, s.code())),
             limit: None,
+            declined: false,
         }),
         Err(e) => bail!("waiting on `kimi` failed: {e}"),
     }
