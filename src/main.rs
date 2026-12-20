@@ -55,6 +55,7 @@ mod pair;
 mod pending;
 mod permission_mcp;
 mod platform;
+mod room;
 mod plugincmd;
 mod runtime_login;
 mod sandbox;
@@ -247,6 +248,13 @@ enum Cmd {
     State {
         #[command(subcommand)]
         cmd: chat::StateCmd,
+    },
+    /// Rooms: a global id with state items — `mafold state`'s items, lists
+    /// and revisions, readable from any chat, card or agent its lists admit
+    /// (`.docs/rooms-v1.md`). Make one, read and write it, watch it change.
+    Room {
+        #[command(subcommand)]
+        cmd: room::RoomCmd,
     },
     /// Send a message. <chat> is a conversation id or a @username.
     Send {
@@ -1190,6 +1198,7 @@ async fn main() -> Result<()> {
         Cmd::Msg { id, json } => chat::print_message(&Client::new(cli.base, token?), &id, json).await?,
         Cmd::Access { cmd } => chat::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::State { cmd } => chat::run_state(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Room { cmd } => room::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Send {
             chat,
             channel,

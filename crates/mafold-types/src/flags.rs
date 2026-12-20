@@ -3125,6 +3125,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // A Taiwan user via ops 12-19: «进群只显示最新消息，不会自动落到上次看的位置，
+    // 只能手动往上滑… 像 Telegram / WeChat 那样才算正常». A chat with unread
+    // messages opens at the first of them under an «Unread messages» band
+    // (client-shared/unreadAnchor.ts), the way Telegram opens one.
+    FlagMeta {
+        key: "openAtUnread",
+        default: false,
+        dev_default: false,
+        label: "Chats open at the first unread message",
+        description: "A chat or channel with unread messages opens at the first of them, \
+                      under an Unread messages band, instead of at the newest; one that is \
+                      all read opens at the newest as before. Off = every chat opens at the \
+                      newest message.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
     // The phone's copy of a clip (owner 12-18 «应该有个压缩版… With video too»):
     // a picked clip is re-encoded to 720 on its short side, ~2 Mbit/s, before it
     // goes up, the way Telegram sends one. Needs the binary's encoder
@@ -3141,6 +3159,66 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Phone],
+        server: NotRead,
+    },
+    // ops 12-19 «直接 api/createRoom 然后更新即可 … 一个全局的 room id»: a room is
+    // a global id holding card-state items (`.docs/rooms-v1.md`), shared across
+    // chats, cards and agents without an app backend. Read by the api as the
+    // caller (createRoom); a room once made keeps working for whoever is on it.
+    FlagMeta {
+        key: "rooms",
+        default: false,
+        dev_default: false,
+        label: "Rooms: a shared state with its own id",
+        description: "Lets an account make a room (`createRoom`): an id anyone on its read list \
+                      reads and anyone on its write list writes, from any chat, card or agent, \
+                      with the same items, lists and revisions as a card's state. A card whose \
+                      tag names rooms (`room=\"<id>\"`) reads and writes them for its reader, \
+                      and an html card's page gets `mafold.room(id)`. Off = createRoom is \
+                      refused and cards see no rooms; rooms already made keep working.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // A Taiwan tester (ops 12-19 «Read position 和 zh-Hant»): the interface in
+    // Taiwan's Traditional Chinese, with Taiwan's own words (軟體, 專案, 訊息),
+    // not Simplified run through a character converter.
+    FlagMeta {
+        key: "zhHant",
+        default: false,
+        dev_default: false,
+        label: "Language: 繁體中文（台灣）",
+        description: "Settings ▸ Language offers 繁體中文（台灣） next to 简体中文 and English. \
+                      Picked, the app speaks Taiwan's words (軟體, 專案, 訊息, 帳號), text is set \
+                      in the Traditional Chinese fonts (PingFang TC, Noto Sans TC), and a card \
+                      without Traditional strings shows its Simplified ones, never English. A \
+                      Traditional Chinese device still starts a new account in 简体中文. Off = \
+                      the choice isn't offered; someone who already picked it keeps it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-20 (#应用内浏览器重设计): opening a site, a file or a chat's app
+    // slides the whole window right to left into its tabs — the list column
+    // narrows to the tabs (Dia's vertical tabs, in tab groups drawn as stacks),
+    // the wallpaper gives way to a canvas of the accent, the tab fills the rest.
+    FlagMeta {
+        key: "tabMode",
+        default: false,
+        dev_default: false,
+        label: "Tabs: the window slides into its tabs",
+        description: "Desktop: a site, a file or a chat's app opened slides the whole window right \
+                      to left — the chat list narrows to the open tabs (tab groups drawn as \
+                      stacks, rows half a chat row tall) under a strip of whose tabs they are \
+                      (you, and each of your agents using a tab), the wallpaper gives way to a \
+                      canvas of your accent colour, and the tab fills the rest. Back at the \
+                      column's foot slides it back, the tabs still running. Off = the page of \
+                      tabs stands beside the chat, or in its own Desk window.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
         server: NotRead,
     },
 ];

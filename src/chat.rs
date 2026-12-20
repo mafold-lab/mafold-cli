@@ -693,7 +693,7 @@ fn named_for(items: &mut serde_json::Map<String, Value>, sender: &Value, me: &st
 }
 
 /// A message's state items, one per line: key = value · who · when · rev.
-fn state_lines(items: &serde_json::Map<String, Value>) -> String {
+pub(crate) fn state_lines(items: &serde_json::Map<String, Value>) -> String {
     let mut out = String::new();
     for (key, it) in items {
         let v = serde_json::to_string(&it["v"]).unwrap_or_default();
@@ -1138,6 +1138,11 @@ impl ReadsFor {
         matches!(self, ReadsFor::All)
     }
 
+    /// [`Self::all_among`], for `mafold room`: a room's read list names people.
+    pub(crate) fn all_named<'a>(&self, names: impl Iterator<Item = &'a str> + Clone) -> bool {
+        self.all_among(names)
+    }
+
     /// Is every one of this turn's people among `names`? Nobody in particular
     /// is among no one.
     fn all_among<'a>(&self, names: impl Iterator<Item = &'a str> + Clone) -> bool {
@@ -1216,6 +1221,21 @@ pub(crate) async fn ensure_may_open(client: &Client, conv: &str) {
     if !reads.is_all() && !matches!(own_room(client, conv, &reads).await, Own::Open) {
         not_theirs(&reads, conv);
     }
+}
+
+/// `own_room`, for `mafold room` given a message's id.
+pub(crate) async fn may_open_conv(client: &Client, conv: &str, reads: &ReadsFor) -> bool {
+    matches!(own_room(client, conv, reads).await, Own::Open)
+}
+
+/// The chat this turn is in, if it is a daemon turn.
+pub(crate) fn turn_conv_id() -> Option<String> {
+    turn_conv()
+}
+
+/// `not_theirs`, for `mafold room`.
+pub(crate) fn refuse_for(reads: &ReadsFor, label: &str) -> ! {
+    not_theirs(reads, label)
 }
 
 /// What a restricted turn hears when the room is not its people's to open.
