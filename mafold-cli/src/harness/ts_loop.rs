@@ -1,0 +1,851 @@
+//! A Mafold Harness turn whose loop is TypeScript: the working folder's
+//! `mafold.harness.ts`, written with `@mafold/harness` (ops 12-17
+//! «他要能够通过ts来拼一个完整的harness 能借力原本rust基建的»; flag `tsHarness`).
+//!
+//! Everything but the loop is what a Mafold Harness turn already builds in
+//! [`super::mafold_harness`] — fuel and runtime, the computer's tools and the
+//! server's, the session, Stop, the steer mailbox, the tap the reply is drawn
+//! from. This file finds the loop, runs it under Node, hands the built turn
+//! to mafold-harness's bridge, and serves what reaches past one turn
+//! ([`TsHost`], ops 12-17 «Outside the turn中间基本都是需要能做到的»).
+//!
+//! - **Read again on change.** A loop runs in its own Node process. By
+//!   default one per turn; a loop that says `keepAlive` stays up between
+//!   turns (its timers and memory with it) until a file it loaded changes,
+//!   it dies, or it is left behind at Stop. Either way: save the file, and
+//!   the next message runs the new code. Nothing to restart or release.
+//! - **The SDK is this CLI's.** `import "@mafold/harness"` resolves to the copy
+//!   carried in this binary (`mafold-harness/ts/src`), written out once per
+//!   version — always the one that speaks this CLI's protocol.
+//! - **The key stays here.** The process gets the shell's environment
+//!   ([`super::computer::shell_env`]: the fuel scrubbed), as `Bash` does; the
+//!   model steps it asks for are made by the daemon. A connection it uses
+//!   goes through this CLI's own `mafold connection` — the grant checked, the
+//!   secret masked in what comes back, `fetch` only to the hosts the file
+//!   names.
+//! - **Plugins from npm** (ops 12-19 «Both, one go»). A package the file
+//!   names and its folder doesn't hold is fetched here, into this agent's
+//!   own folder (`~/.mafold/harness-ts/plugins/<agent>`), with
+//!   `--ignore-scripts`: nothing of it runs but what the loop imports. What
+//!   the file loads is listed in the agent's settings, `[run] plugins` in
+//!   mafold.toml — where web ▸ the agent's Settings ▸ Plugins switches each
+//!   on or off, and where the loop hears which are off.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use mafold_harness::bridge::{self, Host};
+use mafold_harness::kernel;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use super::computer::SCRUB;
+use super::TurnProc;
+
+/// The flag (mafold-types `flags.rs`), read as the bot.
+pub const FLAG: &str = "tsHarness";
+
+/// The names a loop goes by in the working folder, first found wins.
+pub const ENTRIES: &[&str] = &["mafold.harness.ts", "mafold.harness.mts", "mafold.harness.js", "mafold.harness.mjs"];
+
+use mafold_harness::bridge::{SDK_HOOKS, SDK_INDEX, SDK_TYPES};
+
+/// What a turn answers when Node isn't here to run its loop.
+pub const NO_NODE: &str = "This agent's loop is TypeScript (mafold.harness.ts), and Node.js 22.18 or newer isn't installed on its computer, so nothing ran.";
+
+/// The most an agent's store holds, all keys together.
+const STORE_CAP: usize = 8 << 20;
+
+/// The loop in `workdir`, when it has one.
+pub fn entry(workdir: &str) -> Option<PathBuf> {
+    ENTRIES.iter().map(|n| Path::new(workdir).join(n)).find(|p| p.is_file())
+}
+
+fn mafold_dir() -> PathBuf {
+    crate::platform::home_dir().unwrap_or_else(std::env::temp_dir).join(".mafold").join("harness-ts")
+}
+
+/// The SDK as this binary carries it, on disk under `~/.mafold/harness-ts/<ver>/`.
+fn sdk_dir() -> std::io::Result<PathBuf> {
+    let dir = mafold_dir().join(format!("{}-{:016x}", env!("CARGO_PKG_VERSION"), sdk_hash()));
+    if !dir.join("hooks.mjs").is_file() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("index.mjs"), SDK_INDEX)?;
+        std::fs::write(dir.join("index.d.ts"), SDK_TYPES)?;
+        // Last: its presence says the others are whole.
+        std::fs::write(dir.join("hooks.mjs"), SDK_HOOKS)?;
+    }
+    Ok(dir)
+}
+
+fn sdk_hash() -> u64 {
+    fnv(SDK_INDEX.as_bytes()) ^ fnv(SDK_HOOKS.as_bytes())
+}
+
+fn fnv(s: &[u8]) -> u64 {
+    s.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// `file:///…` for `--import`, which takes a URL (a bare `C:\…` is a scheme).
+fn file_url(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+/// A process of ours with the shell's environment: the daemon's minus the
+/// fuel, this daemon's `mafold` first on PATH, the turn's own on top — what
+/// `Bash` runs with.
+fn shell_command(program: &Path, env: &[(String, String)]) -> tokio::process::Command {
+    let mut cmd = crate::platform::command(program);
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if SCRUB.iter().any(|p| k.starts_with(p)) {
+            cmd.env_remove(k.as_ref());
+        }
+    }
+    if let Some(path) = super::path_with_own_bin() {
+        cmd.env("PATH", path);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+// ── what reaches past one turn ──────────────────────────────────────────────
+
+/// What a loop is served beyond the turn's own parts — in a turn, and
+/// between turns for a loop kept alive (the last turn's).
+pub struct TsHost {
+    /// The agent's handle.
+    pub agent: String,
+    /// The daemon's own client, as the agent.
+    pub client: Option<crate::client::Client>,
+    /// The shell's environment for `mafold connection` (the turn's identity).
+    pub env: Vec<(String, String)>,
+}
+
+const HOST_SERVICES: &[&str] = &[
+    "store.get",
+    "store.set",
+    "store.keys",
+    "settings.read",
+    "settings.write",
+    "mafold.call",
+    "connections.call",
+    "connections.fetch",
+    "plugins.install",
+    "plugins.report",
+];
+
+#[async_trait::async_trait]
+impl Host for TsHost {
+    fn services(&self) -> Vec<String> {
+        HOST_SERVICES.iter().map(|s| s.to_string()).collect()
+    }
+
+    async fn call(&self, method: &str, p: &Value) -> Option<Result<Value, String>> {
+        let str_of = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        Some(match method {
+            "store.get" => store_get(&self.agent, &str_of("key")).map(|v| json!({ "value": v })),
+            "store.set" => store_set(&self.agent, &str_of("key"), p.get("value").cloned().unwrap_or(Value::Null)).map(|_| Value::Null),
+            "store.keys" => store_keys(&self.agent, &str_of("prefix")).map(|k| json!({ "keys": k })),
+            "settings.read" => settings_file(&self.agent, p["file"].as_str()).map(|(file, path)| {
+                json!({ "file": file, "path": path, "text": std::fs::read_to_string(&path).ok() })
+            }),
+            "settings.write" => match settings_file(&self.agent, p["file"].as_str()) {
+                Err(e) => Err(e),
+                Ok((file, path)) => match p["text"].as_str() {
+                    None => Err("settings.write needs text".into()),
+                    Some(text) => std::fs::write(&path, text)
+                        .map(|_| json!({ "file": file, "path": path }))
+                        .map_err(|e| format!("couldn't write {}: {e}", path.display())),
+                },
+            },
+            "mafold.call" => match &self.client {
+                None => Err("no Mafold client on this turn".into()),
+                Some(c) => {
+                    let method = str_of("method");
+                    if method.is_empty() {
+                        Err("mafold.call needs a method".into())
+                    } else {
+                        c.call(&method, p.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})))
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                }
+            },
+            "connections.call" => {
+                let params = p.get("params").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                self.mafold(&["connection", "call", &str_of("name"), &str_of("method"), "--params", &params.to_string(), "--json"]).await
+            }
+            "connections.fetch" => {
+                let request = p.get("request").cloned().unwrap_or_else(|| json!({}));
+                self.mafold(&["connection", "fetch", &str_of("name"), "--request", &request.to_string()]).await
+            }
+            "plugins.install" => self.install(&str_of("spec")).await,
+            "plugins.report" => plugins_report(&self.agent, &p["plugins"]),
+            _ => return None,
+        })
+    }
+}
+
+impl TsHost {
+    /// This CLI's own `mafold <args…>` in the shell's environment — the turn's
+    /// identity, so the grant a connection needs is checked as for `Bash` —
+    /// answered by the JSON line it prints last.
+    async fn mafold(&self, args: &[&str]) -> Result<Value, String> {
+        let exe = std::env::var_os("MAFOLD_DEV_SELF_EXE")
+            .map(PathBuf::from)
+            .or_else(|| crate::platform::current_exe().ok())
+            .ok_or("can't find this mafold")?;
+        let mut cmd = shell_command(&exe, &self.env);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(330), cmd.output())
+            .await
+            .map_err(|_| format!("`mafold {}` took too long", args[..2].join(" ")))?
+            .map_err(|e| format!("couldn't run mafold: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let why = err.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('·')).collect::<Vec<_>>().join(" ");
+            let why = why.strip_prefix("Error: ").unwrap_or(&why).to_string();
+            return Err(if why.is_empty() { format!("`mafold {}` failed", args[..2].join(" ")) } else { why.chars().take(600).collect() });
+        }
+        let last = stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("null");
+        Ok(serde_json::from_str(last).unwrap_or_else(|_| Value::String(stdout.trim().to_string())))
+    }
+}
+
+impl TsHost {
+    /// `npm install` one package into this agent's plugin folder — scripts
+    /// off, so fetching it runs nothing — one install at a time.
+    async fn install(&self, spec: &str) -> Result<Value, String> {
+        if !npm_spec_ok(spec) {
+            return Err(format!("{spec:?} isn't an npm package (a name, or name@version)"));
+        }
+        let npm = super::resolve("npm").ok_or_else(|| format!("npm isn't installed on this computer, so plugin {spec} can't be fetched"))?;
+        static ONE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _one = ONE.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let dir = plugins_dir(&self.agent);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+        if !dir.join("package.json").is_file() {
+            let _ = std::fs::write(dir.join("package.json"), "{ \"private\": true, \"description\": \"Plugins mafold fetched for this agent's mafold.harness.ts\" }\n");
+        }
+        let mut cmd = shell_command(&npm, &self.env);
+        cmd.args(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--save", spec])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output())
+            .await
+            .map_err(|_| format!("fetching {spec} took over 3 minutes"))?
+            .map_err(|e| format!("couldn't run npm: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let why: Vec<&str> = err.lines().map(str::trim).filter(|l| l.starts_with("npm error") || l.starts_with("npm ERR!")).take(4).collect();
+            return Err(format!("npm couldn't fetch {spec}: {}", if why.is_empty() { err.trim().chars().take(400).collect() } else { why.join(" ") }));
+        }
+        Ok(json!({ "dir": dir }))
+    }
+}
+
+/// Where the plugins fetched for `agent` live.
+pub fn plugins_dir(agent: &str) -> PathBuf {
+    mafold_dir().join("plugins").join(file_name(agent))
+}
+
+/// A name every computer can hold as a file name.
+fn file_name(agent: &str) -> String {
+    agent.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
+}
+
+/// An npm package by name, maybe with a version or range: never a path, a
+/// URL or a git remote — those are the file's own `import`s to make.
+pub(crate) fn npm_spec_ok(spec: &str) -> bool {
+    let (name, version) = match spec[1.min(spec.len())..].find('@') {
+        Some(at) => (&spec[..at + 1], Some(&spec[at + 2..])),
+        None => (spec, None),
+    };
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | '~'))
+    };
+    let name_ok = match name.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').is_some_and(|(scope, pkg)| part(scope) && part(pkg)),
+        None => part(name),
+    };
+    let version_ok = version.is_none_or(|v| {
+        !v.trim().is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=*|+-_".contains(c))
+    });
+    name_ok && version_ok && spec.len() <= 214
+}
+
+// ── which plugins: `[run] plugins` in the agent's mafold.toml ──────────────
+
+/// The key under `[run]` that lists them.
+const PLUGINS_KEY: &str = "plugins";
+
+/// What the loop loads this turn, into the agent's settings — each kept on
+/// or off as it was, a new one on — and back to the loop, which are off.
+/// With no settings on this computer (flag `spaceConfig` off): all on.
+fn plugins_report(agent: &str, rows: &Value) -> Result<Value, String> {
+    let Ok((_, path)) = settings_file(agent, None) else { return Ok(json!({ "on": {} })) };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let (next, on) = plugins_merge(&text, rows)?;
+    if let Some(next) = next {
+        std::fs::write(&path, next).map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
+    }
+    Ok(json!({ "on": on }))
+}
+
+/// `text` with `[run] plugins` brought up to `rows` (None: already says
+/// so), and each plugin's on/off. A plugin added in the settings (`npm =`,
+/// `mafold plugins add`) stays listed whether or not it loaded this turn.
+fn plugins_merge(text: &str, rows: &Value) -> Result<(Option<String>, serde_json::Map<String, Value>), String> {
+    let had = plugins_table(text)?;
+    let on_of = |id: &str| plugin_on(had.get(id));
+    let added: Vec<(&String, &str)> = had.iter().filter_map(|(k, v)| Some((k, v.get("npm")?.as_str()?))).collect();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut on = serde_json::Map::new();
+    let mut next = toml::value::Table::new();
+    for r in rows.as_array().into_iter().flatten() {
+        let Some(id) = r["id"].as_str().filter(|s| !s.trim().is_empty()) else { continue };
+        if r["failed"] == json!(true) {
+            // Didn't load this turn: as it was, if it was there.
+            if let Some(v) = had.get(id) {
+                next.insert(id.to_string(), v.clone());
+            }
+            continue;
+        }
+        // Loaded because the settings name it: listed under its own id from
+        // now on, switched as it was added.
+        let npm = r["npm"].as_str().filter(|s| !s.trim().is_empty());
+        let from_settings = npm.and_then(|spec| added.iter().find(|(_, s)| *s == spec)).map(|(k, _)| k.as_str());
+        let is_on = if had.contains_key(id) { on_of(id) } else { from_settings.map_or(true, on_of) };
+        taken.extend(from_settings);
+        let mut t = toml::value::Table::new();
+        t.insert("on".into(), toml::Value::Boolean(is_on));
+        if let Some(spec) = npm {
+            t.insert("npm".into(), toml::Value::String(spec.to_string()));
+        }
+        for k in ["from", "about"] {
+            if let Some(v) = r[k].as_str().map(|v| v.chars().take(140).collect::<String>()).filter(|v| !v.trim().is_empty()) {
+                t.insert(k.into(), toml::Value::String(v));
+            }
+        }
+        on.insert(id.to_string(), Value::Bool(is_on));
+        next.insert(id.to_string(), toml::Value::Table(t));
+    }
+    for (k, _) in added {
+        if !taken.contains(k.as_str()) && !next.contains_key(k) {
+            next.insert(k.clone(), had[k].clone());
+        }
+    }
+    if next == had {
+        return Ok((None, on));
+    }
+    Ok((Some(with_plugins(text, &next)?), on))
+}
+
+/// `[run] plugins` in a `mafold.toml`, as a table (empty: none).
+pub(crate) fn plugins_table(text: &str) -> Result<toml::value::Table, String> {
+    let doc: toml::Value = text.parse().map_err(|e| format!("{}: {e}", crate::settings::TOML))?;
+    Ok(doc.get("run").and_then(|r| r.get(PLUGINS_KEY)).and_then(toml::Value::as_table).cloned().unwrap_or_default())
+}
+
+/// A row of `[run] plugins` on or off: `x = false`, `x = { on = false }`; anything else is on.
+pub(crate) fn plugin_on(row: Option<&toml::Value>) -> bool {
+    match row {
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(toml::Value::Table(t)) => t.get("on").and_then(toml::Value::as_bool).unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// `text` with `[run] plugins` set to `table` (empty: the line gone), the
+/// rest of the file as it was — never a file the server couldn't read.
+pub(crate) fn with_plugins(text: &str, table: &toml::value::Table) -> Result<String, String> {
+    let line = if table.is_empty() { None } else { Some(format!("{PLUGINS_KEY} = {}", inline(&toml::Value::Table(table.clone())))) };
+    let out = with_run_line(text, PLUGINS_KEY, line.as_deref());
+    out.parse::<toml::Value>().map_err(|e| format!("couldn't list the plugins in {} ({e})", crate::settings::TOML))?;
+    Ok(out)
+}
+
+/// The npm plugins the settings add (`npm =`) and keep on: the loop loads
+/// them beside its file's own (facts `plugins_added`).
+fn plugins_added(agent: &str) -> Vec<String> {
+    let Ok((_, path)) = settings_file(agent, None) else { return vec![] };
+    let Ok(table) = plugins_table(&std::fs::read_to_string(path).unwrap_or_default()) else { return vec![] };
+    table.values().filter(|v| plugin_on(Some(v))).filter_map(|v| Some(v.get("npm")?.as_str()?.to_string())).collect()
+}
+
+/// A value on one line, tables inline — the way the server writes a `[run]`
+/// value back (mafold-api `space_config::to_toml`).
+fn inline(v: &toml::Value) -> String {
+    match v {
+        toml::Value::Table(t) => {
+            let key = |k: &str| {
+                if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    k.to_string()
+                } else {
+                    toml::Value::String(k.to_string()).to_string()
+                }
+            };
+            let rows: Vec<String> = t.iter().map(|(k, x)| format!("{} = {}", key(k), inline(x))).collect();
+            if rows.is_empty() {
+                "{}".into()
+            } else {
+                format!("{{ {} }}", rows.join(", "))
+            }
+        }
+        toml::Value::Array(a) => format!("[{}]", a.iter().map(inline).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+/// `text` with `key`'s line in `[run]` set to `line` (None: gone), the rest
+/// of the file — comments, order, other sections — as it was.
+fn with_run_line(text: &str, key: &str, line: Option<&str>) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let is_key = |l: &str| {
+        let t = l.trim_start();
+        let t = t.strip_prefix('"').and_then(|r| r.strip_prefix(key)).and_then(|r| r.strip_prefix('"')).or_else(|| t.strip_prefix(key));
+        t.is_some_and(|r| r.trim_start().starts_with('='))
+    };
+    match lines.iter().position(|l| l.trim() == "[run]") {
+        Some(at) => {
+            let end = (at + 1..lines.len()).find(|&j| lines[j].trim_start().starts_with('[')).unwrap_or(lines.len());
+            match ((at + 1..end).find(|&j| is_key(&lines[j])), line) {
+                (Some(j), Some(l)) => lines[j] = l.to_string(),
+                (Some(j), None) => {
+                    lines.remove(j);
+                }
+                (None, Some(l)) => lines.insert(at + 1, l.to_string()),
+                (None, None) => {}
+            }
+        }
+        None => {
+            if let Some(l) = line {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[run]".into());
+                lines.push(l.to_string());
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// `mafold.toml` or `prompt.md` in the agent's settings, as this computer
+/// keeps them (`crate::settings`). Written here, it goes up when the turn ends.
+pub(crate) fn settings_file(agent: &str, file: Option<&str>) -> Result<(String, PathBuf), String> {
+    let file = file.unwrap_or(crate::settings::TOML);
+    if file != crate::settings::TOML && file != crate::settings::PROMPT {
+        return Err(format!("the settings files are {} and {}", crate::settings::TOML, crate::settings::PROMPT));
+    }
+    let dir = crate::settings::dir(agent);
+    if !dir.is_dir() {
+        return Err("this agent's settings aren't kept on this computer (flag spaceConfig)".into());
+    }
+    Ok((file.to_string(), dir.join(file)))
+}
+
+// ── the agent's store: one JSON file, kept by the daemon ────────────────────
+
+fn store_path(agent: &str) -> PathBuf {
+    mafold_dir().join("store").join(format!("{}.json", file_name(agent)))
+}
+
+fn store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn store_read(path: &Path) -> serde_json::Map<String, Value> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn store_get(agent: &str, key: &str) -> Result<Value, String> {
+    let _held = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+    Ok(store_read(&store_path(agent)).remove(key).unwrap_or(Value::Null))
+}
+
+fn store_keys(agent: &str, prefix: &str) -> Result<Vec<String>, String> {
+    let _held = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+    Ok(store_read(&store_path(agent)).keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+}
+
+/// `value` null forgets the key.
+fn store_set(agent: &str, key: &str, value: Value) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("store keys can't be empty".into());
+    }
+    let _held = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let path = store_path(agent);
+    let mut all = store_read(&path);
+    if value.is_null() {
+        all.remove(key);
+    } else {
+        all.insert(key.to_string(), value);
+    }
+    let bytes = serde_json::to_vec(&all).map_err(|e| e.to_string())?;
+    if bytes.len() > STORE_CAP {
+        return Err(format!("the store would hold {} MB; it holds {} MB at most", bytes.len() >> 20, STORE_CAP >> 20));
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    // Whole or not at all: a crash mid-write leaves the old store.
+    let tmp = path.with_extension(format!("json.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("couldn't save the store: {e}"))
+}
+
+// ── the loop's process ──────────────────────────────────────────────────────
+
+/// One Node process running a loop: the lines to it, and where the lines
+/// from it go — the turn being served, or (between turns) the host.
+struct LoopProc {
+    pid: Option<u32>,
+    to_loop: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// The turn being served: every line from the loop goes to it.
+    turn: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    /// Who answers the loop between turns — the last turn's host.
+    host: Arc<Mutex<Option<Arc<TsHost>>>>,
+    /// The loop said `keepAlive` (its `hello`).
+    keep: Arc<AtomicBool>,
+    /// The files it loaded (its `hello`), and what they looked like then.
+    sources: Arc<Mutex<Option<(Vec<PathBuf>, u64)>>>,
+    alive: Arc<AtomicBool>,
+    tail: Arc<Mutex<Vec<String>>>,
+    child: tokio::sync::Mutex<tokio::process::Child>,
+    _guard: super::ChildGuard,
+}
+
+impl LoopProc {
+    fn spawn(node: &Path, sdk: &Path, entry: &Path, workdir: &str, env: &[(String, String)]) -> Result<Arc<Self>, String> {
+        let mut cmd = shell_command(node, env);
+        cmd.arg("--no-warnings").arg("--import").arg(file_url(&sdk.join("hooks.mjs"))).arg(entry);
+        cmd.current_dir(workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| super::spawn_err("node", workdir, e).to_string())?;
+        let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            return Err("couldn't open the TypeScript loop's pipes".into());
+        };
+        let (to_loop, mut lines_out) = mpsc::unbounded_channel::<String>();
+        let p = Arc::new(LoopProc {
+            pid: child.id(),
+            _guard: super::ChildGuard::new(child.id()),
+            to_loop: Mutex::new(Some(to_loop.clone())),
+            turn: Arc::new(Mutex::new(None)),
+            host: Arc::new(Mutex::new(None)),
+            keep: Arc::new(AtomicBool::new(false)),
+            sources: Arc::new(Mutex::new(None)),
+            alive: Arc::new(AtomicBool::new(true)),
+            tail: Arc::new(Mutex::new(Vec::new())),
+            child: tokio::sync::Mutex::new(child),
+        });
+        // To the loop, in order. Ends when every sender is gone: its stdin
+        // closes, and the SDK leaves.
+        tokio::spawn(async move {
+            while let Some(mut line) = lines_out.recv().await {
+                line.push('\n');
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        // What it prints is its own log: the daemon's, line by line.
+        let name = entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tail = p.tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                eprintln!("[{name}] {l}");
+                let mut t = tail.lock().unwrap();
+                t.push(l);
+                if t.len() > 20 {
+                    t.remove(0);
+                }
+            }
+        });
+        let (turn, host, keep, sources, alive) = (p.turn.clone(), p.host.clone(), p.keep.clone(), p.sources.clone(), p.alive.clone());
+        let entry = entry.to_path_buf();
+        // Weak: only the process's own handle keeps its stdin open.
+        let to_loop = to_loop.downgrade();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let msg: Option<Value> = serde_json::from_str(&line).ok();
+                if let Some(m) = msg.as_ref().filter(|m| m["method"] == "hello" && m.get("id").is_none()) {
+                    keep.store(m["params"]["keep"] == json!(true), Ordering::Relaxed);
+                    let mut files: Vec<PathBuf> = m["params"]["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from).collect();
+                    files.push(entry.clone());
+                    files.sort();
+                    files.dedup();
+                    let stamp = stamp(&files);
+                    *sources.lock().unwrap() = Some((files, stamp));
+                    continue;
+                }
+                let at_turn = turn.lock().unwrap().clone();
+                if let Some(t) = at_turn {
+                    if t.send(line.clone()).is_ok() {
+                        continue;
+                    }
+                }
+                // Between turns: what a kept loop asks of its own accord.
+                let Some(m) = msg else { continue };
+                let h = host.lock().unwrap().clone();
+                let Some(reply) = to_loop.upgrade() else { continue };
+                tokio::spawn(async move { between_turns(m, h, reply).await });
+            }
+            alive.store(false, Ordering::Relaxed);
+            // The turn being served hears the process is gone.
+            turn.lock().unwrap().take();
+        });
+        Ok(p)
+    }
+
+    /// Done with it: its stdin closed so it can leave on its own, then killed.
+    async fn end(&self) {
+        self.to_loop.lock().unwrap().take();
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+    }
+
+    /// Still the same code it started with: alive, and no file it loaded changed.
+    fn fresh(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+            && self.sources.lock().unwrap().as_ref().is_some_and(|(files, at)| stamp(files) == *at)
+    }
+}
+
+/// What the files look like now: their times and sizes, and the SDK's.
+fn stamp(files: &[PathBuf]) -> u64 {
+    let mut h = sdk_hash();
+    for f in files {
+        let (t, n) = std::fs::metadata(f)
+            .map(|m| (m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0), m.len()))
+            .unwrap_or((0, 0));
+        h = h.rotate_left(7) ^ fnv(f.to_string_lossy().as_bytes()) ^ fnv(format!("{t}:{n}").as_bytes());
+    }
+    h
+}
+
+/// A kept loop's request between turns: the host's services answer it; the
+/// turn's own parts (model steps, tools, the reply) wait for a turn.
+async fn between_turns(m: Value, host: Option<Arc<TsHost>>, reply: mpsc::UnboundedSender<String>) {
+    let method = m["method"].as_str().unwrap_or_default().to_string();
+    if method == "log" {
+        eprintln!("[harness.ts] {}", m["params"]["text"].as_str().unwrap_or_default());
+        return;
+    }
+    let Some(id) = m.get("id").cloned() else { return };
+    let answered = match host {
+        Some(h) => h.call(&method, &m["params"]).await,
+        None => None,
+    };
+    let msg = match answered {
+        Some(Ok(v)) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+        Some(Err(e)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
+        None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("{method} needs a turn; between turns there are {}", HOST_SERVICES.join(", ")) } }),
+    };
+    let _ = reply.send(msg.to_string());
+}
+
+/// Loops kept alive between turns, by agent and file.
+fn kept() -> &'static Mutex<HashMap<String, Arc<LoopProc>>> {
+    static KEPT: OnceLock<Mutex<HashMap<String, Arc<LoopProc>>>> = OnceLock::new();
+    KEPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Run the turn's loop from `entry` on everything `turn` carries.
+pub async fn drive(
+    turn: kernel::Turn,
+    mut facts: Value,
+    entry: &Path,
+    workdir: &str,
+    host: TsHost,
+    proc: &TurnProc,
+) -> Result<bridge::Ended, String> {
+    let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
+    let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
+    let key = format!("{}\n{}", host.agent, entry.display());
+    // The kept loop for this agent and file, while it still runs the code on
+    // disk. In use by another turn (taken out of the map) ⇒ this turn gets
+    // its own process.
+    let held = kept().lock().unwrap().remove(&key);
+    let p = match held {
+        Some(p) if p.fresh() => p,
+        other => {
+            if let Some(stale) = other {
+                stale.end().await;
+            }
+            LoopProc::spawn(&node, &sdk, entry, workdir, &host.env)?
+        }
+    };
+    facts["plugins_dir"] = json!(plugins_dir(&host.agent));
+    facts["plugins_added"] = json!(plugins_added(&host.agent));
+    let host = Arc::new(host);
+    let _serving = proc.serve(p.pid);
+    *p.host.lock().unwrap() = Some(host.clone());
+    let (to_turn, mut incoming) = mpsc::unbounded_channel();
+    *p.turn.lock().unwrap() = Some(to_turn);
+    let out = p.to_loop.lock().unwrap().clone().ok_or("the TypeScript loop is closed")?;
+    let ended = bridge::serve(turn, facts, Some(&*host), &mut incoming, &out).await;
+    p.turn.lock().unwrap().take();
+    drop(out);
+
+    let abandoned = matches!(&ended, Ok(e) if e.abandoned);
+    if p.keep.load(Ordering::Relaxed) && p.alive.load(Ordering::Relaxed) && !abandoned {
+        if let Some(other) = kept().lock().unwrap().insert(key, p.clone()) {
+            tokio::spawn(async move { other.end().await });
+        }
+    } else {
+        // Done with it either way: a loop that answered has nothing left to
+        // do, and one that was left behind at Stop must not go on.
+        p.end().await;
+    }
+    let tail = p.tail.lock().unwrap().clone();
+    ended.map_err(|e| {
+        // A loop that died says why on its stderr: the reason, not just "ended".
+        match tail.iter().rev().find(|l| l.contains("Error")) {
+            Some(why) if e.contains("ended before") => format!("{e}: {}", why.trim()),
+            _ => e,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_loop_is_found_by_its_names_in_order() {
+        let dir = std::env::temp_dir().join(format!("ts-loop-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(entry(dir.to_str().unwrap()), None);
+        std::fs::write(dir.join("mafold.harness.mjs"), "").unwrap();
+        std::fs::write(dir.join("mafold.harness.ts"), "").unwrap();
+        assert_eq!(entry(dir.to_str().unwrap()), Some(dir.join("mafold.harness.ts")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_takes_a_file_url_on_every_platform() {
+        assert_eq!(file_url(Path::new("/home/a/.mafold/hooks.mjs")), "file:///home/a/.mafold/hooks.mjs");
+        assert_eq!(file_url(Path::new("C:\\Users\\a\\hooks.mjs")), "file:///C:/Users/a/hooks.mjs");
+        assert_eq!(file_url(Path::new("\\\\?\\C:\\Users\\a\\hooks.mjs")), "file:///C:/Users/a/hooks.mjs");
+    }
+
+    #[test]
+    fn a_changed_source_changes_the_stamp() {
+        let dir = std::env::temp_dir().join(format!("ts-loop-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.ts");
+        std::fs::write(&f, "1").unwrap();
+        let before = stamp(std::slice::from_ref(&f));
+        assert_eq!(stamp(std::slice::from_ref(&f)), before);
+        std::fs::write(&f, "22").unwrap();
+        assert_ne!(stamp(std::slice::from_ref(&f)), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_npm_names_are_fetched() {
+        for ok in ["mafold-plugin-x", "@acme/memory", "x@^1.2", "@acme/memory@>=0.1 <1", "y@latest"] {
+            assert!(npm_spec_ok(ok), "{ok}");
+        }
+        for bad in ["", "../x", "/abs/path", "git+https://github.com/a/b", "github:a/b", "X-Upper", "file:../x", "a b", "x@", "@acme", "x@$(rm -rf)"] {
+            assert!(!npm_spec_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_plugin_list_keeps_each_switch_and_the_rest_of_the_file() {
+        let file = "# ada · settings\n# keep me\n\n[run]\nmodel = \"opus\"\n\n[access]\nallow = [\"linsky\"]\n";
+        let rows = json!([
+            { "id": "memory", "from": "mafold-plugin-memory@1.0.0", "about": "Remembers" },
+            { "id": "shout", "from": "harness file" },
+        ]);
+        let (next, on) = plugins_merge(file, &rows).unwrap();
+        let next = next.expect("the list is new");
+        assert!(next.starts_with("# ada · settings\n# keep me\n\n[run]\nplugins = { "), "{next}");
+        assert!(next.contains("model = \"opus\"") && next.contains("allow = [\"linsky\"]"), "{next}");
+        assert_eq!(on, json!({ "memory": true, "shout": true }).as_object().unwrap().clone());
+
+        // Switched off on the web (the server wrote it back), then a new version.
+        let off = next.replace("memory = { about = \"Remembers\", from = \"mafold-plugin-memory@1.0.0\", on = true }", "memory = { on = false, from = \"mafold-plugin-memory@1.0.0\", about = \"Remembers\" }");
+        assert_ne!(off, next, "{next}");
+        let (again, on) = plugins_merge(&off, &rows).unwrap();
+        assert!(again.is_none(), "the same list writes nothing");
+        assert_eq!(on["memory"], json!(false));
+        let rows2 = json!([{ "id": "memory", "from": "mafold-plugin-memory@1.1.0", "about": "Remembers" }, { "id": "shout", "failed": true }]);
+        let (bumped, on) = plugins_merge(&off, &rows2).unwrap();
+        let bumped = bumped.unwrap();
+        assert!(bumped.contains("mafold-plugin-memory@1.1.0") && bumped.contains("on = false"), "{bumped}");
+        assert!(bumped.contains("shout = {"), "a plugin that didn't load this turn keeps its line: {bumped}");
+        assert_eq!(on.get("shout"), None);
+
+        // No [run] yet: one is added at the end.
+        let (added, _) = plugins_merge("[chat.\"DM\"]\nid = \"4b62044f-3993-4376-8402-4d8b26df5924\"\n", &rows).unwrap();
+        let added = added.unwrap();
+        assert!(added.contains("\n\n[run]\nplugins = {"), "{added}");
+        added.parse::<toml::Value>().unwrap();
+
+        // Nothing loaded any more: the line goes.
+        let (gone, _) = plugins_merge(&next, &json!([])).unwrap();
+        assert!(!gone.unwrap().contains("plugins ="));
+    }
+
+    #[test]
+    fn a_plugin_added_in_the_settings_stays_listed_and_moves_to_its_id_once_loaded() {
+        let file = "[run]\nplugins = { mafold-plugin-memory = { on = false, npm = \"mafold-plugin-memory@^1\" } }\n";
+        // Off, so the loop didn't load it: kept as it was.
+        let (same, on) = plugins_merge(file, &json!([])).unwrap();
+        assert!(same.is_none() && on.is_empty());
+        // Loaded (on again by hand): listed by its id, switched as it was added.
+        let file = file.replace("on = false", "on = true");
+        let rows = json!([{ "id": "memory", "from": "mafold-plugin-memory@1.2.0", "npm": "mafold-plugin-memory@^1" }]);
+        let (next, on) = plugins_merge(&file, &rows).unwrap();
+        let next = next.unwrap();
+        let t = plugins_table(&next).unwrap();
+        assert_eq!(t.keys().collect::<Vec<_>>(), vec!["memory"]);
+        assert_eq!(t["memory"]["npm"].as_str(), Some("mafold-plugin-memory@^1"));
+        assert_eq!(on["memory"], json!(true));
+        // Failed to load this turn: still listed.
+        let (kept, _) = plugins_merge(&next, &json!([{ "id": "mafold-plugin-memory@^1", "failed": true }])).unwrap();
+        assert!(kept.is_none());
+    }
+
+    #[test]
+    fn the_store_keeps_values_by_key_and_forgets_on_null() {
+        let agent = format!("store-test-{}", uuid::Uuid::new_v4().simple());
+        assert_eq!(store_get(&agent, "n").unwrap(), Value::Null);
+        store_set(&agent, "n", json!(1)).unwrap();
+        store_set(&agent, "notes/a", json!({ "x": [1, 2] })).unwrap();
+        assert_eq!(store_get(&agent, "n").unwrap(), json!(1));
+        assert_eq!(store_keys(&agent, "notes/").unwrap(), ["notes/a"]);
+        store_set(&agent, "n", Value::Null).unwrap();
+        assert_eq!(store_get(&agent, "n").unwrap(), Value::Null);
+        assert!(store_set(&agent, "", json!(1)).is_err());
+        let _ = std::fs::remove_file(store_path(&agent));
+    }
+}

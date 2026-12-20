@@ -1,0 +1,16 @@
+{
+  "name": "@mafold/harness",
+  "version": "0.2.0",
+  "description": "Write a Mafold Harness loop in TypeScript, on the Rust harness's fuel, tools, session and cards",
+  "license": "MIT",
+  "type": "module",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": { "types": "./src/index.d.ts", "import": "./src/index.mjs" }
+  },
+  "files": ["src", "README.md"],
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
