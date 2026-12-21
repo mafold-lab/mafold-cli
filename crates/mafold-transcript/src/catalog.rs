@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(lines, "Made for a job:\n  mafold/media — pictures from pages you read\n  mafold/cite — A source pill.\n");
         assert!(!lines.contains("mafold/kline") && !lines.contains("mafold/fold"), "{lines}");
         assert_eq!(brief_of(&menu[3]), None);
-        let long = offer("mafold/browse", Some(&json!({"doc": "Your own brain card: where you run. More."})), |_| true).unwrap();
+        let long = offer("mafold/agent-brain", Some(&json!({"doc": "Your own brain card: where you run. More."})), |_| true).unwrap();
         assert_eq!(brief_of(&long).as_deref(), Some("Your own brain card"));
         let short = offer("x/y", Some(&json!({"doc": "A game: two seats."})), |_| true).unwrap();
         assert_eq!(brief_of(&short).as_deref(), Some("A game: two seats."), "a clause under 15 characters says too little");

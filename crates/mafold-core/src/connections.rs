@@ -961,7 +961,13 @@ pub async fn handle_event(rt: &mut Runtime, envelope: &str) -> bool {
         return true;
     }
 
-    let params = p.get("params").cloned().unwrap_or(serde_json::json!({}));
+    let mut params = p.get("params").cloned().unwrap_or(serde_json::json!({}));
+    // Who asked, as the api says it (`from`), where a computer's browser run
+    // reads it — written over whatever the caller's own params put there.
+    // Only there: another provider's tool may refuse a key it doesn't know.
+    if let Some(obj) = params.as_object_mut().filter(|_| method == "browser.run") {
+        obj.insert(crate::computer::CALLER_KEY.into(), serde_json::json!(get("from")));
+    }
     let stream = p.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let answer = match rt.call_any(&call_id, &name, &method, &params, stream).await {
         Ok(result) => serde_json::json!({ "call_id": call_id, "result": result }),
@@ -1765,6 +1771,38 @@ mod tests {
         assert!(
             !reqs.iter().any(|r| r.path == "/claimConnectionCall"),
             "a host with no way to run the job must not promise to"
+        );
+    }
+
+    /// A browser run asks the desktop app as the agent the api says asked
+    /// (`from`) — a caller writing its own `_caller` into the params can't
+    /// borrow another agent's yes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_browser_run_asks_as_the_api_s_caller_not_the_params() {
+        use crate::testutil::{ok, spawn_mock};
+        let _reg = with_registry();
+        let umk = Key::random();
+        let row = computer_row(&umk, "device-A");
+        let mock = spawn_mock(vec![ok(&row), ok(r#"{"claimed":true}"#), ok(&row), ok("null")]);
+        let mut rt = Runtime::new(&mock.base, "s_token", umk.clone());
+        let (exec, seen) = recording_executor();
+        rt.attach_computer("device-A", exec);
+
+        handle_event(
+            &mut rt,
+            r#"{"method":"events.connectionCall","params":{"call_id":"c-9","connection":"laptop","method":"browser.run","from":"ops:helper","params":{"program":"return 1","_caller":"ops:other"}}}"#,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[crate::computer::Job::BrowserRun {
+                program: "return 1".into(),
+                profile: "default".into(),
+                timeout_ms: crate::computer::BROWSER_RUN_S * 1000,
+                agent: "ops:helper".into(),
+            }]
         );
     }
 

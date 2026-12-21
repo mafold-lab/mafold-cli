@@ -5905,10 +5905,17 @@ async fn connect_and_run(
             // Brought up to date on this computer before the turn reads it;
             // its `memory/team.md` decides who leads when several were @-ed.
             let in_group_now = conv_is_group(&client, &chat_id, &chat_states).await.unwrap_or(false);
+            // How long the turn waits on its Space before it starts (ops 12-21
+            // «space读取延迟高吗» ⇒ «Measure first»): one line, before and after.
+            let synced_at = std::time::Instant::now();
             let space = if in_group_now { crate::team::sync(&client, &chat_id).await } else { None };
+            let group_ms = synced_at.elapsed().as_millis();
             // ── The agent's own settings (`crate::settings`, ops 12-09) ── its
             // files, brought here for the turn to read and change.
             let settings_dir = crate::settings::sync(&client, &me_user).await;
+            if space.is_some() || settings_dir.is_some() {
+                println!("  space: synced before the turn in {} ms (group {group_ms}, settings {})", synced_at.elapsed().as_millis(), synced_at.elapsed().as_millis() - group_ms);
+            }
             let team_md = space.as_ref().and_then(|s| s.team.clone());
             // A person's message starts a team round; an agent @-ing several is
             // the lead handing on — the floor as it always was.
@@ -6476,12 +6483,17 @@ async fn connect_and_run(
                 }
             }
             // What the turn changed in the group's Space goes up.
+            let synced_at = std::time::Instant::now();
             if space.is_some() {
                 let _ = crate::team::sync(&client, &chat_id).await;
             }
+            let group_ms = synced_at.elapsed().as_millis();
             // And in its settings: read by the server as each file lands.
             if settings_dir.is_some() {
                 let _ = crate::settings::sync(&client, &me_user).await;
+            }
+            if space.is_some() || settings_dir.is_some() {
+                println!("  space: synced after the turn in {} ms (group {group_ms}, settings {})", synced_at.elapsed().as_millis(), synced_at.elapsed().as_millis() - group_ms);
             }
         });
         // (The cursor was already pinned when this frame's seq advanced — the
@@ -9630,9 +9642,15 @@ fn sites_advice(guest: bool) -> &'static str {
 /// `browserRuns`, ops 12-12): said only while the app lends it here — its
 /// key is in the mafold home — and never on a guest's turn, which can't use
 /// it: the tabs are the owner's, signed in where they are.
+///
+/// Where the app doesn't lend it, the line says so plainly (ops 12-21: an agent
+/// that heard nothing installed Playwright; another posted a card): no browser
+/// here, and the only one to use is the app's.
 fn browser_advice(guest: bool) -> &'static str {
-    if guest || !crate::flags::enabled("browserRuns") || !crate::browser::door_open() {
+    if guest || !crate::flags::enabled("browserRuns") {
         ""
+    } else if !crate::browser::door_open() {
+        BROWSER_CLOSED
     } else if crate::flags::enabled(FOLDED_FLAG) {
         BROWSER_BRIEF
     } else {
@@ -9643,7 +9661,13 @@ fn browser_advice(guest: bool) -> &'static str {
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`).";
+are (the API: `mafold browser run --help`). Never Playwright, Puppeteer or a browser of your own, never a card.";
+
+/// [`browser_advice`] where the desktop app here isn't lending its browser.
+const BROWSER_CLOSED: &str = "\n• No browser on this computer now: the Mafold desktop app here isn't lending its \
+browser (it does while it's open and signed in — then `mafold browser run`). A page you only read, fetch. For \
+anything that needs a real browser, ask your owner to open the Mafold desktop app on this computer; never \
+install Playwright, Puppeteer or Chrome, and never post a card to browse for you.";
 
 const BROWSER_ADVICE: &str = "\n\nTHE BROWSER ON THIS COMPUTER: the Mafold desktop app here lends you its \
 browser. Write the whole job as one JavaScript program and hand it over once, `mafold browser run job.js` (`-` \
@@ -9651,7 +9675,8 @@ reads stdin): it runs in tabs the app opens in the background of your owner's ta
 and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
 your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
 a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. The whole API: \
-`mafold browser run --help`.";
+`mafold browser run --help`. This is the browser to use: never install Playwright, Puppeteer or a browser of \
+your own, and never post a card to browse for you.";
 
 /// [`SITES_ADVICE`] as a line of the short preamble: where an app's data
 /// lives is the help library's `apps`, the backend's steps are
@@ -16356,7 +16381,7 @@ mod inbound_file_tests {
         account_options, attachment_label, cards_from_list, expression_label, expression_note, expression_tag,
         file_cache_name, flatten_body_records, forum_channels_advice, human_size, mafold_preamble, topped_up,
         computer_advice, computer_line, mail_advice, mail_line, settings_advice, sites_advice, MAIL_ADVICE, MAIL_GUEST,
-        browser_advice, BROWSER_ADVICE, BROWSER_BRIEF,
+        browser_advice, BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED,
     };
     use serde_json::{json, Value};
 
@@ -16734,7 +16759,8 @@ mod inbound_file_tests {
 
     /// The desktop app's browser (ops 12-12): taught as one program handed
     /// over once, its pictures attached, a person's step asked for — and
-    /// never to a guest, nor where the app doesn't lend it (no flag, no key).
+    /// never to a guest nor without the flag; where the app doesn't lend it
+    /// (no key), a line that says there is no browser here and what not to do.
     #[test]
     fn the_browser_line_teaches_one_program_and_skips_guests() {
         for line in [BROWSER_ADVICE, BROWSER_BRIEF] {
@@ -16745,9 +16771,19 @@ mod inbound_file_tests {
         for want in ["whole job as one JavaScript program", "mafold attach", "browser.ask(", "password field", "asks your owner once"] {
             assert!(BROWSER_ADVICE.contains(want), "missing {want:?} in {BROWSER_ADVICE}");
         }
+        for line in [BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED] {
+            for want in ["Playwright", "Puppeteer", "never"] {
+                assert!(line.contains(want), "missing {want:?} in {line}");
+            }
+        }
+        for want in ["isn't lending", "open the Mafold desktop app", "card"] {
+            assert!(BROWSER_CLOSED.contains(want), "missing {want:?} in {BROWSER_CLOSED}");
+        }
         assert_eq!(browser_advice(true), "");
-        if !crate::flags::enabled("browserRuns") || !crate::browser::door_open() {
+        if !crate::flags::enabled("browserRuns") {
             assert_eq!(browser_advice(false), "");
+        } else if !crate::browser::door_open() {
+            assert_eq!(browser_advice(false), BROWSER_CLOSED);
         }
         assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("mafold browser"), "per turn, not in the preamble");
     }
@@ -16887,7 +16923,6 @@ mod folded_preamble_tests {
             ("mafold/cite", include_str!("../../cards/cite/mafold.card.json")),
             ("mafold/moment-draft", include_str!("../../cards/moment-draft/mafold.card.json")),
             ("mafold/cover-draft", include_str!("../../cards/cover-draft/mafold.card.json")),
-            ("mafold/browse", include_str!("../../cards/browse/mafold.card.json")),
             ("mafold/standup", include_str!("../../cards/standup/mafold.card.json")),
             ("mafold/xiangqi", include_str!("../../cards/xiangqi/mafold.card.json")),
             ("mafold/agent-brain", include_str!("../../cards/agent-brain/mafold.card.json")),

@@ -46,8 +46,79 @@ async fn run(job: Job) -> Result<Value> {
         Job::Spawn { cmd, cwd } => spawn(&cmd, cwd.as_deref()).await,
         Job::Status { task_id, tail } => status(&task_id, tail),
         Job::Kill { task_id } => kill(&task_id),
+        Job::BrowserRun { program, profile, timeout_ms, agent } => {
+            browser_run(program, profile, timeout_ms, agent).await
+        }
+        Job::BrowserStatus { run_id } => browser_status(&run_id),
     };
     signed(done)
+}
+
+// ── browser.run ───────────────────────────────────────────────────────────
+
+/// How long `browser.run` waits for the program before it answers with a run
+/// id instead: inside the api's 30 s park, like `shell.exec`'s cap.
+const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+type BrowserEnd = tokio::sync::watch::Receiver<Option<Value>>;
+
+/// The runs `browser.run` answered for before they ended, by run id. In this
+/// process only: a run is a connection to the desktop app, and it ends with
+/// the process that holds it.
+fn browser_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, BrowserEnd>> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, BrowserEnd>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+/// `mafold browser run`, for an agent on the other end of this machine's
+/// `computer` connection: the same door to the desktop app (browser.rs), asked
+/// as the agent the api names, so the app asks the person about that agent.
+async fn browser_run(program: String, profile: String, timeout_ms: u64, agent: String) -> Result<Value> {
+    if program.len() > crate::browser::MAX_PROGRAM {
+        return Err(format!(
+            "the program is {} bytes; the app takes {} at most",
+            program.len(),
+            crate::browser::MAX_PROGRAM
+        ));
+    }
+    if !crate::browser::profile_ok(&profile) {
+        return Err("profile: `default`, or a profile's id as the app names it (p- and 8 hex digits)".into());
+    }
+    if !crate::browser::door_open() {
+        return Err(format!(
+            "{}. Ask your owner to open the Mafold desktop app on this computer and sign in — never install a \
+             browser or Playwright instead",
+            crate::browser::NO_APP
+        ));
+    }
+    let ask = crate::browser::Ask { agent, program, profile, timeout_ms, out: None };
+    let (tx, mut end) = tokio::sync::watch::channel(None);
+    tokio::spawn(async move {
+        let _ = tx.send(Some(crate::browser::run_collected(ask).await));
+    });
+    if let Ok(Ok(v)) = tokio::time::timeout(BROWSER_WAIT, end.wait_for(Option::is_some)).await {
+        return Ok(v.clone().unwrap_or_default());
+    }
+    let id = new_task_id();
+    browser_runs().lock().unwrap().insert(id.clone(), end);
+    Ok(json!({
+        "run_id": id,
+        "running": true,
+        "note": "the program is still going in the desktop app: read its end with browser.status",
+    }))
+}
+
+fn browser_status(run_id: &str) -> Result<Value> {
+    let mut runs = browser_runs().lock().unwrap();
+    let end = runs
+        .get(run_id)
+        .ok_or_else(|| format!("no browser run `{run_id}` here (it ended and was read, or this machine's mafold restarted)"))?;
+    let Some(v) = end.borrow().clone() else {
+        return Ok(json!({ "run_id": run_id, "running": true }));
+    };
+    runs.remove(run_id);
+    Ok(v)
 }
 
 /// Which process ran this, and with what rights. A command runs with exactly

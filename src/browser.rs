@@ -3,8 +3,8 @@
 //! ego lite). The agent hands the whole job over once, as JavaScript, and the
 //! app runs it beside its browser, in tabs it opens in the background of the
 //! person's tab row (mafold-desktop src/main/browserRuns/). What comes back:
-//! what the program logged, the pictures it took, and what it returned. One
-//! trip, where `mafold/browse` makes a round trip through the server per step.
+//! what the program logged, the pictures it took, and what it returned: one
+//! trip for the whole job, not one a step.
 //!
 //! The door is a socket only this account on this computer can open — a Unix
 //! socket, or on Windows a named pipe — named in a key file the app writes to
@@ -40,7 +40,7 @@ const RUN_ID: &str = "cli";
 const RUN_S: u64 = 600;
 const MAX_RUN_S: u64 = 3600;
 /// The longest program the app takes (plan.ts `MAX_PROGRAM`).
-const MAX_PROGRAM: usize = 256 * 1024;
+pub(crate) const MAX_PROGRAM: usize = 256 * 1024;
 
 #[derive(Subcommand)]
 pub enum BrowserCmd {
@@ -153,7 +153,7 @@ pub fn door_open() -> bool {
 }
 
 /// What a desktop app with no key here means, said once.
-const NO_APP: &str = "the Mafold desktop app on this computer isn't lending its browser now: it does while it's open and \
+pub(crate) const NO_APP: &str = "the Mafold desktop app on this computer isn't lending its browser now: it does while it's open and \
 signed in, for an account with agent browser runs on";
 
 pub fn read_key(path: &Path) -> Result<DoorKey> {
@@ -229,13 +229,25 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
     }
 }
 
+/// One run, start to end, as one JSON answer (`--json`'s shape) — for the
+/// `computer` connection's `browser.run` (computer.rs), which asks as the
+/// agent the api names rather than as this process.
+pub(crate) async fn run_collected(ask: Ask) -> Value {
+    let mut said = Collected::default();
+    let ended = match read_key(&key_path()) {
+        Ok(key) => talk_to(&key, &ask, &mut said).await,
+        Err(e) => Err(e),
+    };
+    said.json(&ended)
+}
+
 /// Who knocks: this identity's username (an agent's `owner:name`).
 async fn whoami(client: &Client) -> Result<String> {
     let me = client.me().await.context("asking the server who this is")?;
     me["username"].as_str().map(str::to_string).context("getMe returned no username")
 }
 
-fn profile_ok(p: &str) -> bool {
+pub(crate) fn profile_ok(p: &str) -> bool {
     p == "default" || (p.len() == 10 && p.starts_with("p-") && p[2..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
 }
 
@@ -256,7 +268,7 @@ pub enum Ended {
 }
 
 /// What a run says on its way, as it comes.
-pub trait Hear {
+pub trait Hear: Send {
     fn run(&mut self, _run: &str) {}
     fn log(&mut self, text: &str);
     fn state(&mut self, state: &str, why: Option<&str>);

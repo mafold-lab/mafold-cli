@@ -1387,28 +1387,6 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
-    // ops 11-14: an agent uses a site tab on the desktop app, with its cursor
-    // on the site and real clicks (mafold-use). The `mafold/browse` card asks;
-    // the shell's own dialog lets it in (cap `site-agent`). Needs `inAppBrowser`.
-    // Web reads it (mafold-web lib/agentTabs.ts); the api reads it for whether
-    // an agent is offered the card (the manifest's `agent.flag`).
-    FlagMeta {
-        key: "agentTabs",
-        default: false,
-        dev_default: true,
-        label: "Agents can use a tab in the desktop app",
-        description: "On the desktop app, an agent's mafold/browse card can open a site tab and, once \
-                      you allow it in the app's own dialog, look at the site and click, type and \
-                      scroll in it, with its cursor drawn on the site and a Stop bar over it. Never \
-                      a password field, never another tab. Needs links in the app (inAppBrowser) and \
-                      a shell that offers it. Agents are told about the card only where this is on \
-                      for their owner (listCards `offered`). Off = the card says it can't open a \
-                      tab here, and agents aren't offered it.",
-        owner: "ops",
-        added: "2026-11",
-        clients: &[Web],
-        server: ClosedWithoutRecord,
-    },
     // ops 12-12 (after ego lite): an agent on the computer hands its whole
     // browser program to the desktop app once (`mafold browser run`), and it
     // runs in tabs the app opens in the background of the person's tab row.
@@ -2407,6 +2385,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-21 in DEV #Garden gallery 改版: «Garden要做成纯gallery样式 那个space行
+    // 和 Now - Space - 的那一行 都准备去掉 变成其中的组件 右上角的搜索和+ 变成(edit)»,
+    // then «A · Wall» of three demo directions. Rides on gardenHome.
+    FlagMeta {
+        key: "gardenGallery",
+        default: false,
+        dev_default: false,
+        label: "My Garden: one wall",
+        description: "With gardenHome on, My Garden in the chat list is one wall: the Spaces row \
+                      and the Now · Space · Works · Saved · Invite strip become cards on it (Spaces, \
+                      Space, Works, Invite, beside the wallet, visitors and saved cards), each opening \
+                      its page under a ‹ My Garden crumb. The header's search and + become Edit: \
+                      cards wiggle, − takes one off, + puts it back, Done keeps it. Off = the \
+                      tabbed Now as gardenHome has it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
         server: NotRead,
     },
     // ops 12-01 「memory这个应该是原生存储到space, 而不是map」, then «Start

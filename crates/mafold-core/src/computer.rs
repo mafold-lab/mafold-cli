@@ -61,7 +61,29 @@ pub enum Job {
     /// a shell that forked children and exited would otherwise leave them
     /// running under a task that reports itself dead.
     Kill { task_id: String },
+    /// A JavaScript program for the browser of the Mafold desktop app on this
+    /// machine (`mafold browser run`'s, over the same door): `agent` is who
+    /// asked — the api's `from`, never the caller's own word — and is the name
+    /// the app asks the person about.
+    BrowserRun {
+        program: String,
+        profile: String,
+        timeout_ms: u64,
+        agent: String,
+    },
+    /// A browser run still going when `browser.run` had to answer: its end.
+    BrowserStatus { run_id: String },
 }
+
+/// The key under which a host hands the asker (the api's `from`) to
+/// [`parse`]. Whatever a caller put there itself is overwritten first
+/// (`connections::handle_event`), so a call can't name another agent.
+pub const CALLER_KEY: &str = "_caller";
+
+/// How long a browser program may take unless the call says (seconds; the
+/// desktop app's `RUN_MS`), and at most.
+pub const BROWSER_RUN_S: u64 = 600;
+pub const MAX_BROWSER_RUN_S: u64 = 3600;
 
 /// Lines of output `shell.status` returns when the caller names no `tail`.
 pub const DEFAULT_TAIL: usize = 200;
@@ -121,6 +143,27 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
                 .unwrap_or(DEFAULT_TAIL),
         }),
         "shell.kill" => Ok(Job::Kill { task_id: task_id()? }),
+        "browser.run" => Ok(Job::BrowserRun {
+            program: params
+                .get("program")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("{method} needs `program` — the JavaScript to run"))?,
+            profile: str_of("profile").unwrap_or_else(|| "default".into()),
+            timeout_ms: params
+                .get("timeout_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(BROWSER_RUN_S)
+                .clamp(1, MAX_BROWSER_RUN_S)
+                * 1000,
+            agent: str_of(CALLER_KEY)
+                .ok_or_else(|| format!("{method}: this call doesn't say who asked, so the app can't ask the person about them"))?,
+        }),
+        "browser.status" => Ok(Job::BrowserStatus {
+            run_id: str_of("run_id")
+                .ok_or_else(|| format!("{method} needs `run_id`, as returned by browser.run"))?,
+        }),
         other => Err(format!(
             "`{other}` is not something a computer offers — it has {}",
             METHODS
@@ -183,7 +226,49 @@ pub const METHODS: &[Method] = &[
         schema: kill_schema,
         read_only: false,
     },
+    Method {
+        name: "browser.run",
+        description: "Use the web on this machine: run one JavaScript program in the browser of the \
+                      Mafold desktop app here, in tabs it opens in the background of the owner's tab \
+                      row, signed in where they are. Never install Playwright, Puppeteer or a browser \
+                      for this. The program is the body of an async function with `browser.open(url)` → \
+                      tab, `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
+                      `console.log`, `sleep(ms)`; a tab has goto, look (→ text + items with refs), \
+                      click(ref|words), fill(target, text), type, key, scroll, wait, read, shot(name), \
+                      close. Never a password field. Returns {ok, value | error, log, shots (paths on \
+                      this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
+                      end with browser.status. The app asks the owner once before an agent's first run.",
+        schema: browser_run_schema,
+        read_only: false,
+    },
+    Method {
+        name: "browser.status",
+        description: "How a browser.run that was still going ended: the same answer browser.run gives, \
+                      or {running: true} while it goes on.",
+        schema: browser_status_schema,
+        read_only: true,
+    },
 ];
+
+fn browser_run_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "program": { "type": "string", "description": "The JavaScript: the body of an async function; what it returns comes back as `value`." },
+            "profile": { "type": "string", "description": "Which of the owner's browser profiles: `default`, or a profile id (`p-` and 8 hex digits)." },
+            "timeout_s": { "type": "integer", "description": "Seconds the program may take: 1–3600. Default 600." },
+        },
+        "required": ["program"],
+    })
+}
+
+fn browser_status_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "run_id": { "type": "string" } },
+        "required": ["run_id"],
+    })
+}
 
 fn exec_schema() -> Value {
     json!({
@@ -273,6 +358,20 @@ pub fn catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser run asks as the agent the api named (`_caller`, written by
+    /// `handle_event`), never as nobody; its seconds are clamped like exec's.
+    #[test]
+    fn a_browser_run_names_who_asked_and_clamps_its_time() {
+        let job = parse("browser.run", &json!({ "program": "return 1", "timeout_s": 99_999, CALLER_KEY: "ops:bot" })).unwrap();
+        assert_eq!(
+            job,
+            Job::BrowserRun { program: "return 1".into(), profile: "default".into(), timeout_ms: MAX_BROWSER_RUN_S * 1000, agent: "ops:bot".into() }
+        );
+        assert!(parse("browser.run", &json!({ "program": "return 1" })).unwrap_err().contains("who asked"));
+        assert!(parse("browser.run", &json!({ CALLER_KEY: "ops:bot" })).unwrap_err().contains("program"));
+        assert!(owns_method("browser.run") && owns_method("browser.status"));
+    }
 
     #[test]
     fn a_timeout_beyond_the_relay_budget_is_clamped_not_refused() {
