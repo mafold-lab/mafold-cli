@@ -68,7 +68,7 @@ pub enum GardenCmd {
         #[arg(long)]
         user: Option<String>,
     },
-    /// Set the wall's order and what's taken off it (needs «arrange»).
+    /// Set the wall's order, what's taken off it and which cards are two columns wide (needs «arrange»).
     Arrange {
         #[arg(long)]
         user: Option<String>,
@@ -78,6 +78,9 @@ pub enum GardenCmd {
         /// Wall keys taken off, comma-separated.
         #[arg(long, value_delimiter = ',')]
         hidden: Option<Vec<String>>,
+        /// Wall keys that take two columns, comma-separated — all of them; the rest take one.
+        #[arg(long, value_delimiter = ',')]
+        wide: Option<Vec<String>>,
     },
 }
 
@@ -131,11 +134,11 @@ pub async fn run(cmd: GardenCmd, client: &Client) -> Result<()> {
                 println!("✓ taken down");
             }
         }
-        GardenCmd::Arrange { user, wall, hidden } => {
-            if wall.is_none() && hidden.is_none() {
-                bail!("say --wall and/or --hidden");
+        GardenCmd::Arrange { user, wall, hidden, wide } => {
+            if wall.is_none() && hidden.is_none() && wide.is_none() {
+                bail!("say --wall, --hidden and/or --wide");
             }
-            let mut body = json!({ "user": user, "wall": wall, "hidden": hidden });
+            let mut body = json!({ "user": user, "wall": wall, "hidden": hidden, "wide": wide });
             asking(&mut body);
             let r = client.call("gardenArrange", body).await?;
             if !answered(&r) {
@@ -192,6 +195,10 @@ fn print_wall(r: &Value) {
     let hidden = keys("hidden");
     if !hidden.is_empty() {
         println!("taken off: {hidden}");
+    }
+    let wide = keys("wide");
+    if !wide.is_empty() {
+        println!("two columns wide: {wide}");
     }
     let placed = o["placed"].as_array().cloned().unwrap_or_default();
     if placed.is_empty() {
