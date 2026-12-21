@@ -41,11 +41,19 @@ pub fn on() -> bool {
     crate::flags::enabled(FLAG)
 }
 
-/// `mafold.toml`, `prompt.md`, or `people/<person id>/mafold.toml` — the
-/// server's rule (mafold-api `drive/config.rs`), so nothing else is offered.
+/// `mafold.toml`, `prompt.md`, `people/<person id>/mafold.toml`, or
+/// `garden/<name>.json` (what a card it put on someone's Garden draws,
+/// `crate::garden`) — the server's rule (mafold-api `drive/config.rs`), so
+/// nothing else is offered.
 pub fn is_settings_path(path: &str) -> bool {
     if path == TOML || path == PROMPT {
         return true;
+    }
+    if let Some(name) = path.strip_prefix("garden/").and_then(|r| r.strip_suffix(".json")) {
+        return !name.is_empty()
+            && name.len() <= 64
+            && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
     }
     let Some((id, file)) = path.strip_prefix("people/").and_then(|r| r.split_once('/')) else { return false };
     file == TOML && uuid::Uuid::parse_str(id).is_ok()
@@ -303,11 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_kinds_of_file_are_settings() {
-        for yes in ["mafold.toml", "prompt.md", &format!("people/{ID}/mafold.toml")] {
+    fn only_the_four_kinds_of_file_are_settings() {
+        for yes in ["mafold.toml", "prompt.md", &format!("people/{ID}/mafold.toml"), "garden/usage.json"] {
             assert!(is_settings_path(yes), "{yes}");
         }
-        for no in ["notes.md", "people/linsky/mafold.toml", &format!("people/{ID}/notes.md"), &format!("people/{ID}/x/mafold.toml"), "skills/a/SKILL.md", "memory/team.md", "Mafold.toml"] {
+        for no in ["notes.md", "people/linsky/mafold.toml", &format!("people/{ID}/notes.md"), &format!("people/{ID}/x/mafold.toml"), "skills/a/SKILL.md", "memory/team.md", "Mafold.toml", "garden/Usage.json", "garden/a/b.json", "garden/usage.md", "garden/.json"] {
             assert!(!is_settings_path(no), "{no}");
         }
     }

@@ -2406,6 +2406,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: NotRead,
     },
+    // ops 12-21 in DEV #Garden gallery 改版: «这个garden能够让agent操作 需要一个garden
+    // 授权卡 并且 card可以放自定义的内容 比如做一个 opsdu:claudecode/usage卡», then
+    // «Place + arrange», «read from space», «grant和card是两套体系», «Build behind flag».
+    FlagMeta {
+        key: "gardenAgents",
+        default: false,
+        dev_default: false,
+        label: "My Garden: agents put up cards",
+        description: "Agents may put cards on the person's Garden wall once allowed on the consent \
+                      card's Garden kind (put up its own cards · arrange the wall). A placed card is \
+                      any published card, drawn with data from a file in the agent's Space \
+                      (garden/<name>.json). Taking the grant back leaves the cards where they are. \
+                      Keyed on the person whose Garden it is. Off = agents are refused.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: ClosedWithoutRecord,
+    },
     // ops 12-01 「memory这个应该是原生存储到space, 而不是map」, then «Start
     // step 1»: what an agent remembers about a person is its own Space's
     // files, people/<person id>/, moved over from the memory store the first

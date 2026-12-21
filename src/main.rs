@@ -38,6 +38,7 @@ mod drafts;
 mod drive;
 mod flagcmd;
 mod flags;
+mod garden;
 mod inline_draft;
 mod fuel;
 mod harness;
@@ -478,6 +479,13 @@ enum Cmd {
     D1 {
         #[command(subcommand)]
         cmd: d1::D1Cmd,
+    },
+    /// Cards on a person's Garden wall: put one up (any published card, drawing
+    /// a garden/<name>.json in your Space), take it down, arrange — once they
+    /// allow it on the consent card (`mafold garden ask`).
+    Garden {
+        #[command(subcommand)]
+        cmd: garden::GardenCmd,
     },
     /// Your mafold.app sites: deploy a folder, list, remove — and a site's own
     /// Worker (its backend, your D1 databases bound in).
@@ -1355,6 +1363,7 @@ async fn main() -> Result<()> {
         Cmd::Space { cmd } => team::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::D1 { cmd } => d1::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Sites { cmd } => sites::run(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Garden { cmd } => garden::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Video { cmd } => video::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Sandbox { cmd } => sandbox::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Browser { cmd } => browser::run(cmd, &Client::new(cli.base, token?)).await?,

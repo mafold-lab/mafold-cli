@@ -6488,8 +6488,10 @@ async fn connect_and_run(
                 let _ = crate::team::sync(&client, &chat_id).await;
             }
             let group_ms = synced_at.elapsed().as_millis();
-            // And in its settings: read by the server as each file lands.
-            if settings_dir.is_some() {
+            // And in its settings: read by the server as each file lands —
+            // a usage card it put on someone's Garden, read fresh first.
+            if let Some(dir) = &settings_dir {
+                crate::garden::refresh_usage(dir).await;
                 let _ = crate::settings::sync(&client, &me_user).await;
             }
             if space.is_some() || settings_dir.is_some() {
