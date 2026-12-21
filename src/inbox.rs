@@ -452,6 +452,82 @@ fn tools_of(arg: &str) -> Option<String> {
     (!t.is_empty() && !t.eq_ignore_ascii_case("default")).then(|| t.to_string())
 }
 
+/// The account's own settings: `[run]` of `mafold.toml` in its folder. A bot
+/// keeps these on the server (`getBot`) and in its settings file; a person has
+/// no record there (`getBot` answers "not an bot"), so the person's file lives
+/// with the person — the same keys a bot's `[run]` uses (`model`, `effort`,
+/// `fuel`), plus `harness`, which a bot keeps on its record. Flags on the
+/// command line win over the file, as they do for a bot (ops 12-20 «只改cli来做到»).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Settings {
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub fuel: Option<String>,
+}
+
+/// The file [`Settings`] are read from, in the account's folder.
+pub(crate) const SETTINGS_FILE: &str = "mafold.toml";
+
+impl Settings {
+    /// `[run]` of `text`; anything else in the file is left to whoever reads it
+    /// (the TypeScript loop's `[run] plugins`, comments, other sections).
+    pub(crate) fn parse(text: &str) -> Result<Settings> {
+        let doc: toml::Value = text.parse().context("not TOML")?;
+        let Some(run) = doc.get("run") else { return Ok(Settings::default()) };
+        let run = run.as_table().context("[run] should be a table")?;
+        let word = |k: &str| -> Result<Option<String>> {
+            match run.get(k) {
+                None => Ok(None),
+                Some(v) => {
+                    let s = v.as_str().with_context(|| format!("[run] `{k}` should be a string"))?.trim();
+                    Ok((!s.is_empty()).then(|| s.to_string()))
+                }
+            }
+        };
+        Ok(Settings { harness: word("harness")?, model: word("model")?, effort: word("effort")?, fuel: word("fuel")? })
+    }
+
+    /// The folder's file; none = nothing set. A file that doesn't parse is an
+    /// error, not an empty one: a typo must not quietly run something else.
+    pub(crate) fn load(workdir: &str) -> Result<Settings> {
+        let path = Path::new(workdir).join(SETTINGS_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Settings::parse(&text).with_context(|| path.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e).with_context(|| path.display().to_string()),
+        }
+    }
+
+    /// Mafold Harness on this computer's Claude Code login (`fuel = "claude"`).
+    pub(crate) fn on_claude(&self, harness_id: &str) -> bool {
+        is_mafold_harness(harness_id) && crate::fuel::is_claude(self.fuel.as_deref())
+    }
+
+    /// Why this loop can't run what the file says, if it can't. The inbox has
+    /// no reply to open a wallet key or a Go/Codex/own key about, so Mafold
+    /// Harness runs here on the Claude Code login alone.
+    pub(crate) fn refusal(&self, harness_id: &str) -> Option<String> {
+        if !is_mafold_harness(harness_id) {
+            return None;
+        }
+        match self.fuel.as_deref() {
+            Some(f) if crate::fuel::is_claude(Some(f)) => None,
+            Some(f) => Some(format!(
+                "{SETTINGS_FILE}: fuel = \"{f}\" — the inbox runs Mafold Harness on this computer's Claude Code login only (fuel = \"claude\")"
+            )),
+            None => Some(format!(
+                "{SETTINGS_FILE}: Mafold Harness needs its fuel — set [run] fuel = \"claude\" (this computer's Claude Code login)"
+            )),
+        }
+    }
+}
+
+/// Is `id` Mafold Harness, by any of the names it goes by (`mafold`, …)?
+fn is_mafold_harness(id: &str) -> bool {
+    harness::select(id).id() == harness::MAFOLD_HARNESS
+}
+
 /// The surface an inbox turn runs on: its process's name in the pool, and the
 /// key its session's `session_life` record is kept under.
 fn surface_of(me_lc: &str) -> String {
@@ -1855,7 +1931,8 @@ struct Ctx {
     /// The send guard's ledger ([`Seen`]), rewritten at the start of every turn.
     seen: PathBuf,
     /// Whether turns pick a Claude login (`crate::accounts`) at all: a Claude
-    /// Code loop started on a login this machine knows. Anything else keeps
+    /// Code loop, or Mafold Harness on Claude Code, started on a login this
+    /// machine knows. Anything else keeps
     /// the one environment it was started with, exactly as before.
     seats: bool,
     /// The login this loop prefers — the one it was started on. Each turn runs
@@ -2483,7 +2560,7 @@ async fn look(
 
 // ───────────────────────────── the loop ─────────────────────────────
 
-pub async fn run(client: Client, workdir: Option<String>, harness_id: String, opts: InboxOpts) -> Result<()> {
+pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mut opts: InboxOpts) -> Result<()> {
     let me_v = client.me().await.context("getMe")?;
     let me = me_v["username"].as_str().context("getMe returned no username")?.to_string();
     let me_lc = me.to_lowercase();
@@ -2504,6 +2581,17 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, op
         None => std::env::current_dir()?.to_string_lossy().into_owned(),
     };
     std::fs::create_dir_all(&workdir).with_context(|| format!("workdir {workdir}"))?;
+    // The account's own settings: what runs it, on what, with which dials.
+    // The command line's model and effort win; its harness is only ever the
+    // default when the file names one (`--harness` has no "unset").
+    let settings = Settings::load(&workdir)?;
+    let harness_id = settings.harness.clone().unwrap_or(harness_id);
+    if let Some(why) = settings.refusal(&harness_id) {
+        anyhow::bail!(why);
+    }
+    let on_claude = settings.on_claude(&harness_id);
+    opts.model = opts.model.or(settings.model.clone());
+    opts.effort = opts.effort.or(settings.effort.clone());
     if opts.dry_run {
         // The agent keeps its notebook by editing files; a rehearsal must not
         // leave entries in the real one.
@@ -2544,7 +2632,9 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, op
     // one clears and reads it to know who IT spoke to.
     let journal = dir.join(if opts.dry_run { "journal-dry.jsonl" } else { "journal.jsonl" });
     let seen = seen_path(&dir, opts.dry_run);
-    let env = child_env(&client, &me, &journal, &seen, opts.dry_run);
+    // Mafold Harness on Claude Code: the word that tells it its fuel, as a
+    // bot's turn carries it (`agent::claude_fuel_env`).
+    let env = crate::agent::claude_fuel_env(child_env(&client, &me, &journal, &seen, opts.dry_run), on_claude);
     // The login this process was started on (`CLAUDE_SECURESTORAGE_CONFIG_DIR`,
     // set by whatever launched it) becomes the loop's PREFERENCE rather than a
     // pin, and leaves our own environment: every turn names its login
@@ -2553,7 +2643,7 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, op
     // the registry doesn't know stays a pin: there is nothing to fail over to
     // that we could name.
     let started_on = crate::accounts::Account::from_env(&[]);
-    let seats = harness.id() == "claude-code"
+    let seats = (harness.id() == "claude-code" || on_claude)
         && (started_on.is_default() || crate::accounts::load().get(&started_on.name).is_some());
     let seat_pref = (seats && !started_on.is_default()).then(|| started_on.name.clone());
     if seats {
@@ -2564,8 +2654,9 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, op
         );
     }
     println!(
-        "inbox: @{me} · harness {} · workdir {workdir} · principal {} · heartbeat {}s ({}s outside {}) · patrol {} · glance {}s · log {}{}{}",
+        "inbox: @{me} · harness {}{} · workdir {workdir} · principal {} · heartbeat {}s ({}s outside {}) · patrol {} · glance {}s · log {}{}{}",
         harness.id(),
+        if on_claude { " on Claude Code" } else { "" },
         principal.as_deref().map(|p| format!("@{p}")).unwrap_or_else(|| "(none)".into()),
         opts.heartbeat,
         opts.idle_heartbeat,
@@ -3632,5 +3723,62 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["unread_only"], json!(true), "the glance must ask for unread chats only: {body}");
         assert_eq!(tls.iter().map(|t| t.chat_id.as_str()).collect::<Vec<_>>(), vec!["c-new"]);
+    }
+
+    // ── the account's own settings (ops 12-20 «只改cli来做到») ──
+
+    #[test]
+    fn settings_read_run_and_leave_the_rest() {
+        let s = Settings::parse(
+            "# realopsdu\n[run]\nharness = \"mafold-harness\"\nfuel = \"claude\"\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\nplugins = { ceo = { on = true } }\n\n[agent]\ngreeting = \"hi\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            Settings {
+                harness: Some("mafold-harness".into()),
+                model: Some("claude-opus-5-5".into()),
+                effort: Some("high".into()),
+                fuel: Some("claude".into()),
+            }
+        );
+        assert!(s.on_claude(harness::MAFOLD_HARNESS) && s.on_claude("mafold"));
+        assert_eq!(s.refusal(harness::MAFOLD_HARNESS), None);
+        // Claude Code itself is never "on Claude fuel": that word is Mafold Harness's.
+        assert!(!s.on_claude("claude-code"));
+        assert_eq!(Settings::parse("").unwrap(), Settings::default());
+        assert_eq!(Settings::parse("[run]\nmodel = \"  \"\n").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn settings_refuse_what_the_inbox_cannot_fuel() {
+        let mh = harness::MAFOLD_HARNESS;
+        assert!(Settings::default().refusal(mh).unwrap().contains("fuel = \"claude\""));
+        let wallet = Settings { fuel: Some("wallet".into()), ..Default::default() };
+        assert!(wallet.refusal(mh).unwrap().contains("fuel = \"wallet\""));
+        assert!(!wallet.on_claude(mh));
+        // Claude Code needs no fuel word at all.
+        assert_eq!(Settings::default().refusal("claude-code"), None);
+        // A typo is an error, not an empty file.
+        assert!(Settings::parse("[run]\nmodel = 5\n").is_err());
+        assert!(Settings::parse("[run\n").is_err());
+    }
+
+    #[test]
+    fn settings_load_a_missing_file_as_nothing_set() {
+        let dir = std::env::temp_dir().join(format!("mafold-inbox-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = dir.to_string_lossy().into_owned();
+        assert_eq!(Settings::load(&w).unwrap(), Settings::default());
+        std::fs::write(dir.join(SETTINGS_FILE), "[run]\nfuel = \"claude\"\n").unwrap();
+        assert_eq!(Settings::load(&w).unwrap().fuel.as_deref(), Some("claude"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_fuel_word_rides_the_turn_env() {
+        let env = crate::agent::claude_fuel_env(vec![("A".into(), "1".into())], true);
+        assert!(crate::fuel::claude_in(&env));
+        assert!(!crate::fuel::claude_in(&crate::agent::claude_fuel_env(vec![], false)));
     }
 }

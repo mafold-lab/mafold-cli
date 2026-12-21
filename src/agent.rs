@@ -2005,7 +2005,7 @@ async fn panel_settings(runtime: String, base: String) -> crate::panel::Settings
 
 /// A turn's env on Claude Code: the seat's, and the word that tells Mafold
 /// Harness its fuel (`fuel::FUEL_ENV`).
-fn claude_fuel_env(mut env: Vec<(String, String)>, on_claude: bool) -> Vec<(String, String)> {
+pub(crate) fn claude_fuel_env(mut env: Vec<(String, String)>, on_claude: bool) -> Vec<(String, String)> {
     if on_claude {
         env.push((crate::fuel::FUEL_ENV.to_string(), crate::fuel::CLAUDE.to_string()));
     }
