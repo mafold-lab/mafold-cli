@@ -944,7 +944,7 @@ fn valid_owner(owner: &str) -> bool {
         !s.is_empty()
             && s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
             && s.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
     })
 }
 

@@ -92,6 +92,10 @@ struct CardManifest {
     /// cover (Edit group ▸ Cover ▸ Card). Verbatim, like `composer`.
     #[serde(default)]
     cover: Option<serde_json::Value>,
+    /// `{label?, labels?, order?, props?, data?}` — the card offering itself for
+    /// a Garden wall (My Garden ▸ Edit). Verbatim, like `composer`.
+    #[serde(default)]
+    garden: Option<serde_json::Value>,
     /// `{"zh-Hans": "红包"}` — the card's name per language, read by row
     /// previews. Carried verbatim, like `composer`.
     #[serde(rename = "displayNames", default)]
@@ -141,7 +145,7 @@ fn valid_card_id(id: &str) -> bool {
             !s.is_empty()
                 && s.starts_with(|c: char| c.is_ascii_lowercase())
                 && s.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         });
     owner_ok && valid_tag(slug)
 }
@@ -262,6 +266,7 @@ async fn cmd_publish(dir: &str, base: String, token: Option<String>) -> Result<(
         "display_name": manifest.display_name,
         "composer": manifest.composer,
         "cover": manifest.cover,
+        "garden": manifest.garden,
         "display_names": manifest.display_names,
         "preview": manifest.preview,
         "inline": manifest.inline,
@@ -583,4 +588,20 @@ fn readme(tag: &str) -> String {
     format!(
         "# {tag} card\n\nA Mafold card written in React Native.\n\n```\nmafold cards dev       # live preview\nmafold cards publish   # ship it\n```\n\nUse it in a message: `{{% {tag} /%}}`\n"
     )
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::valid_card_id;
+
+    /// The server takes «-» in an owner (`apps_api::valid_owner`): an agent's
+    /// own card must get past this door too.
+    #[test]
+    fn a_dashed_agent_owns_a_card() {
+        assert!(valid_card_id("opsdu:claude-code/usage"));
+        assert!(valid_card_id("mafold/ask"));
+        assert!(!valid_card_id("ask"));
+        assert!(!valid_card_id("-x/ask"));
+        assert!(!valid_card_id("a:b:c/ask"));
+    }
 }
