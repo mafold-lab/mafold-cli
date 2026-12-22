@@ -9663,7 +9663,9 @@ fn browser_advice(guest: bool) -> &'static str {
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`). Never Playwright, Puppeteer or a browser of your own, never a card.";
+are (the API: `mafold browser run --help`). Keep a job's tabs in one stack, `browser.open(url, {stack: \"<the job>\"})`; \
+work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
+with `--profile own`. Never Playwright, Puppeteer or a browser of your own, never a card.";
 
 /// [`browser_advice`] where the desktop app here isn't lending its browser.
 const BROWSER_CLOSED: &str = "\n• No browser on this computer now: the Mafold desktop app here isn't lending its \
@@ -9676,7 +9678,11 @@ browser. Write the whole job as one JavaScript program and hand it over once, `m
 reads stdin): it runs in tabs the app opens in the background of your owner's tab row, signed in where they are, \
 and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
 your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
-a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. The whole API: \
+a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. HOW TO WORK THERE: (1) by default, work on your own in \
+your owner's profile, with the job's tabs in one tab stack named for it, `browser.open(url, {stack: \"Tokyo \
+flights\"})`; (2) when the work could change something in their profile (signing in or out, another account on a \
+site they use, a cart, a site's settings), use a profile of your own instead, `--profile own`: signed in nowhere \
+until someone signs in there, and kept between runs. The whole API: \
 `mafold browser run --help`. This is the browser to use: never install Playwright, Puppeteer or a browser of \
 your own, and never post a card to browse for you.";
 
@@ -16766,7 +16772,7 @@ mod inbound_file_tests {
     #[test]
     fn the_browser_line_teaches_one_program_and_skips_guests() {
         for line in [BROWSER_ADVICE, BROWSER_BRIEF] {
-            for want in ["mafold browser run", "--help", "background", "your owner's tab row"] {
+            for want in ["mafold browser run", "--help", "background", "your owner's tab row", "{stack: ", "--profile own"] {
                 assert!(line.contains(want), "missing {want:?} in {line}");
             }
         }

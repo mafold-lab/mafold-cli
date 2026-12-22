@@ -83,7 +83,7 @@ async fn browser_run(program: String, profile: String, timeout_ms: u64, agent: S
         ));
     }
     if !crate::browser::profile_ok(&profile) {
-        return Err("profile: `default`, or a profile's id as the app names it (p- and 8 hex digits)".into());
+        return Err("profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)".into());
     }
     if !crate::browser::door_open() {
         return Err(format!(

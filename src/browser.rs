@@ -34,6 +34,8 @@ use crate::client::Client;
 pub const DOOR_FILE: &str = "browser-door.json";
 /// What the door speaks (plan.ts `DOOR_VERSION`).
 const DOOR_VERSION: u64 = 1;
+/// The agent's own profile (plan.ts `OWN_PROFILE`).
+pub(crate) const OWN_PROFILE: &str = "own";
 /// The client's own name for the run it asks for: echoed, never used.
 const RUN_ID: &str = "cli";
 /// How long a run may take unless `--timeout` says (plan.ts `RUN_MS`), and at most.
@@ -56,7 +58,10 @@ pub enum BrowserCmd {
     ///
     /// The program is the body of an async function, given:
     ///
-    ///   browser.open(url)        a new tab, in the background, once its page has loaded
+    ///   browser.open(url, {stack: "name"})
+    ///                            a new tab, in the background, once its page has loaded; `stack` puts it in
+    ///                            the tab stack of that name in your owner's tab list, made for you if there
+    ///                            is none (it shows from its second tab)
     ///   browser.tabs()           the tabs this run opened
     ///   browser.ask(why)         hand the tabs to the person for a step only they do (a sign-in, a passkey,
     ///                            a code) and wait until they hand them back
@@ -86,9 +91,18 @@ pub enum BrowserCmd {
     /// went), tabs (8 at most), ended. The program itself has no network, no
     /// Node and no windows: only its tabs.
     ///
+    /// How to work there:
+    ///
+    ///   1. By default, work on your own in your owner's profile, signed in where they are, with the
+    ///      job's tabs in one stack named for the job: browser.open(url, {stack: "Tokyo flights"}).
+    ///   2. When the work could change something in their profile (signing in or out, another account
+    ///      on a site they use, a cart, a site's settings), run it in a profile of your own:
+    ///      `--profile own`. It is signed in nowhere until someone signs in there, and is kept
+    ///      between runs.
+    ///
     /// Example:
     ///
-    ///   const tab = await browser.open("https://news.ycombinator.com");
+    ///   const tab = await browser.open("https://news.ycombinator.com", { stack: "Morning news" });
     ///   const page = await tab.look();
     ///   await tab.shot("front");
     ///   return page.items.filter((i) => i.role === "link").slice(0, 5).map((i) => i.name);
@@ -100,8 +114,10 @@ pub enum BrowserCmd {
         /// The program itself, instead of a file.
         #[arg(short = 'c', long)]
         code: Option<String>,
-        /// Which of your owner's browser profiles: `default`, or a profile's
-        /// id as the app names it (`p-` and 8 hex digits).
+        /// `default`: your owner's. `own`: a profile of your own, made the
+        /// first time you ask and kept, signed in nowhere until someone signs
+        /// in there (macOS for now). Or a profile's id as the app names it
+        /// (`p-` and 8 hex digits).
         #[arg(long, default_value = "default")]
         profile: String,
         /// Seconds the program may take: 1–3600. Default 600.
@@ -185,7 +201,7 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
                 bail!("the program is {} bytes; the app takes {MAX_PROGRAM} at most", program.len());
             }
             if !profile_ok(&profile) {
-                bail!("--profile: `default`, or a profile's id as the app names it (p- and 8 hex digits)");
+                bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
             }
             // A guest's turn never drives the owner's browser: its tabs are
             // signed in where the owner is, and the app's yes was the owner's.
@@ -248,7 +264,7 @@ async fn whoami(client: &Client) -> Result<String> {
 }
 
 pub(crate) fn profile_ok(p: &str) -> bool {
-    p == "default" || (p.len() == 10 && p.starts_with("p-") && p[2..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    p == "default" || p == OWN_PROFILE || (p.len() == 10 && p.starts_with("p-") && p[2..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
 }
 
 /// One run, as asked for.
@@ -449,6 +465,11 @@ where
             }
             Some("error") => match ev["error"].as_str() {
                 Some("busy") => bail!("the app is running as many programs as it runs at once: try again when one ends"),
+                // `frame`: an app from before agents had profiles of their own.
+                Some("profile" | "frame") if ask.profile == OWN_PROFILE => bail!(
+                    "the desktop app here can't give you a profile of your own: it needs macOS and the latest Mafold app. \
+                     Nothing ran. Ask your owner before doing this work in their profile"
+                ),
                 Some("profile") => bail!("the app has no profile `{}`", ask.profile),
                 Some(other) => bail!("the app refused the run ({other})"),
                 None => bail!("the app refused the run"),
@@ -512,6 +533,7 @@ mod tests {
     fn profiles_are_the_apps_names() {
         assert!(profile_ok("default"));
         assert!(profile_ok("p-0a1b2c3d"));
+        assert!(profile_ok("own"));
         for bad in ["", "p-0A1B2C3D", "p-123", "p-0a1b2c3d4", "../x", "Default"] {
             assert!(!profile_ok(bad), "{bad}");
         }

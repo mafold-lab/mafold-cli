@@ -231,13 +231,17 @@ pub const METHODS: &[Method] = &[
         description: "Use the web on this machine: run one JavaScript program in the browser of the \
                       Mafold desktop app here, in tabs it opens in the background of the owner's tab \
                       row, signed in where they are. Never install Playwright, Puppeteer or a browser \
-                      for this. The program is the body of an async function with `browser.open(url)` → \
-                      tab, `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
+                      for this. The program is the body of an async function with \
+                      `browser.open(url, {stack: \"name\"})` → tab (`stack`: the tab stack it goes in, made \
+                      if there is none), `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
                       `console.log`, `sleep(ms)`; a tab has goto, look (→ text + items with refs), \
                       click(ref|words), fill(target, text), type, key, scroll, wait, read, shot(name), \
                       close. Never a password field. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
-                      end with browser.status. The app asks the owner once before an agent's first run.",
+                      end with browser.status. The app asks the owner once before an agent's first run. \
+                      By default work in the owner's profile, with the job's tabs in one stack named for \
+                      it; work that could change something in their profile (signing in or out, another \
+                      account, a cart, a site's settings) goes in your own: `profile: \"own\"`.",
         schema: browser_run_schema,
         read_only: false,
     },
@@ -255,7 +259,7 @@ fn browser_run_schema() -> Value {
         "type": "object",
         "properties": {
             "program": { "type": "string", "description": "The JavaScript: the body of an async function; what it returns comes back as `value`." },
-            "profile": { "type": "string", "description": "Which of the owner's browser profiles: `default`, or a profile id (`p-` and 8 hex digits)." },
+            "profile": { "type": "string", "description": "`default`: the owner's. `own`: one of your own, kept between runs, signed in nowhere until someone signs in there. Or a profile id (`p-` and 8 hex digits)." },
             "timeout_s": { "type": "integer", "description": "Seconds the program may take: 1–3600. Default 600." },
         },
         "required": ["program"],
