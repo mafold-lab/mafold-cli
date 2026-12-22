@@ -68,6 +68,8 @@ pub enum Job {
     BrowserRun {
         program: String,
         profile: String,
+        /// Files on this machine the program may upload, as the call names them.
+        files: Vec<String>,
         timeout_ms: u64,
         agent: String,
     },
@@ -151,6 +153,13 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
                 .map(str::to_string)
                 .ok_or_else(|| format!("{method} needs `program` — the JavaScript to run"))?,
             profile: str_of("profile").unwrap_or_else(|| "default".into()),
+            files: match params.get("files") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => v
+                    .as_array()
+                    .and_then(|a| a.iter().map(|f| f.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
+                    .ok_or_else(|| format!("{method}: `files` is a list of paths on this machine"))?,
+            },
             timeout_ms: params
                 .get("timeout_s")
                 .and_then(Value::as_u64)
@@ -235,7 +244,7 @@ pub const METHODS: &[Method] = &[
                       `browser.open(url, {stack: \"name\"})` → tab (`stack`: the tab stack it goes in, made \
                       if there is none), `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
                       `console.log`, `sleep(ms)`; a tab has goto, look (→ text + items with refs), \
-                      click(ref|words), fill(target, text), type, key, scroll, wait, read, shot(name), \
+                      click(ref|words), fill(target, text), upload(target, file) (a file of `files`), type, key, scroll, wait, read, shot(name), \
                       close. Never a password field. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
                       end with browser.status. The app asks the owner once before an agent's first run. \
@@ -260,6 +269,7 @@ fn browser_run_schema() -> Value {
         "properties": {
             "program": { "type": "string", "description": "The JavaScript: the body of an async function; what it returns comes back as `value`." },
             "profile": { "type": "string", "description": "`default`: the owner's. `own`: one of your own, kept between runs, signed in nowhere until someone signs in there. Or a profile id (`p-` and 8 hex digits)." },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Paths on this machine of the files the program may upload, 20 at most: `tab.upload(target, \"name.zip\")` presses the thing that asks for a file and answers with it." },
             "timeout_s": { "type": "integer", "description": "Seconds the program may take: 1–3600. Default 600." },
         },
         "required": ["program"],
@@ -370,8 +380,12 @@ mod tests {
         let job = parse("browser.run", &json!({ "program": "return 1", "timeout_s": 99_999, CALLER_KEY: "ops:bot" })).unwrap();
         assert_eq!(
             job,
-            Job::BrowserRun { program: "return 1".into(), profile: "default".into(), timeout_ms: MAX_BROWSER_RUN_S * 1000, agent: "ops:bot".into() }
+            Job::BrowserRun { program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: MAX_BROWSER_RUN_S * 1000, agent: "ops:bot".into() }
         );
+        let with = |files: Value| parse("browser.run", &json!({ "program": "x", "files": files, CALLER_KEY: "ops:bot" }));
+        assert!(matches!(with(json!(["/tmp/a.zip"])).unwrap(), Job::BrowserRun { files, .. } if files == ["/tmp/a.zip"]));
+        assert!(with(json!("/tmp/a.zip")).unwrap_err().contains("files"));
+        assert!(with(json!(["/tmp/a.zip", 7])).unwrap_err().contains("files"));
         assert!(parse("browser.run", &json!({ "program": "return 1" })).unwrap_err().contains("who asked"));
         assert!(parse("browser.run", &json!({ CALLER_KEY: "ops:bot" })).unwrap_err().contains("program"));
         assert!(owns_method("browser.run") && owns_method("browser.status"));

@@ -43,6 +43,8 @@ const RUN_S: u64 = 600;
 const MAX_RUN_S: u64 = 3600;
 /// The longest program the app takes (plan.ts `MAX_PROGRAM`).
 pub(crate) const MAX_PROGRAM: usize = 256 * 1024;
+/// The most files a run takes (plan.ts `MAX_FILES`).
+const MAX_FILES: usize = 20;
 
 #[derive(Subcommand)]
 pub enum BrowserCmd {
@@ -62,7 +64,8 @@ pub enum BrowserCmd {
     ///                            a new tab, in the background, once its page has loaded; `stack` puts it in
     ///                            the tab stack of that name in your owner's tab list, made for you if there
     ///                            is none (it shows from its second tab)
-    ///   browser.tabs()           the tabs this run opened
+    ///   browser.tabs()           the tabs this run opened, and those its tabs opened (a link to a new
+    ///                            tab, window.open) — these come in the background a moment after
     ///   browser.ask(why)         hand the tabs to the person for a step only they do (a sign-in, a passkey,
     ///                            a code) and wait until they hand them back
     ///   console.log(...)         printed here
@@ -74,6 +77,8 @@ pub enum BrowserCmd {
     ///   tab.look()               → {url, title, w, h, text, items: [{ref, role, name, x, y, w, h}]}
     ///   tab.click(target)        target: a ref from the last look ("e12") or the words on the thing
     ///   tab.fill(target, text)   write over what a field holds
+    ///   tab.upload(target, file) press the thing that asks for a file (the site's button, or the field) and
+    ///                            answer with `file`, the name of one given with --file, or a list of them
     ///   tab.type(text)           type where the keyboard is
     ///   tab.key(name)            Enter Tab Escape Backspace Delete ArrowUp ArrowDown ArrowLeft ArrowRight
     ///                            PageUp PageDown Home End Space
@@ -87,8 +92,8 @@ pub enum BrowserCmd {
     /// Never a password field: typing there, or filling one, throws. A call
     /// the app refused throws an Error with a `code`: password, mafold (a
     /// mafold.com page signed in as the person), refused (an address or
-    /// command not allowed), missing (nothing called that), closed (the tab
-    /// went), tabs (8 at most), ended. The program itself has no network, no
+    /// command not allowed), missing (nothing called that, or no
+    /// such file given), closed (the tab went), tabs (8 at most), ended. The program itself has no network, no
     /// Node and no windows: only its tabs.
     ///
     /// How to work there:
@@ -120,6 +125,10 @@ pub enum BrowserCmd {
         /// (`p-` and 8 hex digits).
         #[arg(long, default_value = "default")]
         profile: String,
+        /// A file on this machine the program may upload: `tab.upload` names it
+        /// by its file name. Repeat for more, 20 at most.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
         /// Seconds the program may take: 1–3600. Default 600.
         #[arg(long)]
         timeout: Option<u64>,
@@ -187,7 +196,7 @@ pub fn read_key(path: &Path) -> Result<DoorKey> {
 
 pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
     match cmd {
-        BrowserCmd::Run { script, code, profile, timeout, out, json } => {
+        BrowserCmd::Run { script, code, profile, files, timeout, out, json } => {
             let program = match (code, script.as_deref()) {
                 (Some(c), _) => c,
                 (None, Some("-")) => std::io::read_to_string(std::io::stdin()).context("reading the program from stdin")?,
@@ -203,6 +212,7 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
             if !profile_ok(&profile) {
                 bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
             }
+            let files = whole_paths(&files)?;
             // A guest's turn never drives the owner's browser: its tabs are
             // signed in where the owner is, and the app's yes was the owner's.
             if crate::turnenv::skill_plugins().is_some() {
@@ -210,7 +220,7 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
             }
             let key = read_key(&key_path())?;
             let agent = whoami(client).await?;
-            let ask = Ask { agent, program, profile, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
+            let ask = Ask { agent, program, profile, files, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
             if json {
                 let mut said = Collected::default();
                 let ended = talk_to(&key, &ask, &mut said).await;
@@ -267,11 +277,32 @@ pub(crate) fn profile_ok(p: &str) -> bool {
     p == "default" || p == OWN_PROFILE || (p.len() == 10 && p.starts_with("p-") && p[2..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
 }
 
+/// The files a run is given, as the app takes them: whole paths of files that
+/// are there, `~/` for the home.
+pub(crate) fn whole_paths(files: &[String]) -> Result<Vec<String>> {
+    if files.len() > MAX_FILES {
+        bail!("{} files; a run takes {MAX_FILES} at most", files.len());
+    }
+    files
+        .iter()
+        .map(|f| {
+            let path = std::path::absolute(crate::harness::expand_home(f)).with_context(|| format!("the file {f}"))?;
+            let meta = std::fs::metadata(&path).with_context(|| format!("the file {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("{} isn't a file", path.display());
+            }
+            path.to_str().map(str::to_string).with_context(|| format!("{} isn't a name the app can read", path.display()))
+        })
+        .collect()
+}
+
 /// One run, as asked for.
 pub struct Ask {
     pub agent: String,
     pub program: String,
     pub profile: String,
+    /// Whole paths (`whole_paths`).
+    pub files: Vec<String>,
     pub timeout_ms: u64,
     pub out: Option<PathBuf>,
 }
@@ -451,7 +482,7 @@ where
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = BufReader::new(r).lines();
     say_hello(&mut lines, &mut w, key, &ask.agent).await?;
-    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": ask.program, "profile": ask.profile, "timeout_ms": ask.timeout_ms })).await?;
+    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": ask.program, "profile": ask.profile, "files": ask.files, "timeout_ms": ask.timeout_ms })).await?;
     let mut run = String::new();
     let mut out: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
@@ -460,6 +491,11 @@ where
         let mine = |ev: &Value| !run.is_empty() && ev["run"].as_str() == Some(run.as_str());
         match ev["ev"].as_str() {
             Some("run") if ev["id"].as_str() == Some(RUN_ID) => {
+                // An app from before uploads doesn't say how many files it
+                // took. Leaving stops the run.
+                if !ask.files.is_empty() && ev["files"].as_u64() != Some(ask.files.len() as u64) {
+                    bail!("the desktop app here is too old to upload files: update Mafold on this computer");
+                }
                 run = ev["run"].as_str().unwrap_or_default().to_string();
                 hear.run(&run);
             }
@@ -540,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_named_whole_and_is_there() {
+        let dir = std::env::temp_dir().join(format!("mafold-files-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.zip");
+        std::fs::write(&file, b"zip").unwrap();
+        let said = file.to_str().unwrap().to_string();
+        assert_eq!(whole_paths(std::slice::from_ref(&said)).unwrap(), vec![said.clone()]);
+        assert!(whole_paths(&[dir.to_str().unwrap().into()]).unwrap_err().to_string().contains("isn't a file"));
+        assert!(whole_paths(&[dir.join("no.zip").to_str().unwrap().into()]).is_err());
+        assert!(whole_paths(&vec![said; MAX_FILES + 1]).unwrap_err().to_string().contains("at most"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_shot_keeps_its_name_once() {
         let mut taken = Vec::new();
         assert_eq!(shot_file("front", &mut taken), "front.jpg");
@@ -591,10 +641,11 @@ mod tests {
                 assert_eq!(run["op"], json!("run"));
                 assert_eq!(run["profile"], json!("default"));
                 assert_eq!(run["timeout_ms"], json!(5000));
+                assert_eq!(run["files"], json!(["/tmp/a.zip"]));
                 let id = "11111111-2222-3333-4444-555555555555";
                 let jpeg = base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]);
                 let frames = [
-                    json!({"ev": "run", "id": run["id"], "run": id}),
+                    json!({"ev": "run", "id": run["id"], "run": id, "files": 1}),
                     json!({"ev": "state", "run": id, "state": "working"}),
                     json!({"ev": "log", "run": "someone-else", "text": "not mine"}),
                     json!({"ev": "log", "run": id, "text": "looked"}),
@@ -609,7 +660,7 @@ mod tests {
             }
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token, app: String::new() };
-        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), timeout_ms: 5000, out: Some(dir.join("out")) };
+        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], timeout_ms: 5000, out: Some(dir.join("out")) };
         let mut said = Collected::default();
         let ended = talk_to(&key, &ask, &mut said).await.unwrap();
         app.await.unwrap();
@@ -641,7 +692,7 @@ mod tests {
             w.write_all(b"{\"ev\":\"error\",\"error\":\"busy\",\"id\":\"cli\"}\n").await.unwrap();
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token: "b".repeat(64), app: String::new() };
-        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), timeout_ms: 1000, out: None };
+        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
         let err = talk_to(&key, &ask, &mut Collected::default()).await.unwrap_err();
         app.await.unwrap();
         assert!(format!("{err:#}").contains("try again when one ends"), "{err:#}");

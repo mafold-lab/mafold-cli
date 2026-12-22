@@ -2577,6 +2577,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Daemon],
         server: ClosedWithoutRecord,
     },
+    // linsky 12-20 «没交棒就提醒»: in a team round an agent that chose to wait
+    // for the lead's @ stayed quiet for good when the lead closed the round
+    // without calling it — and nobody in the room could tell. Read by the
+    // daemon as the bot, like `teamRound`.
+    FlagMeta {
+        key: "teamWaitNote",
+        default: false,
+        dev_default: false,
+        label: "Agents: say so when a team round leaves you out",
+        description: "In a team round, an agent that decided to wait for the lead's @ watches the \
+                      round; when it ends without anyone calling that agent, it says so in one \
+                      line under the person's message (it waited, wasn't called, @ it to start). \
+                      Off = it stays quiet, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: NotRead,
+    },
     // ops 12-10 「现在的写的太长了 要折叠一下 然后可以按需获取详情」 (after linsky's
     // 「这么多直接喂有点逆天」 on the 32.7K preamble that broke every Windows
     // agent), demo «Build it»: «Behind a flag on your agents first; everyone
@@ -3203,8 +3221,8 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         key: "zhHant",
         default: false,
         dev_default: false,
-        label: "Language: 繁體中文（台灣）",
-        description: "Settings ▸ Language offers 繁體中文（台灣） next to 简体中文 and English. \
+        label: "Language: 繁體中文",
+        description: "Settings ▸ Language offers 繁體中文 next to 简体中文 and English. \
                       Picked, the app speaks Taiwan's words (軟體, 專案, 訊息, 帳號), text is set \
                       in the Traditional Chinese fonts (PingFang TC, Noto Sans TC), and a card \
                       without Traditional strings shows its Simplified ones, never English. A \

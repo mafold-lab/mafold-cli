@@ -533,9 +533,13 @@ impl Drop for JobTree {
 }
 
 // The handle is only ever used to terminate the job, from whichever task owns
-// the process.
+// the process — and any thread may call that on it, two at once included: the
+// kernel does the locking. `Sync` is what lets an async fn hold a `&JobTree`
+// across an await and still be spawned (`runtime_login::drive`).
 #[cfg(windows)]
 unsafe impl Send for JobTree {}
+#[cfg(windows)]
+unsafe impl Sync for JobTree {}
 
 /// The user's home: `$HOME`, else (Windows, where it's usually unset)
 /// `%USERPROFILE%`.

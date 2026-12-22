@@ -2349,18 +2349,66 @@ fn thread_session(key: String, thread: Option<&str>) -> String {
 /// was offline or mid-restart still gets its turn — before this cursor
 /// existed, delivery was WS-only and offline meant lost forever.
 fn cursor_path(my_username: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let tag: String = my_username
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
-    PathBuf::from(home).join(".mafold").join("cursors").join(format!("{tag}.json"))
+    cursor_file(&local_name(my_username))
 }
+fn cursor_file(name: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mafold").join("cursors").join(format!("{}.json", file_tag(name)))
+}
+/// The further of the two cursors when the files moved names
+/// ([`also_kept_under`]): `seq` is one global counter, so the higher one is
+/// the one that has seen more.
 fn load_cursor(my_username: &str) -> u64 {
-    std::fs::read_to_string(cursor_path(my_username))
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    let here = read(cursor_path(my_username));
+    let before = also_kept_under(my_username).and_then(|name| read(cursor_file(name)));
+    here.max(before).unwrap_or(0)
+}
+
+/// The name this bot's files on this computer are kept under ([`local_name`]),
+/// set once at startup.
+static LOCAL_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The name this bot's files on this computer — its cursor, its `/account`
+/// pins, its introductions, its unfinished replies (`drafts::Outbox`) — are
+/// kept under: the name the computer runs it by (`MAFOLD_DAEMON_NAME`), which
+/// stays when the bot is renamed (`machine_name_of` in mafold-api), else its
+/// username.
+///
+/// Keyed by the username, a rename started the daemon over on empty files: on
+/// 2026-12-16 bigdog's rename (tplog:poteto → bigdog:poteto) cut off the reply
+/// Poteto was writing, and the daemon that came back never picked it up or
+/// closed it — «generating» for good, with a Stop that did nothing — and
+/// introduced itself to its owner a second time.
+fn local_name(my_username: &str) -> String {
+    LOCAL_NAME.get().cloned().unwrap_or_else(|| my_username.to_string())
+}
+
+/// The username, when it's no longer the name the files are kept under: a
+/// daemon from before kept them under it, or under the username the bot had
+/// then — read beside the new ones, never written.
+fn also_kept_under(my_username: &str) -> Option<&str> {
+    (local_name(my_username) != my_username).then_some(my_username)
+}
+
+/// Take the computer's name for this bot as [`local_name`] — only when the
+/// daemon entry by that name carries this daemon's own key: a daemon started
+/// from inside another one's turn inherits ITS name (see
+/// [`deprovision_and_exit`]). One differing only in case is the username.
+fn settle_local_name(my_username: &str, token: &str) {
+    let Some(name) = std::env::var("MAFOLD_DAEMON_NAME")
         .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(my_username))
+        .filter(|n| crate::supervisor::daemon_token(n).as_deref() == Some(token))
+    else {
+        return;
+    };
+    println!("files on this computer: under `{name}`, the name it runs @{my_username} by");
+    let _ = LOCAL_NAME.set(name);
+}
+
+fn file_tag(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 /// Beside the cursor, the SERVER time of the last message-bearing event this
 /// daemon consumed — what a catch-up hands the api as `since_at` so that, when
@@ -2374,9 +2422,15 @@ fn cursor_at_path(my_username: &str) -> PathBuf {
     cursor_path(my_username).with_extension("at")
 }
 fn load_cursor_at(my_username: &str) -> Option<String> {
-    let s = std::fs::read_to_string(cursor_at_path(my_username)).ok()?;
-    let s = s.trim();
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|_| s.to_string())
+    let read = |path: PathBuf| {
+        let s = std::fs::read_to_string(path).ok()?;
+        let s = s.trim().to_string();
+        chrono::DateTime::parse_from_rfc3339(&s).ok().map(|at| (at, s))
+    };
+    let here = read(cursor_at_path(my_username));
+    let before = also_kept_under(my_username).and_then(|name| read(cursor_file(name).with_extension("at")));
+    // The later, like the cursor beside it.
+    here.into_iter().chain(before).max_by_key(|(at, _)| *at).map(|(_, s)| s)
 }
 fn save_cursor_at(my_username: &str, at: &str) {
     let path = cursor_at_path(my_username);
@@ -2420,19 +2474,24 @@ fn save_cursor(my_username: &str, seq: u64) {
 /// re-introduce the bot to every group it already lives in, and being removed
 /// and re-added is a person changing their mind, not a first meeting.
 fn intros_path(my_username: &str) -> PathBuf {
+    intros_file(&local_name(my_username))
+}
+fn intros_file(name: &str) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let tag: String = my_username
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
-    PathBuf::from(home).join(".mafold").join("intros").join(format!("{tag}.json"))
+    PathBuf::from(home).join(".mafold").join("intros").join(format!("{}.json", file_tag(name)))
 }
 
+/// Both files' marks when the files moved names ([`also_kept_under`]): said
+/// under either name is said.
 fn load_intros(my_username: &str) -> HashSet<String> {
-    std::fs::read_to_string(intros_path(my_username))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let read = |path: PathBuf| -> HashSet<String> {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    };
+    let mut marks = read(intros_path(my_username));
+    if let Some(name) = also_kept_under(my_username) {
+        marks.extend(read(intros_file(name)));
+    }
+    marks
 }
 
 /// Is this bot done with `key` (`boot` / a conversation id)?
@@ -2829,6 +2888,7 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
     };
     let my_username = me["username"].as_str().unwrap_or_default().to_string();
     anyhow::ensure!(!my_username.is_empty(), "could not resolve bot identity (bad token?)");
+    settle_local_name(&my_username, &client.token);
 
     // Export creds so child processes the agent spawns (`mafold app call …`,
     // `mafold state …`) reuse THIS daemon's identity + base without re-reading
@@ -2980,7 +3040,7 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
 
     // Recover only this machine's journaled drafts from dead producer PIDs.
     // An offline account can still have live turns elsewhere.
-    let outbox = Arc::new(crate::drafts::Outbox::open(&client.base, &my_username)?);
+    let outbox = Arc::new(crate::drafts::Outbox::open(&client.base, &my_username, &local_name(&my_username))?);
     client.drafts = Some(outbox.clone());
     // What the dead process's replies settle is recorded NOW — before this
     // process connects and asks the intro ledger whether the first-boot report
@@ -3060,7 +3120,7 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
     // never took.
     let chat_states: ChatStates = Arc::new(Mutex::new({
         let mut states = HashMap::new();
-        seed_pins(&mut states, load_pins_from(&pins_path(&my_username)));
+        seed_pins(&mut states, load_pins(&my_username));
         states
     }));
     // Per-conversation execution: different conversations run in parallel; turns
@@ -4902,13 +4962,22 @@ async fn connect_and_run(
             // actually hold the targeted turn — otherwise a sibling bot fires a
             // bogus "Can't stop" for a run it never had. (Defense in depth: the API
             // now targets the owning bot, but older API builds still broadcast.)
-            if !has_turn(chat_states, &conv_id, msg_id.as_deref()).await {
-                continue;
-            }
             let standing = {
                 let a = allow.read().await;
                 a.allows(&from, None).then(|| a.standing(&from, None))
             };
+            if !has_turn(chat_states, &conv_id, msg_id.as_deref()).await {
+                // …but a reply of OURS that no turn here holds may be one a
+                // process that has gone left «generating» (a rename, a crash
+                // nothing picked up): Stop closes it, for someone in the
+                // owner's circle — a guest's own turns are the ones it can
+                // stop, and who started this one went with its process.
+                if let Some(id) = msg_id.filter(|_| standing.is_some_and(|s| s != Standing::Guest)) {
+                    let (client, me) = (client.clone(), my_username.to_string());
+                    tokio::spawn(async move { close_orphan(&client, &me, &id).await });
+                }
+                continue;
+            }
             let by = norm_user(&from);
             let n = match standing {
                 Some(s) => {
@@ -6375,6 +6444,14 @@ async fn connect_and_run(
                     println!("  (团队: 等牵头的 @ {trigger_id})");
                     tokio::time::sleep(crate::team::lead_after(seats.len(), slot)).await;
                     if taken(client.clone()).await {
+                        // Somebody leads: if the round ends without calling
+                        // this seat, say so (linsky 12-20 «没交棒就提醒»).
+                        if crate::flags::enabled(crate::team::WAIT_NOTE) {
+                            crate::team::watch_hand_off(
+                                client.clone(), chat_id.clone(), channel_id.clone(),
+                                trigger_id.clone(), floor_roster.clone(), me_user.clone(),
+                            );
+                        }
                         return;
                     }
                     println!("  (团队: 没人牵头 {trigger_id} — 我来)");
@@ -6549,6 +6626,46 @@ const ACCESS_WHITELIST_LINE: &str = "改回第一档（只有我和白名单用�
 /// timeout on every keystroke.
 fn inline_results(_query: &str) -> Vec<String> {
     Vec::new()
+}
+
+/// How long a reply's generating card must have heard nothing from its
+/// producer before Stop closes it from here ([`close_orphan`]): the card's own
+/// QUIET_MS, when it already reads «No signal». A producer that is alive beats
+/// every 30 s even through a silent tool call ([`Heartbeat`]).
+const ORPHAN_QUIET_MS: u64 = 2 * 60 * 1000;
+
+/// Stop on reply `id`, which no turn of this process is writing. Closed as cut
+/// off when it is this bot's, not finished, and its producer has gone quiet
+/// ([`ORPHAN_QUIET_MS`]) — before, Stop reached this daemon, which didn't hold
+/// it and said nothing, and the reply read «generating» for good (Poteto,
+/// 2026-12-16, 40 minutes of Stop doing nothing).
+async fn close_orphan(client: &Client, my_username: &str, id: &str) {
+    let Some(outbox) = client.drafts.clone() else { return };
+    let msg = match client.get_message(id).await {
+        Ok(msg) => msg,
+        Err(e) => return eprintln!("stop on {id}: couldn't read it ({e:#})"),
+    };
+    let ours = msg["sender"]["username"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(my_username));
+    if !ours || !msg["finalized_at"].is_null() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let Some(beat) = crate::inbox::beat_at_ms(msg["content"].as_str().unwrap_or("")) else { return };
+    if now.saturating_sub(beat) < ORPHAN_QUIET_MS {
+        return;
+    }
+    let why = "Stop was pressed after the process writing it had gone";
+    match outbox.adopt_orphan(id, why) {
+        Ok(true) => match outbox.deliver(client, id).await {
+            Ok(_) => println!("■ stop on {id}: nothing was writing it any more — closed as cut off"),
+            Err(e) => eprintln!("stop on {id}: closing it as cut off is pending: {e:#}"),
+        },
+        Ok(false) => {}
+        Err(e) => eprintln!("stop on {id}: couldn't take it on: {e:#}"),
+    }
 }
 
 /// Read-only: does this conversation currently hold the given turn (or ANY turn
@@ -8498,6 +8615,16 @@ fn pins_path(my_username: &str) -> PathBuf {
     cursor_path(my_username).with_extension("pins.json")
 }
 
+/// The pins, from where a daemon from before kept them when there are none
+/// here yet ([`also_kept_under`]).
+fn load_pins(my_username: &str) -> HashMap<String, String> {
+    let here = pins_path(my_username);
+    match also_kept_under(my_username) {
+        Some(name) if !here.exists() => load_pins_from(&cursor_file(name).with_extension("pins.json")),
+        _ => load_pins_from(&here),
+    }
+}
+
 /// conversation id → the account it is pinned to.
 fn load_pins_from(path: &std::path::Path) -> HashMap<String, String> {
     std::fs::read_to_string(path)
@@ -9729,7 +9856,7 @@ fn browser_advice(guest: bool) -> &'static str {
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`). Keep a job's tabs in one stack, `browser.open(url, {stack: \"<the job>\"})`; \
+are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload). Keep a job's tabs in one stack, `browser.open(url, {stack: \"<the job>\"})`; \
 work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
 with `--profile own`. Never Playwright, Puppeteer or a browser of your own, never a card.";
 
@@ -9744,7 +9871,8 @@ browser. Write the whole job as one JavaScript program and hand it over once, `m
 reads stdin): it runs in tabs the app opens in the background of your owner's tab row, signed in where they are, \
 and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
 your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
-a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. HOW TO WORK THERE: (1) by default, work on your own in \
+a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. To upload a file, start the run with `--file <path>` and \
+call `tab.upload(\"the button that asks for it\", \"its name\")`. HOW TO WORK THERE: (1) by default, work on your own in \
 your owner's profile, with the job's tabs in one tab stack named for it, `browser.open(url, {stack: \"Tokyo \
 flights\"})`; (2) when the work could change something in their profile (signing in or out, another account on a \
 site they use, a cart, a site's settings), use a profile of your own instead, `--profile own`: signed in nowhere \

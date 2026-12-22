@@ -1800,6 +1800,7 @@ mod tests {
             &[crate::computer::Job::BrowserRun {
                 program: "return 1".into(),
                 profile: "default".into(),
+                files: vec![],
                 timeout_ms: crate::computer::BROWSER_RUN_S * 1000,
                 agent: "ops:helper".into(),
             }]

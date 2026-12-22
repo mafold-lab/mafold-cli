@@ -92,6 +92,136 @@ pub fn handed_in(conv: &str, channel: Option<&str>, sender: &str) -> Option<Live
         .cloned()
 }
 
+/// Saying so when a round leaves a waiting seat out (flag `teamWaitNote`,
+/// linsky 12-20 «没交棒就提醒»): an agent that chose `[[wait]]` stayed quiet
+/// for good when the lead closed the round without calling it, and nobody in
+/// the room could tell it had been waiting.
+pub const WAIT_NOTE: &str = "teamWaitNote";
+
+/// How often a waiting seat looks at the round.
+const WATCH_EVERY: Duration = Duration::from_secs(20);
+
+/// One message after a round's trigger, as `hand_off` reads it.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub by: String,
+    /// Still being written (`finalized_at` unset).
+    pub open: bool,
+    /// It calls the waiting seat.
+    pub calls_me: bool,
+    /// It calls one of the round's seats (a hand-off on its way).
+    pub calls_seat: bool,
+}
+
+/// Where a round stands for a seat that waits in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandOff {
+    /// Not started, still being written, or handed on to someone.
+    Going,
+    /// Somebody called this seat, or it spoke: nothing to say.
+    Called,
+    /// The round went quiet without calling it; `lead` spoke first in it.
+    LeftOut { lead: String },
+}
+
+/// `said`: the messages after the trigger, oldest first. `seats`: the round's,
+/// lowercased; `me` among them.
+pub fn hand_off(said: &[Said], seats: &[String], me: &str) -> HandOff {
+    if said.iter().any(|m| m.calls_me || m.by.eq_ignore_ascii_case(me)) {
+        return HandOff::Called;
+    }
+    let mates: Vec<&Said> = said
+        .iter()
+        .filter(|m| seats.iter().any(|s| s.eq_ignore_ascii_case(&m.by)))
+        .collect();
+    match mates.last() {
+        None => HandOff::Going,
+        Some(_) if mates.iter().any(|m| m.open) => HandOff::Going,
+        Some(last) if last.calls_seat => HandOff::Going,
+        Some(_) => HandOff::LeftOut { lead: mates[0].by.clone() },
+    }
+}
+
+/// The line a seat that was left out says, under the person's message — in
+/// the language that message was written in. `lead` without its @: naming it
+/// must not wake it.
+pub fn wait_note(lead: &str, zh: bool) -> String {
+    if zh {
+        format!("这一轮我在等 {lead} 交棒给我，它收尾时没叫我，所以我还没动手。要我做就直接 @ 我。")
+    } else {
+        format!("I was waiting for {lead} to hand me part of this round, and it ended without calling me, so I haven't started. @ me if you want me on it.")
+    }
+}
+
+/// A seat that waits, once somebody else has taken the round: looks at it
+/// every `WATCH_EVERY` until somebody calls this seat, or the round goes quiet
+/// without that — two looks in a row, so a hand-off between two turns isn't
+/// read as the end — and then says so, once. Its own task: the turn queue
+/// behind it isn't held.
+pub fn watch_hand_off(client: Client, chat: String, channel: Option<String>, trigger: String, seats: Vec<String>, me: String) {
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut quiet = 0;
+        while started.elapsed() < ROUND_LIFE {
+            tokio::time::sleep(WATCH_EVERY).await;
+            let Ok(page) = client.get_chat_history(&chat, 50, channel.as_deref()).await else { continue };
+            let items = page.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
+            let Some((said, zh)) = after_trigger(&items, &trigger, &seats, &me) else {
+                return; // scrolled off the page: too late to say anything
+            };
+            match hand_off(&said, &seats, &me) {
+                HandOff::Going => quiet = 0,
+                HandOff::Called => return,
+                HandOff::LeftOut { lead } => {
+                    quiet += 1;
+                    if quiet < 2 {
+                        continue;
+                    }
+                    println!("  (团队: 等的 @ 没来 {trigger} — 说一声)");
+                    let dest = crate::client::Dest::chat(&chat).channel(channel.as_deref()).reply_to(&trigger);
+                    let key = format!("wait-note-{trigger}-{me}");
+                    if let Err(e) = client.send_message(dest, &wait_note(&lead, zh), &[], Some(&key)).await {
+                        eprintln!("team: wait note not sent: {}", crate::logfile::one_line(&format!("{e:#}")));
+                    }
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// A history page read for `hand_off`: the messages after the trigger, oldest
+/// first, and whether the trigger is written in Chinese. `None` when the
+/// trigger isn't on the page.
+fn after_trigger(items: &[serde_json::Value], trigger: &str, seats: &[String], me: &str) -> Option<(Vec<Said>, bool)> {
+    let s = |m: &serde_json::Value, p: &str| m.pointer(p).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let t = items.iter().find(|m| m.get("id").and_then(|v| v.as_str()) == Some(trigger))?;
+    let since = s(t, "/created_at");
+    let zh = s(t, "/content").chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    let mut after: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|m| m.get("id").and_then(|v| v.as_str()) != Some(trigger) && s(m, "/created_at") >= since)
+        .collect();
+    after.sort_by_key(|m| s(m, "/created_at"));
+    let said = after
+        .into_iter()
+        .map(|m| {
+            let by = s(m, "/sender/username");
+            let text = s(m, "/content");
+            // An agent calls with an @ that opens a line; a person, anywhere.
+            let ai = s(m, "/sender/kind") == "bot" || seats.iter().any(|x| x.eq_ignore_ascii_case(&by));
+            let called = mafold_transcript::mention::summoned(&text, ai);
+            Said {
+                open: m.get("finalized_at").is_none_or(|v| v.is_null()),
+                calls_me: called.iter().any(|h| h.eq_ignore_ascii_case(me)),
+                calls_seat: called.iter().any(|h| seats.iter().any(|x| x.eq_ignore_ascii_case(h))),
+                by,
+            }
+        })
+        .collect();
+    Some((said, zh))
+}
+
 /// How long a group whose Space this agent may not reach is left alone before
 /// asking again (the flag may open, the agent may be let in).
 const RECHECK: Duration = Duration::from_secs(600);
@@ -423,5 +553,52 @@ mod tests {
         assert!(f.contains("@opsdu:claude-code (ops) → @linsky:opus48 (Rei)"));
         assert!(f.contains("你是第 2 个"));
         assert!(f.contains(LEAD) && f.contains("[[silent]]"));
+    }
+
+    fn said(by: &str, open: bool, calls_me: bool, calls_seat: bool) -> Said {
+        Said { by: by.into(), open, calls_me, calls_seat }
+    }
+
+    #[test]
+    fn a_waiting_seat_hears_how_the_round_went() {
+        let seats = vec!["linsky:muse".to_string(), "linsky:camellia".to_string()];
+        let me = "linsky:camellia";
+        // Nobody yet, and the lead still writing: going.
+        assert_eq!(hand_off(&[], &seats, me), HandOff::Going);
+        assert_eq!(hand_off(&[said("linsky:muse", true, false, false)], &seats, me), HandOff::Going);
+        // The lead done, nobody called: left out, the lead named.
+        assert_eq!(
+            hand_off(&[said("linsky:muse", false, false, false)], &seats, me),
+            HandOff::LeftOut { lead: "linsky:muse".into() }
+        );
+        // A hand-off to me, from the lead or the person: called.
+        assert_eq!(hand_off(&[said("linsky:muse", false, true, true)], &seats, me), HandOff::Called);
+        assert_eq!(hand_off(&[said("linsky:muse", false, false, false), said("linsky", false, true, false)], &seats, me), HandOff::Called);
+        // Somebody else's words in between don't end it; a hand-off on its way doesn't either.
+        assert_eq!(hand_off(&[said("linsky:muse", false, false, true)], &seats, me), HandOff::Going);
+        assert_eq!(
+            hand_off(&[said("linsky:muse", false, false, false), said("someone", false, false, false)], &seats, me),
+            HandOff::LeftOut { lead: "linsky:muse".into() }
+        );
+    }
+
+    #[test]
+    fn the_page_is_read_after_the_trigger_only() {
+        let seats = vec!["linsky:muse".to_string(), "linsky:camellia".to_string()];
+        let items = vec![
+            serde_json::json!({"id": "a", "created_at": "2026-12-20T03:18:00Z", "finalized_at": "2026-12-20T03:18:00Z",
+                "sender": {"username": "linsky:muse", "kind": "bot"}, "content": "@linsky:camellia earlier"}),
+            serde_json::json!({"id": "t", "created_at": "2026-12-20T03:19:00Z", "finalized_at": "2026-12-20T03:19:00Z",
+                "sender": {"username": "linsky", "kind": "human"}, "content": "@linsky:muse @linsky:camellia 看上面"}),
+            serde_json::json!({"id": "r", "created_at": "2026-12-20T03:20:00Z", "finalized_at": "2026-12-20T03:24:00Z",
+                "sender": {"username": "linsky:muse", "kind": "bot"}, "content": "看完了，结论如下。顺便 @linsky:camellia 也看过"}),
+        ];
+        let (said, zh) = after_trigger(&items, "t", &seats, "linsky:camellia").unwrap();
+        assert!(zh);
+        assert_eq!(said.len(), 1, "the trigger and what came before it aren't read");
+        assert!(!said[0].calls_me, "an agent's @ mid-sentence only names");
+        assert_eq!(hand_off(&said, &seats, "linsky:camellia"), HandOff::LeftOut { lead: "linsky:muse".into() });
+        assert!(after_trigger(&items, "gone", &seats, "linsky:camellia").is_none());
+        assert!(!wait_note("linsky:muse", true).contains("@linsky") && !wait_note("linsky:muse", false).contains("@linsky"), "naming the lead doesn't wake it");
     }
 }

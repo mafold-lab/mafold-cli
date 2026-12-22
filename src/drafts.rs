@@ -201,6 +201,34 @@ pub(crate) fn cut_off(content: &str, why: &str, reader: Option<String>) -> (Stri
     (closed, private)
 }
 
+/// Move the draft journals in `from` into `to`, each one `to` doesn't have
+/// and no running process is still writing (it keeps writing where it
+/// started; once it has gone, the next start moves what it left). Best-effort:
+/// one left behind is what every rename left before.
+fn adopt(from: &std::path::Path, to: &std::path::Path) {
+    let Ok(files) = std::fs::read_dir(from) else { return };
+    if std::fs::create_dir_all(to).is_err() {
+        return;
+    }
+    for file in files.flatten() {
+        let path = file.path();
+        let Some(name) = path.file_name() else { continue };
+        if path.extension().and_then(|s| s.to_str()) != Some("json") || to.join(name).exists() {
+            continue;
+        }
+        let live = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
+            .is_some_and(|e| e.pid != std::process::id() && owner_running(e.pid, e.pid_start));
+        if live {
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&path, to.join(name)) {
+            eprintln!("draft journal {} not moved over: {e}", path.display());
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -292,12 +320,18 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    pub fn open(base: &str, username: &str) -> Result<Self> {
-        let scope = format!("{base}\n{username}");
-        let key = format!("{:x}", Sha256::digest(scope.as_bytes()));
-        let dir = PathBuf::from(std::env::var("HOME").context("HOME is unset")?)
-            .join(".mafold/drafts")
-            .join(key);
+    /// The drafts of the bot `username` runs as on this computer, kept under
+    /// `local` — the name the computer runs it by, which stays when the bot is
+    /// renamed (`agent::local_name`). Drafts kept under the username (a daemon
+    /// from before, or the name the bot had then) move in first, so a rename
+    /// can't leave a reply nobody picks back up or closes.
+    pub fn open(base: &str, username: &str, local: &str) -> Result<Self> {
+        let drafts = PathBuf::from(std::env::var("HOME").context("HOME is unset")?).join(".mafold/drafts");
+        let dir_of = |name: &str| drafts.join(format!("{:x}", Sha256::digest(format!("{base}\n{name}").as_bytes())));
+        let dir = dir_of(local);
+        if local != username {
+            adopt(&dir_of(username), &dir);
+        }
         let mut outbox = Self::load(dir, owner_running)?;
         outbox.bot = username.to_string();
         Ok(outbox)
@@ -530,6 +564,34 @@ impl Outbox {
             entry.cut = Some(why.to_string());
             let _ = self.persist(id, entry);
         }
+    }
+
+    /// Stop was pressed on a reply of this bot's that no process is writing
+    /// any more (`agent::close_orphan`): take it on, to be closed as cut off
+    /// (`why`) the way a dead producer's draft is at startup, by
+    /// [`Self::deliver`]. False when it is already one of this outbox's.
+    pub fn adopt_orphan(&self, id: &str, why: &str) -> Result<bool> {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.contains_key(id) {
+            return Ok(false);
+        }
+        let entry = Entry {
+            pid: std::process::id(),
+            pid_start: my_start(),
+            ready: true,
+            content: None,
+            success_for: None,
+            outcome: Some(crate::client::TurnEnd::Failed), // cut off, not finished
+            turn: None,
+            at: now_secs(),
+            discard: false,
+            settles: None,
+            cut: Some(why.to_string()),
+            delivering: false,
+        };
+        self.persist(id, &entry)?;
+        entries.insert(id.to_string(), entry);
+        Ok(true)
     }
 
     pub fn complete(
@@ -1288,6 +1350,60 @@ mod tests {
             server.await.unwrap(),
             ["/api/botEditDraft", "/api/botFinalize", "/api/botFinalize"]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 2026-12-16: bigdog's rename (tplog:poteto → bigdog:poteto) restarted
+    /// Poteto's daemon under the new name, whose drafts folder was another one:
+    /// the reply it had been writing was never picked up or closed. Drafts kept
+    /// under the old name move in and are judged like any dead producer's; one
+    /// whose producer still runs stays where that producer writes it.
+    #[test]
+    fn a_rename_brings_its_unfinished_replies_along() {
+        let (old, new) = (dir("rename-old"), dir("rename-new"));
+        let (dead, live) = ("00000000-0000-0000-0000-000000000051", "00000000-0000-0000-0000-000000000052");
+        let before = Outbox::load(old.clone(), |_, _| false).unwrap();
+        before.track(dead).unwrap();
+        before.journal(dead, journal(Some("上线"), Some("s"), true));
+        before.track(live).unwrap();
+        {
+            let mut entries = before.entries.lock().unwrap();
+            // A pid nothing runs as, and a last beat an hour ago.
+            let e = entries.get_mut(dead).unwrap();
+            (e.pid, e.pid_start, e.at) = (u32::MAX - 7, None, now_secs() - 3600);
+            before.persist(dead, e).unwrap();
+        }
+        drop(before);
+        adopt(&old, &new);
+        assert!(!old.join(format!("{dead}.json")).exists());
+        // Ours (this process's pid) is moved too — an exec'd update's image
+        // before this one wrote it.
+        assert!(new.join(format!("{live}.json")).exists());
+        let after = Outbox::load(new.clone(), |_, _| false).unwrap();
+        let entries = after.entries.lock().unwrap();
+        assert!(entries[dead].ready, "judged, not left «generating»");
+        assert!(entries[dead].cut.is_some(), "closed as cut off: it stopped an hour ago");
+        drop(entries);
+        let _ = std::fs::remove_dir_all(old);
+        std::fs::remove_dir_all(new).unwrap();
+    }
+
+    /// Stop on a reply of this bot's that nothing here writes: taken on to be
+    /// closed as cut off — unless it's already this outbox's own.
+    #[test]
+    fn stop_on_an_orphan_takes_it_on_once() {
+        let dir = dir("orphan");
+        let outbox = Outbox::load(dir.clone(), |_, _| false).unwrap();
+        let (orphan, mine) = ("00000000-0000-0000-0000-000000000061", "00000000-0000-0000-0000-000000000062");
+        outbox.track(mine).unwrap();
+        assert!(!outbox.adopt_orphan(mine, "x").unwrap());
+        assert!(!outbox.entries.lock().unwrap()[mine].ready);
+        assert!(outbox.adopt_orphan(orphan, "gone").unwrap());
+        assert!(!outbox.adopt_orphan(orphan, "gone").unwrap());
+        let e = &outbox.entries.lock().unwrap()[orphan];
+        assert!(e.ready && e.content.is_none());
+        assert_eq!(e.cut.as_deref(), Some("gone"));
+        assert_eq!(e.outcome, Some(crate::client::TurnEnd::Failed));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

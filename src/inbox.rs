@@ -781,6 +781,12 @@ fn progress_of(content: &str) -> Option<Progress> {
     })
 }
 
+/// When a reply's live generating card last heard from its producer (`beatAt`,
+/// epoch ms) — None when it has no live card on the end.
+pub(crate) fn beat_at_ms(content: &str) -> Option<u64> {
+    progress_of(content)?.beat_at_ms
+}
+
 /// A reply this long without a heartbeat has stopped, as far as anyone can tell.
 const STALL_MS: u64 = 10 * 60 * 1000;
 /// How much of what a reply in progress has written so far is shown.

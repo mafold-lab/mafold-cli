@@ -46,8 +46,8 @@ async fn run(job: Job) -> Result<Value> {
         Job::Spawn { cmd, cwd } => spawn(&cmd, cwd.as_deref()).await,
         Job::Status { task_id, tail } => status(&task_id, tail),
         Job::Kill { task_id } => kill(&task_id),
-        Job::BrowserRun { program, profile, timeout_ms, agent } => {
-            browser_run(program, profile, timeout_ms, agent).await
+        Job::BrowserRun { program, profile, files, timeout_ms, agent } => {
+            browser_run(program, profile, files, timeout_ms, agent).await
         }
         Job::BrowserStatus { run_id } => browser_status(&run_id),
     };
@@ -74,7 +74,7 @@ fn browser_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// `mafold browser run`, for an agent on the other end of this machine's
 /// `computer` connection: the same door to the desktop app (browser.rs), asked
 /// as the agent the api names, so the app asks the person about that agent.
-async fn browser_run(program: String, profile: String, timeout_ms: u64, agent: String) -> Result<Value> {
+async fn browser_run(program: String, profile: String, files: Vec<String>, timeout_ms: u64, agent: String) -> Result<Value> {
     if program.len() > crate::browser::MAX_PROGRAM {
         return Err(format!(
             "the program is {} bytes; the app takes {} at most",
@@ -92,7 +92,8 @@ async fn browser_run(program: String, profile: String, timeout_ms: u64, agent: S
             crate::browser::NO_APP
         ));
     }
-    let ask = crate::browser::Ask { agent, program, profile, timeout_ms, out: None };
+    let files = crate::browser::whole_paths(&files).map_err(|e| format!("{e:#}"))?;
+    let ask = crate::browser::Ask { agent, program, profile, files, timeout_ms, out: None };
     let (tx, mut end) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
         let _ = tx.send(Some(crate::browser::run_collected(ask).await));

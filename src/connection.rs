@@ -261,11 +261,10 @@ async fn require_connection_use(
     owner: &str,
     name: &str,
 ) -> Result<()> {
-    let Some(token) = std::env::var("MAFOLD_BOT_TOKEN").ok().filter(|t| !t.trim().is_empty())
-    else {
+    let Some(bot) = turn_bot(base) else {
         return Ok(()); // a human at a real terminal — the vault is theirs to open
     };
-    let bot = match Client::new(base.to_string(), token).call("getMe", json!({})).await {
+    let bot = match bot.call("getMe", json!({})).await {
         Ok(v) => s(&v, "username"),
         Err(e) => bail!(
             "running as a bot but couldn't confirm which one ({e}); \
@@ -298,6 +297,13 @@ async fn use_grants(human: &Client) -> Result<Vec<(String, String, bool)>> {
             )
         })
         .collect())
+}
+
+/// The bot whose turn this process is, speaking as itself; `None` for a person
+/// at their own terminal.
+fn turn_bot(base: &str) -> Option<Client> {
+    let token = std::env::var("MAFOLD_BOT_TOKEN").ok().filter(|t| !t.trim().is_empty())?;
+    Some(Client::new(base.to_string(), token))
 }
 
 /// Whether this process is a bot's turn (the daemon sets `MAFOLD_BOT_TOKEN`
@@ -1430,12 +1436,22 @@ async fn add(
 /// their own laptop from their desktop is not a different feature, and giving
 /// it a second path is how the two would drift on exactly the details (claim,
 /// timeout, error wording) that make it work.
-async fn relay(client: &Client, name: &str, method: &str, params: &Value) -> Result<Value> {
-    let v = client
-        .call(
-            "callConnection",
-            json!({ "connection": name, "method": method, "params": params }),
-        )
+///
+/// `bot`: this is a bot's turn, so the bot asks, naming whose connection it is
+/// (its client, the owner). The api then checks its grant and tells the machine
+/// who asked. Asked as the owner, a `browser.run` with profile `own` made a
+/// profile for the owner, and the app's yes was to the owner too (ops 12-22).
+async fn relay(client: &Client, bot: Option<(&Client, &str)>, name: &str, method: &str, params: &Value) -> Result<Value> {
+    let mut body = json!({ "connection": name, "method": method, "params": params });
+    let asker = match bot {
+        Some((bot, owner)) => {
+            body["user"] = json!(owner);
+            bot
+        }
+        None => client,
+    };
+    let v = asker
+        .call("callConnection", body)
         .await
         .with_context(|| format!("`{name}` did not answer"))?;
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
@@ -2401,7 +2417,9 @@ async fn call(
     // the way around that.
     require_connection_use(base, client, &sess.username, name).await?;
     let mut rt = runtime(base, client, sess).await?;
-    let out = call_native(&mut rt, client, name, method, &args).await?;
+    let bot = turn_bot(base);
+    let bot = bot.as_ref().map(|b| (b, sess.username.as_str()));
+    let out = call_native(&mut rt, client, bot, name, method, &args).await?;
     if json {
         println!("{out}");
         return Ok(());
@@ -2441,9 +2459,13 @@ async fn call(
 /// ITSELF. Asking the relay for something this process could have done would
 /// be a round trip to reach your own shell; running locally something bound to
 /// another laptop would be worse than a round trip.
+///
+/// `bot` is who asks another machine in a bot's turn ([`relay`]); `None` asks
+/// as the owner.
 pub(crate) async fn call_native(
     rt: &mut mafold_core::connections::Runtime,
     client: &Client,
+    bot: Option<(&Client, &str)>,
     name: &str,
     method: &str,
     args: &Value,
@@ -2454,7 +2476,7 @@ pub(crate) async fn call_native(
             .map_err(|e| anyhow!("{e}"))
     } else {
         eprintln!("· {name} lives on another machine of yours — relaying");
-        relay(client, name, method, args).await
+        relay(client, bot, name, method, args).await
     }
 }
 
@@ -2612,7 +2634,7 @@ impl OwnerVault {
     /// loop's reader is a plain closure, not a lock.
     pub(crate) async fn call(&self, method: &str, args: &Value) -> Result<Value> {
         let mut rt = core_runtime(&self.base, &self.sess, self.umk.clone());
-        call_native(&mut rt, &self.human, &self.name, method, args).await
+        call_native(&mut rt, &self.human, None, &self.name, method, args).await
     }
 }
 
@@ -3434,6 +3456,34 @@ mod tests {
 
         // A grant to a DIFFERENT bot doesn't carry over.
         assert!(connection_use_denied(Some("linsky:opus48"), "opsdu", "notion", &grants).is_some());
+    }
+
+    /// In a bot's turn the call to another machine is the bot's own, naming
+    /// whose connection it is: the machine is told the api's word for who
+    /// asked, and `browser.run` keeps a profile and a yes per asker. A person's
+    /// goes out as themself, naming nobody.
+    #[tokio::test]
+    async fn a_bots_turn_asks_another_machine_as_the_bot() {
+        let answer = || vec![("callConnection", json!({ "result": { "ok": true } }))];
+        let (owners, bots) = (spawn_api(answer()), spawn_api(answer()));
+        let human = Client::new(owners.base.clone(), "s_owner".into());
+        let bot = Client::new(bots.base.clone(), "b_bot".into());
+        let args = json!({ "program": "return 1", "profile": "own" });
+
+        let out = relay(&human, Some((&bot, "ops")), "laptop", "browser.run", &args).await.unwrap();
+        assert_eq!(out, json!({ "ok": true }));
+        assert_eq!(
+            bots.calls("callConnection"),
+            [json!({ "user": "ops", "connection": "laptop", "method": "browser.run", "params": args })]
+        );
+        assert!(owners.calls("callConnection").is_empty(), "never as the owner");
+
+        relay(&human, None, "laptop", "browser.run", &args).await.unwrap();
+        assert_eq!(
+            owners.calls("callConnection"),
+            [json!({ "connection": "laptop", "method": "browser.run", "params": args })]
+        );
+        assert_eq!(bots.calls("callConnection").len(), 1);
     }
 
     /// Providers without a fixed OAuth client must pass through untouched —
