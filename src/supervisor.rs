@@ -2970,6 +2970,7 @@ pub fn status() {
         Some(p) => println!("supervisor: running (pid {p}) · autostart {auto} · owns updates"),
         None => println!("supervisor: not running · autostart {auto} (mafold up)"),
     }
+    println!("  release channel: {} (`mafold update --channel stable|nightly`)", crate::update::Channel::current().as_str());
     if !crate::update::auto_update_on() {
         println!("  automatic updates off on this computer (`mafold update --auto-update on`)");
     }

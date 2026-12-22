@@ -18,7 +18,12 @@ command -v claude >/dev/null 2>&1 || \
   echo "⚠️  Claude Code (claude) not found on PATH — needed for 'agent'. Fix with: mafold install claude-code  (or https://claude.com/claude-code)" >&2
 
 dir="${HOME}/.mafold"; mkdir -p "$dir"; bin="$dir/mafold"
-url="https://github.com/$REPO/releases/latest/download/mafold-$target"
+# The stable release is the one Mafold's server names; GitHub's own "latest" can
+# be one behind it, and is what we take when the server can't be reached.
+url="$(curl -fsSL -m 10 -H 'content-type: application/json' \
+  -d "{\"target\":\"$target\",\"channel\":\"stable\"}" "${MAFOLD_BASE:-https://api.mafold.com}/api/cliUpdateCheck" 2>/dev/null \
+  | sed -n "s|.*\"url\":\"\(https://github.com/$REPO/releases/download/[^\"]*\)\".*|\1|p" || true)"
+[ -n "$url" ] || url="https://github.com/$REPO/releases/latest/download/mafold-$target"
 echo "↓ downloading mafold ($target)…"
 curl -fsSL "$url" -o "$bin"
 chmod +x "$bin"

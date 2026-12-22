@@ -43,6 +43,7 @@ export default harness({ plugins: [clock], loop: defaultLoop })
 
 | Hook | When | Return |
 |---|---|---|
+| `inbox/wake` | before a turn, in an inbox (`mafold agent --inbox`) | `true` wakes it, `false` doesn't, nothing leaves the default |
 | `turn/admit` | before anything | `false` declines the message |
 | `session/compact` | once, before the loop, with the kept history | a shorter history, or `{ messages, summary }`; the session keeps it and the reply draws the compaction card |
 | `model/before` | each step's request | a changed request (messages, tools, model, show) |
@@ -83,6 +84,13 @@ export default harness({
 - **Turning a message down.** A `turn/admit` hook that returns `false` declines it. No reply is posted and nothing is kept in the session.
   ```ts
   api.on("turn/admit", (ctx) => ctx.turn.sender !== "mallory")
+  ```
+- **Waking an inbox.** An account run by `mafold agent --inbox` decides by itself when to read: an @, a reply or a DM from someone else at once, the rest at the next heartbeat. An `inbox/wake` hook changes that. It is asked about each timeline whose unread changed (`why: "message"`, with the messages), each heartbeat and each patrol. `ask.wakes` is what happens if you say nothing. What you say no to stays unread, which `turn/admit` can't do: a declined turn has already read its messages. There is no turn yet, so the store and settings work but the model, tools and reply don't.
+  ```ts
+  // My own DMs wake it now, not at the next heartbeat.
+  api.on("inbox/wake", (ask) => {
+    if (ask.why === "message" && ask.dm && ask.messages.some((m) => m.who === "principal")) return true
+  })
   ```
 - **Store.** `ctx.store.get/set/delete/keys` keeps JSON values for this agent. The daemon holds them across turns and restarts (8 MB in all).
 - **Settings.** `ctx.settings.read()` and `ctx.settings.write(text)` read and write `mafold.toml` (or `"prompt.md"`): who may use the agent, its model, its folder. Changes go up when the turn ends, and the server says if it can't take one.

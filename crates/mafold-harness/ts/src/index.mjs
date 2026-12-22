@@ -51,6 +51,7 @@ const listening = new Map();
 let nextId = 1;
 let onTurn = null;
 let onStop = null;
+let onWake = null;
 
 function send(msg) {
   out(JSON.stringify({ jsonrpc: "2.0", ...msg }));
@@ -90,6 +91,7 @@ function receive(line) {
   }
   if (msg.method === "turn.start") return onTurn?.(msg.id, msg.params);
   if (msg.method === "turn.stop") return onStop?.();
+  if (msg.method === "wake.ask") return onWake?.(msg.id, msg.params ?? {});
   if (msg.method === "model.event") return listening.get(msg.params?.step)?.(msg.params);
   const waiting = pending.get(msg.id);
   if (!waiting) return;
@@ -403,6 +405,7 @@ async function buildCtx(params, stop) {
   const sections = [];
   const local = new Map();
   const hooks = {
+    "inbox/wake": [],
     "turn/admit": [],
     "session/compact": [],
     "model/before": [],
@@ -625,6 +628,28 @@ async function admitted(ctx) {
 }
 
 /**
+ * `inbox/wake`: each ask through every hook. A hook sees the answer so far
+ * (`ask.wakes`) and says `true`, `false`, or nothing to leave it. One that
+ * throws leaves it too: a broken plugin never makes the account deaf.
+ */
+async function wakes(ctx, asks) {
+  const out = [];
+  for (const asked of asks) {
+    const ask = { ...asked };
+    for (const h of ctx._hooks["inbox/wake"]) {
+      try {
+        const r = await h(ask, ctx);
+        if (typeof r === "boolean") ask.wakes = r;
+      } catch (e) {
+        host.log(`inbox/wake: ${e?.message ?? e}`);
+      }
+    }
+    out.push(ask.wakes === true);
+  }
+  return out;
+}
+
+/**
  * `session/compact`: the kept history (between the head — system and what
  * rides with it — and this turn's prompt) through each hook; a changed one
  * is what the turn reads and what is kept, and the reply says so.
@@ -680,6 +705,50 @@ export function harness(config = {}) {
   const plugins = config.plugins ?? [];
   const loop = config.loop ?? defaultLoop;
   for (const [name, hosts] of Object.entries(config.fetch ?? {})) fetchHosts[name] = [...hosts];
+  /** Every plugin of this file and of the agent's settings, loaded and set up. */
+  const setUp = async ({ ctx, api }, say) => {
+    const rows = [];
+    for (const entry of plugins) {
+      try {
+        rows.push(await loadPlugin(entry, ctx));
+      } catch (e) {
+        say(`Plugin ${nameOf(entry)} didn't load: ${e?.message ?? e}`);
+        rows.push({ failed: nameOf(entry) });
+      }
+    }
+    // Added in the agent's settings (`mafold plugins add`): loaded beside
+    // this file's own, unless the file already names the package.
+    const named = new Set(plugins.map((e) => (typeof e === "object" && !Array.isArray(e) ? null : splitSpec(nameOf(e))[0])));
+    for (const spec of ctx.turn.plugins_added ?? []) {
+      if (named.has(splitSpec(spec)[0])) continue;
+      try {
+        rows.push({ ...(await loadPlugin(spec, ctx)), npm: spec });
+      } catch (e) {
+        say(`Plugin ${spec} didn't load: ${e?.message ?? e}`);
+        rows.push({ failed: spec });
+      }
+    }
+    const on = await switchedOn(
+      ctx,
+      rows.map((r) =>
+        r.failed ? { id: r.failed, failed: true } : { id: r.plugin.id, from: r.from, about: r.plugin.about ?? r.about, npm: r.npm },
+      ),
+    );
+    for (const r of rows) if (r.plugin && on[r.plugin.id] !== false) await r.plugin.setup(api);
+  };
+  // Before any turn: an inbox (`mafold agent --inbox`) asking whether to wake.
+  // The plugins are set up as for a turn, but there is none: no model step, no
+  // tools, no reply — the store, the settings and the rest of the host work.
+  onWake = async (id, params) => {
+    try {
+      const built = await buildCtx(params, new AbortController());
+      await setUp(built, host.log);
+      const hooks = built.ctx._hooks["inbox/wake"].length;
+      send({ id, result: { hooks, wakes: hooks ? await wakes(built.ctx, params.asks ?? []) : [] } });
+    } catch (e) {
+      send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
+    }
+  };
   onTurn = async (id, params) => {
     const stop = new AbortController();
     onStop = () => stop.abort();
@@ -687,34 +756,7 @@ export function harness(config = {}) {
     try {
       const built = await buildCtx(params, stop);
       ctx = built.ctx;
-      const rows = [];
-      for (const entry of plugins) {
-        try {
-          rows.push(await loadPlugin(entry, ctx));
-        } catch (e) {
-          ctx.notice(`Plugin ${nameOf(entry)} didn't load: ${e?.message ?? e}`);
-          rows.push({ failed: nameOf(entry) });
-        }
-      }
-      // Added in the agent's settings (`mafold plugins add`): loaded beside
-      // this file's own, unless the file already names the package.
-      const named = new Set(plugins.map((e) => (typeof e === "object" && !Array.isArray(e) ? null : splitSpec(nameOf(e))[0])));
-      for (const spec of ctx.turn.plugins_added ?? []) {
-        if (named.has(splitSpec(spec)[0])) continue;
-        try {
-          rows.push({ ...(await loadPlugin(spec, ctx)), npm: spec });
-        } catch (e) {
-          ctx.notice(`Plugin ${spec} didn't load: ${e?.message ?? e}`);
-          rows.push({ failed: spec });
-        }
-      }
-      const on = await switchedOn(
-        ctx,
-        rows.map((r) =>
-          r.failed ? { id: r.failed, failed: true } : { id: r.plugin.id, from: r.from, about: r.plugin.about ?? r.about, npm: r.npm },
-        ),
-      );
-      for (const r of rows) if (r.plugin && on[r.plugin.id] !== false) await r.plugin.setup(built.api);
+      await setUp(built, ctx.notice);
       if (!(await admitted(ctx))) return send({ id, result: { messages: ctx.messages, declined: true } });
       await compact(ctx);
       if (ctx._sections.length) {

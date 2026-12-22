@@ -235,6 +235,12 @@ pub struct Ledger {
     /// that said what it was for ([`stamp_reply`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    /// Every reply whose card shows this task — `reply`, and each later one
+    /// here while it ran ([`show_on`]). On disk, so the next daemon keeps
+    /// them current: known to the process alone, they stayed on «running»
+    /// for good once a restart (an update, usually) came first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +261,34 @@ pub fn stamp_reply(tag: &str, reply: &str) {
             write_ledger(&t.pid_path, &l);
         }
     }
+}
+
+/// These replies' cards show every task here: noted beside each one.
+pub fn show_on(tag: &str, cards: &[String]) {
+    for t in list(tag) {
+        let mut l = t.ledger.clone();
+        for c in cards {
+            if !l.cards.contains(c) {
+                l.cards.push(c.clone());
+            }
+        }
+        if l != t.ledger {
+            write_ledger(&t.pid_path, &l);
+        }
+    }
+}
+
+/// The replies whose cards show the tasks here, as their ledgers have it.
+pub fn shown_on(tag: &str) -> Vec<String> {
+    let mut cards: Vec<String> = vec![];
+    for t in list(tag) {
+        for c in t.ledger.reply.into_iter().chain(t.ledger.cards) {
+            if !cards.contains(&c) {
+                cards.push(c);
+            }
+        }
+    }
+    cards
 }
 
 pub fn ledger(pid_path: &Path) -> Ledger {
@@ -677,7 +711,7 @@ mod tests {
         for ext in ["pid", "log", "sh", "exit"] {
             std::fs::write(p.with_extension(ext), "1").unwrap();
         }
-        let l = Ledger { quiet: true, long: false, handed: Some(Handed { mailbox: "m".into(), needle: "n".into() }), reply: Some("m-1".into()) };
+        let l = Ledger { quiet: true, long: false, handed: Some(Handed { mailbox: "m".into(), needle: "n".into() }), reply: Some("m-1".into()), cards: vec!["m-1".into(), "m-2".into()] };
         write_ledger(&p, &l);
         assert_eq!(ledger(&p), l);
         cleanup(std::slice::from_ref(&p));

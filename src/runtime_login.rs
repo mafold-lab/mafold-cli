@@ -24,6 +24,8 @@ use crate::commands::WhoProbe;
 /// How long the link may take to appear, and the code to come back.
 pub(crate) const LINK_WAIT: Duration = Duration::from_secs(60);
 pub(crate) const CODE_WAIT: Duration = Duration::from_secs(300);
+/// How long `claude` may take over the code before it is stopped.
+pub(crate) const VERDICT_WAIT: Duration = Duration::from_secs(90);
 
 /// What to sign in.
 pub(crate) struct Ask {
@@ -50,7 +52,8 @@ pub(crate) enum Event {
 /// Why it didn't sign in. `code`: `account` (the name couldn't be recorded),
 /// `spawn` (`claude` didn't start), `no_link` (no sign-in link within
 /// [`LINK_WAIT`]), `no_code` (no code within [`CODE_WAIT`]), `cancelled` (the
-/// code's source went away), `rejected` (`claude` refused the code).
+/// code's source went away), `rejected` (`claude` refused the code),
+/// `no_verdict` (it said nothing about the code within [`VERDICT_WAIT`]).
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub(crate) struct Failure {
     pub code: &'static str,
@@ -120,7 +123,7 @@ pub(crate) async fn sign_in(
     // A sign-in someone started is theirs: if the slot reads empty while it
     // runs, or they walk away from it, that is not news to send them.
     crate::seat_watch::touched(&name);
-    drive(crate::harness::program("claude"), mode, &seat_env, &noop_open_dir(), code, events, LINK_WAIT, CODE_WAIT).await?;
+    drive(crate::harness::program("claude"), mode, &seat_env, &noop_open_dir(), code, events, LINK_WAIT, CODE_WAIT, VERDICT_WAIT).await?;
 
     // Whatever this seat's health was, it is stale now; a fresh sign-in lifts
     // a remembered refusal outright.
@@ -176,6 +179,7 @@ pub(crate) async fn drive(
     events: &UnboundedSender<Event>,
     link_wait: Duration,
     code_wait: Duration,
+    verdict_wait: Duration,
 ) -> Result<(), Failure> {
     // Suppress the host browser (macOS opens via `open <url>`): a no-op `open`
     // first on PATH, `$BROWSER` neutralised. COLUMNS keeps the URL unwrapped.
@@ -204,6 +208,17 @@ pub(crate) async fn drive(
     cmd.env("BROWSER", "/usr/bin/true"); // a real no-op binary only exists on Unix
     let mut child = cmd.spawn().map_err(|e| Failure::new("spawn", format!("Couldn't start `claude auth login`: {e}")))?;
     let mut stdin = child.stdin.take();
+    // On Windows `claude` is a `.cmd`: ending that alone leaves the program it
+    // started waiting for a code for ever.
+    #[cfg(windows)]
+    let tree = child.raw_handle().and_then(crate::platform::JobTree::of);
+    let stop = |child: &mut tokio::process::Child| {
+        #[cfg(windows)]
+        if let Some(t) = &tree {
+            t.kill();
+        }
+        let _ = child.start_kill();
+    };
 
     // stdout + stderr, one line channel.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -237,7 +252,7 @@ pub(crate) async fn drive(
         None
     };
     let Some(url) = tokio::time::timeout(link_wait, link).await.ok().flatten() else {
-        let _ = child.start_kill();
+        stop(&mut child);
         return Err(Failure::new(
             "no_link",
             "Couldn't get a sign-in link — this environment may need a TTY. Run `claude auth login` on the host.",
@@ -245,7 +260,7 @@ pub(crate) async fn drive(
     };
     let _ = events.send(Event::Link { url });
 
-    // 2. The code, into its stdin — closing stdin is what makes it go on.
+    // 2. The code, into its stdin.
     match tokio::time::timeout(code_wait, code).await {
         Ok(Some(code)) => {
             if let Some(mut si) = stdin.take() {
@@ -254,11 +269,11 @@ pub(crate) async fn drive(
             }
         }
         Ok(None) => {
-            let _ = child.start_kill();
+            stop(&mut child);
             return Err(Failure::new("cancelled", "Sign-in cancelled — no code came back."));
         }
         Err(_) => {
-            let _ = child.start_kill();
+            stop(&mut child);
             return Err(Failure::new(
                 "no_code",
                 format!("Sign-in timed out — no code within {} min.", code_wait.as_secs() / 60),
@@ -266,12 +281,34 @@ pub(crate) async fn drive(
         }
     }
 
-    // 3. Its verdict.
-    while rx.recv().await.is_some() {}
-    match child.wait().await {
-        Ok(st) if st.success() => Ok(()),
-        _ => Err(Failure::new("rejected", "Sign-in didn't complete — the code may have been wrong or expired.")),
+    // 3. Its verdict. A code it can't read as one doesn't end it: it says so,
+    // asks again and waits, even with its stdin closed (2.1.354).
+    let verdict = async {
+        while let Some(line) = rx.recv().await {
+            if asks_again(&crate::commands::strip_ansi(&line)) {
+                return false;
+            }
+        }
+        child.wait().await.is_ok_and(|st| st.success())
+    };
+    let verdict = tokio::time::timeout(verdict_wait, verdict).await;
+    match verdict {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            stop(&mut child);
+            Err(Failure::new("rejected", "Sign-in didn't complete — the code may have been wrong or expired."))
+        }
+        Err(_) => {
+            stop(&mut child);
+            Err(Failure::new("no_verdict", "Sign-in didn't complete — `claude` never answered after the code."))
+        }
     }
+}
+
+/// `claude auth login` turning down something that isn't a whole code; it then
+/// waits for another.
+fn asks_again(line: &str) -> bool {
+    line.contains("doesn't look like the full code")
 }
 
 /// The OAuth sign-in URL in a line of `claude auth login` output — only real
@@ -452,7 +489,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.join("claude");
         let say = if link { "echo 'Browser didn'\"'\"'t open? Use the url below: https://claude.ai/oauth/authorize?code=true&client_id=x'" } else { "echo 'no link here'" };
-        std::fs::write(&p, format!("#!/bin/sh\n{say}\nread code\n[ \"$code\" = good-code ]\n")).unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\n{say}\nread code\ncase \"$code\" in good-code) exit 0;; half) echo \"Paste code here if prompted > That doesn't look like the full code. Copy all of it.\"; exec sleep 30;; mute) exec sleep 30;; esac\nexit 1\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.into_os_string()
     }
@@ -475,7 +512,7 @@ mod tests {
                 None => std::future::pending().await,
             }
         };
-        let r = drive(fake_claude(&d, link), "--claudeai", &[], &d, code, &tx, Duration::from_secs(10), code_wait).await;
+        let r = drive(fake_claude(&d, link), "--claudeai", &[], &d, code, &tx, Duration::from_secs(10), code_wait, Duration::from_secs(3)).await;
         drop(tx);
         let mut seen = Vec::new();
         while let Some(e) = rx.recv().await {
@@ -499,6 +536,20 @@ mod tests {
         let (r, seen) = run("bad", true, Some("nope"), Duration::from_secs(10)).await;
         assert_eq!(r.map_err(|f| f.code), Err("rejected"));
         assert_eq!(seen.len(), 1, "the link went out first");
+    }
+
+    /// 2026-12-22 (linsky): `claude` asks again instead of exiting, and the
+    /// sign-in waited on it for ever.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_claude_that_asks_again_or_goes_quiet_does_not_hold_the_sign_in() {
+        let t = std::time::Instant::now();
+        let (r, _) = run("half", true, Some("half"), Duration::from_secs(10)).await;
+        assert_eq!(r.map_err(|f| f.code), Err("rejected"));
+        assert!(t.elapsed() < Duration::from_secs(3), "said at once, not at the time limit");
+        let (r, _) = run("mute", true, Some("mute"), Duration::from_secs(10)).await;
+        assert_eq!(r.map_err(|f| f.code), Err("no_verdict"));
+        assert!(t.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]

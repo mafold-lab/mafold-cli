@@ -46,6 +46,8 @@ fn sign_in(home: &Path, args: &[&str], code: Option<&str>) -> (Vec<Value>, Optio
         .env_remove("MAFOLD_BOT_TOKEN")
         .env_remove("MAFOLD_DAEMON_NAME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        // Set in a bot's turn: its real login would be read as this home's.
+        .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

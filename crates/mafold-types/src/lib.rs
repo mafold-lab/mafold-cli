@@ -1567,7 +1567,7 @@ pub struct CliReleaseInfo {
     /// false → no manifest for this channel yet; the caller must fall back to
     /// the release host rather than treat itself as current.
     pub known: bool,
-    /// Echoes the channel resolved (`stable` / `dev`).
+    /// Echoes the channel resolved (`stable` / `nightly` / `dev`).
     pub channel: String,
     /// Release version without the leading `v` (e.g. `0.9.116`, `0.9.116-dev.7`).
     #[serde(skip_serializing_if = "Option::is_none")]

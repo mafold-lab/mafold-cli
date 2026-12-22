@@ -16,9 +16,9 @@
 //! `--no-auto-update`, nor while this computer's [`auto_update_on`] setting is
 //! off.
 //!
-//! Two CHANNELS (`stable` / `dev`) — see [`Channel`]. The dev channel is how a
-//! real machine runs a prerelease build without switching auto-update off for
-//! everything on it.
+//! Three CHANNELS (`stable` / `nightly` / `dev`) — see [`Channel`]. Every
+//! release goes to nightly first; stable moves to it when somebody promotes it
+//! (mafold-api `release_lanes.rs`, the same step the web and the phone take).
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -41,11 +41,18 @@ pub fn current_version() -> &'static str {
 /// off wholesale (`--no-auto-update`), which also stopped it from picking up
 /// the very fixes you were testing.
 ///
-/// Leaving the dev channel is `mafold update --channel stable`, not a reinstall.
+/// - `Stable`: what every machine follows unless told otherwise.
+/// - `Nightly`: every `cli@` release the moment it is out, before stable moves.
+/// - `Dev`: builds made by hand from `cli.dev@` tags, to try one on a machine.
+///
+/// Leaving one is `mafold update --channel stable`, not a reinstall. A machine
+/// that leaves nightly on a build newer than stable keeps it until stable
+/// passes it: an update never goes backwards ([`wants_update`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Channel {
     #[default]
     Stable,
+    Nightly,
     Dev,
 }
 
@@ -53,14 +60,17 @@ impl Channel {
     pub fn as_str(self) -> &'static str {
         match self {
             Channel::Stable => "stable",
+            Channel::Nightly => "nightly",
             Channel::Dev => "dev",
         }
     }
 
-    /// `stable` / `dev`; anything else is `None` (callers decide what that means).
+    /// The names of [`Channel::as_str`]; anything else is `None` (callers decide
+    /// what that means).
     pub fn parse(s: &str) -> Option<Channel> {
         match s.trim().to_ascii_lowercase().as_str() {
             "stable" => Some(Channel::Stable),
+            "nightly" => Some(Channel::Nightly),
             "dev" => Some(Channel::Dev),
             _ => None,
         }
@@ -69,9 +79,8 @@ impl Channel {
     /// This machine's channel. `MAFOLD_CHANNEL` wins (one-off overrides, CI),
     /// then `~/.mafold/channel`, else stable.
     ///
-    /// Anything unreadable or unrecognised resolves to STABLE, never dev: a
-    /// typo in that file must not quietly walk a production machine onto
-    /// prereleases. The file is machine-global on purpose — the supervisor and
+    /// Anything unreadable or unrecognised resolves to STABLE: a typo in that
+    /// file must not quietly walk a production machine onto prereleases. The file is machine-global on purpose — the supervisor and
     /// every standalone agent read it independently, exactly like
     /// `installed-version` and `update.lock` next to it.
     pub fn current() -> Channel {
@@ -393,32 +402,25 @@ fn release_from_api_envelope(
 /// The newest release on `channel`, straight from GitHub.
 ///
 /// Stable reads `/releases/latest`, which GitHub defines as the newest
-/// non-draft, NON-PRERELEASE release. That definition is the entire safety
-/// property of the dev channel: every dev build is published as a prerelease,
+/// non-draft, NON-PRERELEASE release. Every cut is published as a prerelease,
 /// so it is invisible here no matter how new it is, and a stable machine cannot
-/// wander onto one. `install.sh` reads the same endpoint and inherits it.
+/// wander onto one. It can lag the api's stable by one release (release-cli.yml
+/// moves it at the next cut), never lead it.
 ///
-/// Dev has no such endpoint, so it lists releases (newest first) and takes the
-/// first prerelease itself.
+/// Nightly and dev have no such endpoint: they read the listing
+/// ([`newest_on`]).
 async fn latest_from_github(http: &reqwest::Client, channel: Channel) -> Result<Release> {
     let v = match channel {
         Channel::Stable => {
             get_json(http, &format!("https://api.github.com/repos/{REPO}/releases/latest")).await?
         }
-        Channel::Dev => {
+        Channel::Nightly | Channel::Dev => {
             let list =
                 get_json(http, &format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))
                     .await?;
-            list.as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|r| {
-                            r["prerelease"].as_bool() == Some(true)
-                                && r["draft"].as_bool() != Some(true)
-                        })
-                        .cloned()
-                })
-                .context("no prerelease published on the dev channel yet")?
+            newest_on(&list, channel)
+                .cloned()
+                .with_context(|| format!("no release on the {} channel lately", channel.as_str()))?
         }
     };
     let tag = v["tag_name"].as_str().context("no tag_name")?.to_string();
@@ -440,6 +442,23 @@ async fn latest_from_github(http: &reqwest::Client, channel: Channel) -> Result<
         sha256,
         channel,
     })
+}
+
+/// The highest version on nightly or dev in a listing of releases. The TAG says
+/// the line, as in mafold-api `cli_update::line_of`: `vX.Y.Z` is a `cli@` cut,
+/// `vX.Y.Z-dev.N` a dev one — both are prereleases, so that bit can't.
+fn newest_on(list: &serde_json::Value, channel: Channel) -> Option<&serde_json::Value> {
+    fn tag(r: &serde_json::Value) -> &str {
+        r["tag_name"].as_str().unwrap_or("")
+    }
+    let ours = |t: &str| match channel {
+        Channel::Dev => t.contains("-dev."),
+        _ => t.starts_with('v') && !t.contains('-'),
+    };
+    list.as_array()?
+        .iter()
+        .filter(|r| r["draft"].as_bool() != Some(true) && ours(tag(r)))
+        .max_by_key(|r| parse_version(tag(r)))
 }
 
 /// The expected SHA256 for `asset_name`, from its sibling `<asset>.sha256` asset
@@ -1750,9 +1769,33 @@ mod tests {
         assert_eq!(Channel::parse("dev"), Some(Channel::Dev));
         assert_eq!(Channel::parse("  DEV\n"), Some(Channel::Dev));
         assert_eq!(Channel::parse("stable"), Some(Channel::Stable));
-        assert_eq!(Channel::parse("nightly"), None);
+        assert_eq!(Channel::parse("nightly"), Some(Channel::Nightly));
+        assert_eq!(Channel::parse("nightyl"), None);
         assert_eq!(Channel::parse(""), None);
         assert_eq!(Channel::default(), Channel::Stable);
+        for c in [Channel::Stable, Channel::Nightly, Channel::Dev] {
+            assert_eq!(Channel::parse(c.as_str()), Some(c));
+        }
+    }
+
+    /// Straight from GitHub (no api): nightly takes the newest `cli@` cut,
+    /// which is a prerelease, and never a dev build; dev never takes a cut.
+    #[test]
+    fn nightly_and_dev_read_their_own_line_of_the_listing() {
+        let r = |tag: &str, prerelease: bool, draft: bool| serde_json::json!({ "tag_name": tag, "prerelease": prerelease, "draft": draft });
+        let list = serde_json::json!([
+            r("v0.9.133", true, false),
+            r("v0.9.215", true, true),
+            r("v0.9.214-dev.9", true, false),
+            r("v0.9.214", true, false),
+            r("v0.9.213", false, false),
+            r("v0.9.214-dev.12", true, false),
+            r("v0.9.216-dry.3", true, false),
+        ]);
+        let tag = |c| super::newest_on(&list, c).and_then(|r| r["tag_name"].as_str());
+        assert_eq!(tag(Channel::Nightly), Some("v0.9.214"));
+        assert_eq!(tag(Channel::Dev), Some("v0.9.214-dev.12"));
+        assert_eq!(super::newest_on(&serde_json::json!([]), Channel::Nightly), None);
     }
 }
 

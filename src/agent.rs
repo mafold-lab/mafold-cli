@@ -1149,6 +1149,9 @@ struct ChatState {
     /// The forum channel `/login` was started in (None = `#all`) — the code-paste
     /// acknowledgements answer there, not on the main timeline.
     login_channel: Option<String>,
+    /// Which `/login` the three above belong to ([`LOGIN_SEQ`]): a flow that
+    /// ends clears only its own, never those of a newer one started over it.
+    login_id: u64,
     /// In-flight turns, keyed by their draft message id. Concurrent turns coexist.
     turns: HashMap<String, TurnHandle>,
     /// Messages already handed to their task whose turn has not opened its
@@ -5514,37 +5517,47 @@ async fn connect_and_run(
             continue;
         }
 
-        // If a `/login` in this chat is waiting for the pasted Authentication
-        // Code, this message IS that code — feed it to the login process (don't
-        // treat it as a prompt). `/stop` cancels the sign-in. Only the SAME sender
-        // who started the sign-in may relay the code (a bystander must not inject
-        // an OAuth code into someone else's flow in a shared group).
+        // A `/login` in this chat is waiting for the pasted Authentication Code:
+        // a message that IS one goes to the login process, not to the agent, and
+        // `/stop` cancels the sign-in. Anything else said meanwhile — a question,
+        // another `/login` — is what it would be on any other day (`login_reply`).
+        // Only the SAME sender who started the sign-in may relay the code (a
+        // bystander must not inject an OAuth code into someone else's flow in a
+        // shared group).
         let pending_login = {
             let states = chat_states.lock().await;
             states.get(&m.conversation_id).and_then(|s| {
                 match (&s.login_code_tx, &s.login_owner) {
-                    (Some(tx), Some(o)) if *o == sender_lc => Some((tx.clone(), s.login_channel.clone())),
+                    (Some(tx), Some(o)) if *o == sender_lc => Some((tx.clone(), s.login_channel.clone(), s.login_id)),
                     _ => None,
                 }
             })
         };
-        if let Some((tx, login_channel)) = pending_login.filter(|_| !edit) {
-            // Answer where the sign-in is happening — the channel `/login` was
-            // started in, not wherever the code happened to be pasted.
-            let dest = Dest::chat(&m.conversation_id).channel(login_channel.as_deref());
-            let lang = intro_lang_for(client, &sender_lc).await;
-            if trimmed.eq_ignore_ascii_case("/stop") || trimmed.eq_ignore_ascii_case("/cancel") {
-                if let Some(s) = chat_states.lock().await.get_mut(&m.conversation_id) {
-                    s.login_code_tx = None;
-                    s.login_owner = None;
-                    s.login_channel = None;
+        if let Some((tx, login_channel, login_id)) = pending_login.filter(|_| !edit) {
+            let reply = login_reply(trimmed);
+            if reply != LoginReply::Other {
+                // Answer where the sign-in is happening — the channel `/login` was
+                // started in, not wherever the code happened to be pasted.
+                let dest = Dest::chat(&m.conversation_id).channel(login_channel.as_deref());
+                let lang = intro_lang_for(client, &sender_lc).await;
+                let say = match &reply {
+                    LoginReply::Code(code) => {
+                        // One code per sign-in: from here on nothing is waited for.
+                        clear_login(chat_states, &m.conversation_id, login_id).await;
+                        // Nobody listening any more = the flow just ended, and says so itself.
+                        tx.send(code.to_string()).await.is_ok()
+                    }
+                    LoginReply::Cancel => {
+                        clear_login(chat_states, &m.conversation_id, login_id).await;
+                        true
+                    }
+                    LoginReply::Partial | LoginReply::Other => true,
+                };
+                if say {
+                    let _ = client.send_to(dest, login_relay_line(lang, &reply)).await;
                 }
-                let _ = client.send_to(dest, login_relay_line(lang, false)).await;
-            } else {
-                let _ = tx.send(trimmed.to_string()).await;
-                let _ = client.send_to(dest, login_relay_line(lang, true)).await;
+                continue;
             }
-            continue;
         }
 
         // "Not like that." A reply to a drafted introduction is a revision
@@ -8571,12 +8584,14 @@ async fn login_flow(
     // Register the code channel so a pasted message reaches this flow — bound to
     // the sender who started the sign-in (only they may relay the code).
     let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let login_id = LOGIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut states = chat_states.lock().await;
         let st = states.entry(chat_id.clone()).or_default();
         st.login_code_tx = Some(code_tx);
         st.login_owner = Some(login_owner.clone());
         st.login_channel = channel_id.clone();
+        st.login_id = login_id;
     }
     // The sign-in itself is the one `mafold runtime login claude-code` runs
     // (`runtime_login`); here, each step it takes is said in the chat, in order.
@@ -8593,7 +8608,7 @@ async fn login_flow(
     let res = crate::runtime_login::sign_in(&ask, async move { code_rx.recv().await }, &tx).await;
     drop(tx);
     let _ = said.await;
-    clear_login(&chat_states, &chat_id).await;
+    clear_login(&chat_states, &chat_id, login_id).await;
     let o = match res {
         Ok(o) => o,
         Err(f) => {
@@ -8626,14 +8641,62 @@ async fn login_flow(
     let _ = client.send_to(dest(), &receipt).await;
 }
 
-/// What the daemon says when the code is pasted (`got`) or the sign-in is
-/// called off with `/stop`.
-fn login_relay_line(lang: IntroLang, got: bool) -> &'static str {
-    match (lang, got) {
-        (IntroLang::Zh, true) => "🔑 收到授权码——正在完成登录……",
-        (IntroLang::Zh, false) => "已取消登录。",
-        (IntroLang::En, true) => "🔑 Got the code — finishing sign-in…",
-        (IntroLang::En, false) => "Cancelled sign-in.",
+/// Numbers each `/login` ([`ChatState::login_id`]).
+static LOGIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What a message is to a sign-in waiting for its Authentication Code.
+#[derive(Debug, PartialEq)]
+enum LoginReply<'a> {
+    /// The code: `<code>#<state>`, on its own or with words around it.
+    Code(&'a str),
+    /// Plainly meant as the code, but not all of it (cut at the `#`), or the
+    /// page's address instead: kept from the agent and asked for again.
+    Partial,
+    /// `/stop`, `/cancel`.
+    Cancel,
+    /// Not about the sign-in.
+    Other,
+}
+
+/// Read a message as an answer to a waiting sign-in. It used to be the code
+/// whatever it said: a second `/login default` and "which emails are my two
+/// accounts?" were both fed to `claude` as codes, and the chat answered
+/// nothing but "got the code" from then on (linsky 2026-12-22).
+fn login_reply(text: &str) -> LoginReply<'_> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("/stop") || text.eq_ignore_ascii_case("/cancel") {
+        return LoginReply::Cancel;
+    }
+    if text.starts_with('/') {
+        return LoginReply::Other;
+    }
+    let of_code = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let quoted = |c: char| matches!(c, '`' | '"' | '\'');
+    let whole = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(quoted))
+        .find(|w| w.split_once('#').is_some_and(|(c, s)| c.len() >= 16 && s.len() >= 16 && of_code(c) && of_code(s)));
+    if let Some(code) = whole {
+        return LoginReply::Code(code);
+    }
+    let one = text.trim_matches(quoted);
+    let cut = one.len() >= 20 && of_code(&one.replacen('#', "", 1));
+    let address = one.starts_with("https://") && one.contains("code=") && !one.contains(char::is_whitespace);
+    if cut || address {
+        return LoginReply::Partial;
+    }
+    LoginReply::Other
+}
+
+/// What the daemon says to a message the waiting sign-in took.
+fn login_relay_line(lang: IntroLang, reply: &LoginReply) -> &'static str {
+    match (lang, reply) {
+        (IntroLang::Zh, LoginReply::Code(_)) => "🔑 收到授权码——正在完成登录……",
+        (IntroLang::En, LoginReply::Code(_)) => "🔑 Got the code — finishing sign-in…",
+        (IntroLang::Zh, LoginReply::Partial) => "授权码不完整——请把页面上的整段都复制过来，包括中间的 `#`。",
+        (IntroLang::En, LoginReply::Partial) => "That isn't the whole code — copy all of it from the page, including the `#` in the middle.",
+        (IntroLang::Zh, _) => "已取消登录。",
+        (IntroLang::En, _) => "Cancelled sign-in.",
     }
 }
 
@@ -8674,6 +8737,8 @@ fn login_failure_line(f: &crate::runtime_login::Failure, lang: IntroLang) -> Opt
         "no_code" => Some("Sign-in timed out — no code within 5 min. Try `/login` again.".into()),
         "rejected" if zh => Some("登录没完成——授权码可能贴错了或者过期了。再发一次 `/login` 试试。".into()),
         "rejected" => Some("Sign-in didn't complete — the code may have been wrong or expired. Try `/login` again.".into()),
+        "no_verdict" if zh => Some("登录没完成——`claude` 收到授权码后一直没有回应。再发一次 `/login` 试试。".into()),
+        "no_verdict" => Some("Sign-in didn't complete — `claude` never answered after the code. Try `/login` again.".into()),
         "no_link" if zh => {
             Some("拿不到登录链接——这个环境可能需要终端（TTY）。请在这台机器上直接运行 `claude auth login`。".into())
         }
@@ -9037,8 +9102,9 @@ fn login_receipt_zh(o: &LoginOutcome) -> String {
     out
 }
 
-async fn clear_login(chat_states: &ChatStates, chat_id: &str) {
-    if let Some(s) = chat_states.lock().await.get_mut(chat_id) {
+/// Stop waiting for the code of sign-in `id` — and only that one's.
+async fn clear_login(chat_states: &ChatStates, chat_id: &str, id: u64) {
+    if let Some(s) = chat_states.lock().await.get_mut(chat_id).filter(|s| s.login_id == id) {
         s.login_code_tx = None;
         s.login_owner = None;
         s.login_channel = None;
@@ -13608,13 +13674,21 @@ fn watched_cards() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
 ///   turn (its own) could both watch one registry. One watcher per surface.
 fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)>) {
     let tag = guest_tag(surface_tag(&wake.bot, &wake.chat_id, wake.channel_id.as_deref()), wake.guest.as_deref());
-    if let Some((mid, _)) = live_msg {
-        crate::bgtasks::stamp_reply(&tag, &mid);
+    if let Some((mid, _)) = &live_msg {
+        crate::bgtasks::stamp_reply(&tag, mid);
+    }
+    // This turn's card, and those a daemon before this one was keeping: a
+    // restart arms with no reply of its own, and each card it left behind
+    // said «running» for good (ops 12-22, three of them, 10 hours on).
+    {
         let mut cards = watched_cards().lock().unwrap();
         let watched = cards.entry(tag.clone()).or_default();
-        if !watched.contains(&mid) {
-            watched.push(mid);
+        for mid in crate::bgtasks::shown_on(&tag).into_iter().chain(live_msg.map(|(mid, _)| mid)) {
+            if !watched.contains(&mid) {
+                watched.push(mid);
+            }
         }
+        crate::bgtasks::show_on(&tag, watched);
     }
     let slot = {
         let mut w = watching().lock().unwrap();
@@ -13673,6 +13747,9 @@ fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)
                     crate::bgtasks::write_ledger(&t.pid_path, &l);
                 }
             }
+            let targets = watched_cards().lock().unwrap().get(&tag).cloned().unwrap_or_default();
+            // A task started since is on those cards too.
+            crate::bgtasks::show_on(&tag, &targets);
             let tasks = crate::bgtasks::list(&tag);
             // The card(s) promising these tasks, kept current — only when it
             // changed, spliced into the message as it is NOW (see the old
@@ -13697,7 +13774,6 @@ fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)
             );
             rows.sort_by_key(|r| r.started_ms);
             let block = card_block(&rows);
-            let targets = watched_cards().lock().unwrap().get(&tag).cloned().unwrap_or_default();
             let mut cards_behind = false;
             if !block.is_empty() {
                 let at = Dest::chat(&w.chat_id).channel(w.channel_id.as_deref()).thread(w.thread_root.as_deref());
@@ -13707,7 +13783,7 @@ fn arm_task_watch(wake: WakeTurn, shells: u64, live_msg: Option<(String, String)
                     }
                     let landed = match own_message(&w.client, at, &mid, &w.bot).await {
                         None => false,
-                        Some(current) => match live_card_update(&current, &block) {
+                        Some(current) => match live_card_update(&current, &card_block(&with_kept_rows(&current, &rows))) {
                             Some(next) => w.client.edit_draft(&mid, &next).await.is_ok(),
                             None => true, // it already says this, or carries no card to keep
                         },
@@ -14029,6 +14105,34 @@ fn card_row(t: &crate::bgtasks::Task) -> CardRow {
 /// predate it skip lines they don't know.
 fn tasks_block(tasks: &[crate::bgtasks::Task]) -> String {
     card_block(&tasks.iter().map(card_row).collect::<Vec<_>>())
+}
+
+/// `rows`, and the ones the card in `current` has that this watcher doesn't
+/// know: tasks done with before a restart, whose registrations are gone. One
+/// still down as running has ended too, how it ended unknown.
+fn with_kept_rows(current: &str, rows: &[CardRow]) -> Vec<CardRow> {
+    let body = current
+        .split_once("{% mafold/bgtasks")
+        .and_then(|(_, rest)| rest.split_once("{% /mafold/bgtasks %}"))
+        .map_or("", |(body, _)| body);
+    let mut kept: Vec<CardRow> = vec![];
+    for line in body.lines() {
+        if let Some((started, rest)) = line.strip_prefix("t|").and_then(|l| l.split_once('|')) {
+            let cmd = rest.split_once('|').map_or("", |(_, cmd)| cmd);
+            kept.push(CardRow {
+                started_ms: started.parse().unwrap_or(0),
+                running: false,
+                lines: format!("t|{started}|done|{cmd}\n"),
+            });
+        } else if let (Some(row), true) = (kept.last_mut(), line.starts_with("x|") || line.starts_with("o|")) {
+            row.lines.push_str(line);
+            row.lines.push('\n');
+        }
+    }
+    kept.retain(|k| !rows.iter().any(|r| r.started_ms == k.started_ms));
+    kept.extend(rows.iter().cloned());
+    kept.sort_by_key(|r| r.started_ms);
+    kept
 }
 
 fn card_block(rows: &[CardRow]) -> String {
@@ -20267,7 +20371,7 @@ mod steer_tests {
 
 #[cfg(test)]
 mod login_chat_door_tests {
-    use super::{login_failure_line, login_line, login_relay_line, IntroLang};
+    use super::{login_failure_line, login_line, login_relay_line, login_reply, IntroLang, LoginReply};
     use crate::runtime_login::{Event, Failure};
 
     /// `/login` says each step of the shared sign-in in the chat, the words it
@@ -20296,6 +20400,40 @@ mod login_chat_door_tests {
         assert_eq!(login_failure_line(&f("account"), IntroLang::En).as_deref(), Some("detail of account"));
     }
 
+    /// 2026-12-22 (linsky): a second `/login default`, a question and "？？？"
+    /// were each taken for the Authentication Code, and the chat was stuck.
+    #[test]
+    fn only_a_code_is_taken_for_the_code() {
+        let code = "Zk3v9QpLw7TnXa2Rb8Yc-4Ud_6Fe#s1G5hJ0kMlN2oPqRsTuVwXyZ";
+        assert_eq!(login_reply(code), LoginReply::Code(code));
+        assert_eq!(login_reply(&format!("  `{code}`\n")), LoginReply::Code(code));
+        assert_eq!(login_reply(&format!("授权码 {code} 好了")), LoginReply::Code(code));
+        for said in ["/login default", "/login", "/model opus", "你看看 我的两个账号分别是什么邮箱 我忘了", "？？？", "", "ok", "see #123", "https://mafold.com/docs"] {
+            assert_eq!(login_reply(said), LoginReply::Other, "{said}");
+        }
+        for cut in ["Zk3v9QpLw7TnXa2Rb8Yc-4Ud_6Fe", "Zk3v9QpLw7TnXa2Rb8Yc-4Ud_6Fe#", "https://platform.claude.com/oauth/code/callback?code=abc&state=def"] {
+            assert_eq!(login_reply(cut), LoginReply::Partial, "{cut}");
+        }
+        assert_eq!(login_reply("/stop"), LoginReply::Cancel);
+        assert_eq!(login_reply(" /CANCEL "), LoginReply::Cancel);
+    }
+
+    /// A sign-in that ends clears its own wait, not that of the `/login` typed
+    /// over it.
+    #[tokio::test]
+    async fn an_older_sign_in_ending_leaves_the_newer_one_waiting() {
+        let states: super::ChatStates = Default::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        states.lock().await.insert(
+            "c".into(),
+            super::ChatState { login_code_tx: Some(tx), login_owner: Some("linsky".into()), login_id: 2, ..Default::default() },
+        );
+        super::clear_login(&states, "c", 1).await;
+        assert!(states.lock().await["c"].login_code_tx.is_some());
+        super::clear_login(&states, "c", 2).await;
+        assert!(states.lock().await["c"].login_code_tx.is_none());
+    }
+
     /// 2026-11-24 (linsky): a Chinese owner's `/login` answered every step in
     /// English. Every line of the flow follows the language of whoever typed it.
     #[test]
@@ -20311,10 +20449,11 @@ mod login_chat_door_tests {
         assert!(second.contains("`work`") && second.contains("无痕窗口") && !has_latin_prose(&second), "{second}");
         let link = login_line(&Event::Link { url: "https://claude.ai/oauth/authorize?x=1".into() }, IntroLang::Zh);
         assert!(link.contains("\nhttps://claude.ai/oauth/authorize?x=1\n") && !has_latin_prose(&link), "{link}");
-        assert_eq!(login_relay_line(IntroLang::Zh, true), "🔑 收到授权码——正在完成登录……");
-        assert_eq!(login_relay_line(IntroLang::Zh, false), "已取消登录。");
+        assert_eq!(login_relay_line(IntroLang::Zh, &LoginReply::Code("x")), "🔑 收到授权码——正在完成登录……");
+        assert_eq!(login_relay_line(IntroLang::Zh, &LoginReply::Cancel), "已取消登录。");
+        assert!(!has_latin_prose(login_relay_line(IntroLang::Zh, &LoginReply::Partial)));
         let f = |code: &'static str| Failure { code, detail: format!("detail of {code}") };
-        for code in ["no_code", "rejected", "no_link"] {
+        for code in ["no_code", "rejected", "no_verdict", "no_link"] {
             let line = login_failure_line(&f(code), IntroLang::Zh).unwrap();
             assert!(!has_latin_prose(&line), "{code}: {line}");
         }
@@ -21663,6 +21802,43 @@ mod bgtask_watch_tests {
         assert_eq!(about.iter().filter(|t| t.contains("so far")).count(), 1, "{about:?}");
         assert_eq!(about.iter().filter(|t| t.contains("exited 0")).count(), 1, "{about:?}");
         assert_eq!(r.posts(), Vec::<String>::new());
+    }
+
+    /// The daemon goes away with tasks running, as an update's restart does,
+    /// and the next one arms on what is registered with no reply of its own.
+    /// Both cards those tasks were on say how they ended, and the first keeps
+    /// the row of a task that was done with before (ops 12-22: three cards on
+    /// «running» ten hours after the last task exited).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cards_from_before_a_restart_say_how_their_tasks_ended() {
+        let _one = SERIAL.lock().await;
+        watcher(true);
+        let mut r = Room::new("rearm").await;
+        let first = r.start("sleep 1; echo one");
+        // What the daemon before this one left: the first task tied to the
+        // reply that started it, both on the later reply's card.
+        crate::bgtasks::stamp_reply(&r.tag, "card");
+        let second = r.start("sleep 1; echo two");
+        crate::bgtasks::stamp_reply(&r.tag, "card-2");
+        crate::bgtasks::show_on(&r.tag, &["card-2".into()]);
+        let row = |t: &std::path::Path| crate::bgtasks::list(&r.tag).iter().find(|x| x.pid_path == t).map(card_row).unwrap().lines;
+        {
+            let mut api = r.api.lock().unwrap();
+            api.messages.insert("card".into(), format!("{{% mafold/bgtasks n=1 %}}\nt|5|done|gone\nx|3|\no|bye\n{}{{% /mafold/bgtasks %}}", row(&first)));
+            api.messages.insert("card-2".into(), format!("{{% mafold/bgtasks n=2 %}}\n{}{}{{% /mafold/bgtasks %}}", row(&first), row(&second)));
+        }
+        r.arm(None);
+        r.take_for(2500).await;
+        let (card, card_2) = {
+            let api = r.api.lock().unwrap();
+            (api.messages["card"].clone(), api.messages["card-2"].clone())
+        };
+        for c in [&card, &card_2] {
+            assert!(!c.contains("|running|"), "{c}");
+            assert!(c.contains("|done|sleep 1; echo one\nx|0|") && c.contains("|done|sleep 1; echo two\nx|0|"), "{c}");
+        }
+        assert!(card.contains("t|5|done|gone\nx|3|\no|bye\n"), "{card}");
+        assert_eq!((r.told_end(&first), r.told_end(&second)), (1, 1), "{:?}", r.taken);
     }
 
     /// The card shows the NEWEST tasks — the old one kept the oldest eight, so

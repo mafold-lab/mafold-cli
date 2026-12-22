@@ -195,7 +195,49 @@ export interface ToolSpecTs {
 
 type Maybe<T> = T | void | Promise<T | void>;
 
+/** One message an inbox found unread, as `inbox/wake` reads it. */
+export interface WakeMessage {
+  id: string;
+  /** When it was sent (RFC 3339). */
+  at: string;
+  sender: string;
+  /** `principal`: the person this account answers for (`--principal`). */
+  who: "principal" | "person" | "ai";
+  text: string;
+  /** It @s this account by its own handle, or replies to it. */
+  to_me: boolean;
+  /** It @s or replies to one of this account's other handles (`--alias`). */
+  to_alias: boolean;
+}
+
+/** One thing an inbox (`mafold agent --inbox`) may wake for. */
+export type WakeAsk =
+  /** Something unread in one timeline, asked when its unread count changes. */
+  | {
+      why: "message";
+      /** What happens if no hook says otherwise. */
+      wakes: boolean;
+      chat: string;
+      channel?: string;
+      thread?: string;
+      name: string;
+      dm: boolean;
+      /** Everything unread there from others (the newest 40), oldest first. */
+      messages: WakeMessage[];
+    }
+  /** The regular look at everything unread. `false`: not this time; it all stays unread. */
+  | { why: "heartbeat"; wakes: boolean; unread: { chat: string; channel?: string; name: string; dm: boolean; count: number }[] }
+  /** The scheduled patrol. `false`: not until the next one. */
+  | { why: "patrol"; wakes: boolean };
+
 export interface Hooks {
+  /**
+   * An inbox about to decide whether to start a turn: `true` wakes it, `false`
+   * doesn't, nothing leaves `ask.wakes` as it is. Not in a turn: `ctx` has the
+   * store, settings and the other host services, but no model, tools or reply.
+   * What it says no to stays unread.
+   */
+  "inbox/wake": (ask: WakeAsk, ctx: Ctx) => Maybe<boolean>;
   /** Before anything else: `false` turns the message down — no reply is posted, nothing kept. */
   "turn/admit": (ctx: Ctx) => Maybe<boolean>;
   /**

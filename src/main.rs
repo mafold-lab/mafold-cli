@@ -154,12 +154,13 @@ enum Cmd {
     Update {
         /// Switch this machine's release channel, then update into it.
         ///
-        /// `stable` (default) follows published releases. `dev` follows the
-        /// prereleases built from `cli.dev@` tags — for trying a build on a
-        /// real machine WITHOUT turning auto-update off. The choice is sticky
-        /// (`~/.mafold/channel`): the supervisor and every agent here follow it
-        /// until you switch back with `--channel stable`.
-        #[arg(long, value_name = "stable|dev", value_parser = ["stable", "dev"])]
+        /// `stable` (default) follows the releases Mafold has promoted.
+        /// `nightly` takes every release the moment it is out, before stable
+        /// does. `dev` follows builds made by hand to try one on a real
+        /// machine. The choice is sticky (`~/.mafold/channel`): the supervisor
+        /// and every agent here follow it until you switch back with
+        /// `--channel stable`. `mafold status` says which one this is.
+        #[arg(long, value_name = "stable|nightly|dev", value_parser = ["stable", "nightly", "dev"])]
         channel: Option<String>,
         /// Only ask whether a newer release is out — nothing is downloaded or
         /// installed.
@@ -1034,7 +1035,7 @@ async fn main() -> Result<()> {
         // follows is already the new channel's — one command switches and
         // lands, instead of switching and leaving the machine on the old line
         // until the next tick.
-        // clap took only `stable` / `dev`.
+        // clap took only the names `parse` knows.
         let channel = channel.as_deref().and_then(update::Channel::parse);
         let ask = update::Ask { check: *check, auto_update: auto_update.as_deref().map(|v| v == "on"), channel, json: *json };
         return update::command(&cli.base, ask).await;

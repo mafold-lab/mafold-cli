@@ -1170,6 +1170,82 @@ fn wakes_now_as(m: &Value, me_lc: &str, aliases: &[String], is_dm: bool) -> bool
     is_dm || at_me || reply_to_me
 }
 
+// ───────────────────────────── the plugins' say ─────────────────────────────
+
+/// Longest a message reads in an `inbox/wake` ask: enough to judge by.
+const WAKE_BODY: usize = 4000;
+
+/// What an `inbox/wake` hook reads of one timeline's unread: who said what,
+/// and whether it was to this account. `None` = nothing from anyone else yet.
+fn wake_message_ask(tl: &Timeline, new: &[Value], me_lc: &str, aliases: &[String], principal: Option<&str>, wakes: bool) -> Option<Value> {
+    let messages: Vec<Value> = new
+        .iter()
+        .filter(|m| sender(m) != me_lc && !in_progress(m))
+        .map(|m| {
+            let (who, ai) = (sender(m), is_bot(m));
+            let content = m["content"].as_str().unwrap_or("");
+            let to = |handle: &str| {
+                mafold_transcript::mention::summons(content, handle, ai)
+                    || m["reply_to_sender"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(handle))
+            };
+            json!({
+                "id": m["id"], "at": created(m), "sender": who,
+                "who": if principal == Some(who.as_str()) { "principal" } else if ai { "ai" } else { "person" },
+                "text": clip(content, WAKE_BODY),
+                "to_me": to(me_lc),
+                "to_alias": aliases.iter().any(|a| to(a)),
+            })
+        })
+        .collect();
+    if messages.is_empty() {
+        return None;
+    }
+    let mut ask = wake_place(tl);
+    ask["why"] = json!("message");
+    ask["wakes"] = json!(wakes);
+    ask["messages"] = json!(messages);
+    Some(ask)
+}
+
+/// Where a timeline is, as an `inbox/wake` hook reads it.
+fn wake_place(tl: &Timeline) -> Value {
+    let mut at = json!({ "chat": tl.chat_id, "name": tl.label, "dm": tl.is_dm });
+    if let Some(c) = &tl.channel_id {
+        at["channel"] = json!(c);
+    }
+    if let Some(c) = &tl.channel_name {
+        at["name"] = json!(format!("{} · #{c}", tl.label));
+    }
+    if let Some(t) = &tl.thread_root {
+        at["thread"] = json!(t);
+    }
+    at
+}
+
+/// The plugins' answer to each ask (`inbox/wake` in the folder's
+/// `mafold.harness.ts`; ops 12-22 «我希望讓plugin也能決定是否wakeup»). `None` =
+/// this account has no such plugin, or it couldn't be asked: this loop's own
+/// rule stands, so a broken plugin never leaves the account deaf.
+async fn plugins_say(ctx: &Ctx, asks: &[Value]) -> Option<Vec<bool>> {
+    use crate::harness::{computer, ts_loop};
+    if asks.is_empty() || !is_mafold_harness(ctx.harness.id()) || !crate::flags::enabled(ts_loop::FLAG) {
+        return None;
+    }
+    let entry = ts_loop::entry(&ctx.workdir)?;
+    let host = ts_loop::TsHost {
+        agent: ctx.me_lc.clone(),
+        client: Some(ctx.client.clone()),
+        env: computer::shell_env(&ctx.env, Vec::new()),
+    };
+    match ts_loop::wake(&entry, &ctx.workdir, host, asks).await {
+        Ok(said) => said,
+        Err(e) => {
+            eprintln!("inbox: the plugins couldn't say whether to wake ({e}) — by the loop's own rule");
+            None
+        }
+    }
+}
+
 fn is_stop(m: &Value, principal: Option<&str>) -> bool {
     principal.is_some_and(|p| sender(m) == p)
         && m["content"].as_str().is_some_and(|c| {
@@ -2697,6 +2773,8 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
     // which of them turned out to hold something a phone would buzz for.
     let mut seen_unread: HashMap<String, usize> = HashMap::new();
     let mut buzzing: HashSet<String> = HashSet::new();
+    // Of those, the ones a plugin woke it for (`inbox/wake`).
+    let mut called: HashSet<String> = HashSet::new();
     let mut backoff_until = 0u64;
     let glance = Duration::from_secs(ctx.opts.glance.max(5));
 
@@ -2726,6 +2804,10 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
         let live: HashSet<String> = tls.iter().map(Timeline::key).collect();
         seen_unread.retain(|k, _| live.contains(k));
         buzzing.retain(|k| live.contains(k));
+        called.retain(|k| buzzing.contains(k));
+        // What the plugins are asked this time round, and about what.
+        let mut asks: Vec<Value> = Vec::new();
+        let mut asked: Vec<(String, bool)> = Vec::new();
         for tl in &tls {
             let key = tl.key();
             if seen_unread.get(&key) == Some(&tl.unread) {
@@ -2734,8 +2816,13 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
             seen_unread.insert(key.clone(), tl.unread);
             if let Ok(items) = read_timeline(&ctx.client, tl, &state.log_set()).await {
                 let (_, new) = split_new(&items, tl.unread, &ctx.me_lc);
-                if new.iter().any(|m| wakes_now(m, &ctx.me_lc, tl.is_dm)) {
-                    buzzing.insert(key);
+                let wakes = new.iter().any(|m| wakes_now(m, &ctx.me_lc, tl.is_dm));
+                if wakes {
+                    buzzing.insert(key.clone());
+                }
+                if let Some(ask) = wake_message_ask(tl, &new, &ctx.me_lc, aliases(), ctx.principal.as_deref(), wakes) {
+                    asks.push(ask);
+                    asked.push((key, wakes));
                 }
             }
         }
@@ -2759,17 +2846,58 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
             || (ctx.opts.patrol > 0 && active && now.saturating_sub(state.last_patrol) >= ctx.opts.patrol);
         let was_first = std::mem::replace(&mut first, false);
 
+        // The plugins have the last word on each: a message, the heartbeat,
+        // the patrol. No to a heartbeat or a patrol is no until the next one;
+        // what isn't looked at stays unread.
+        let (mut beat, mut round) = (heartbeat && !tls.is_empty(), patrol);
+        if beat {
+            let unread: Vec<Value> = tls
+                .iter()
+                .map(|t| {
+                    let mut at = wake_place(t);
+                    at["count"] = json!(t.unread);
+                    at
+                })
+                .collect();
+            asks.push(json!({ "why": "heartbeat", "wakes": true, "unread": unread }));
+        }
+        if round {
+            asks.push(json!({ "why": "patrol", "wakes": true }));
+        }
+        if let Some(said) = plugins_say(&ctx, &asks).await {
+            let mut said = said.into_iter();
+            for ((key, by_rule), wakes) in asked.into_iter().zip(said.by_ref()) {
+                if wakes && !by_rule {
+                    called.insert(key.clone());
+                }
+                if wakes {
+                    buzzing.insert(key);
+                } else {
+                    buzzing.remove(&key);
+                    called.remove(&key);
+                }
+            }
+            beat = beat && said.next() == Some(true);
+            round = round && said.next() == Some(true);
+            if patrol && !round {
+                state.last_patrol = now;
+            }
+        }
+
         let mut reasons = Vec::new();
-        if !buzzing.is_empty() {
+        if buzzing.iter().any(|k| !called.contains(k)) {
             reasons.push("被 @ / 被回复 / 私聊");
+        }
+        if !called.is_empty() {
+            reasons.push("插件叫醒");
         }
         if !due.is_empty() {
             reasons.push("跟进到期");
         }
-        if heartbeat && !tls.is_empty() {
+        if beat {
             reasons.push("心跳");
         }
-        if patrol {
+        if round {
             reasons.push("巡视");
         }
         if reasons.is_empty() {
@@ -2786,12 +2914,12 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
         }
 
         // A buzz opens the chats that buzzed; a heartbeat or a patrol opens all.
-        let chosen: Vec<Timeline> = if heartbeat || patrol {
+        let chosen: Vec<Timeline> = if beat || round {
             tls
         } else {
             tls.into_iter().filter(|t| buzzing.contains(&t.key())).collect()
         };
-        match look(&ctx, &mut state, chosen.clone(), due, reasons, patrol).await {
+        match look(&ctx, &mut state, chosen.clone(), due, reasons, round).await {
             Ok(Looked::Quiet) | Ok(Looked::Ran { ok: true }) => {
                 if heartbeat {
                     state.last_look = now;
@@ -2801,6 +2929,7 @@ pub async fn run(client: Client, workdir: Option<String>, harness_id: String, mu
                 }
                 for t in &chosen {
                     buzzing.remove(&t.key());
+                    called.remove(&t.key());
                     seen_unread.remove(&t.key());
                 }
             }
@@ -2899,6 +3028,30 @@ mod tests {
         // The principal's own messages never wake it through the alias.
         let own = msg("4", "opsdu", "human", "", "@opsdu 备忘");
         assert!(!wakes_now_as(&own, "realopsdu", &alias, false));
+    }
+
+    #[test]
+    fn a_plugin_reads_who_said_what_before_deciding_to_wake() {
+        let tl = Timeline {
+            chat_id: "c".into(),
+            channel_id: Some("ch".into()),
+            channel_name: Some("ops".into()),
+            thread_root: None,
+            label: "DEV · 27 人群".into(),
+            is_dm: false,
+            unread: 3,
+        };
+        let alias = vec!["opsdu".to_string()];
+        let own = msg("1", "opsdu", "human", "2026-12-22T09:41:00Z", "@realopsdu 去跟一下");
+        let team = msg("2", "linsky", "human", "2026-12-22T09:42:00Z", "@opsdu 你看看");
+        let mine = msg("3", "realopsdu", "human", "2026-12-22T09:43:00Z", "好");
+        let new = [own, team, mine.clone()];
+        let ask = wake_message_ask(&tl, &new, "realopsdu", &alias, Some("opsdu"), true).unwrap();
+        assert_eq!((ask["why"].as_str(), ask["wakes"].as_bool(), ask["channel"].as_str()), (Some("message"), Some(true), Some("ch")));
+        assert_eq!(ask["name"], json!("DEV · 27 人群 · #ops"));
+        let said: Vec<_> = ask["messages"].as_array().unwrap().iter().map(|m| (m["who"].as_str().unwrap(), m["to_me"] == json!(true), m["to_alias"] == json!(true))).collect();
+        assert_eq!(said, [("principal", true, false), ("person", false, true)], "my own line isn't asked about");
+        assert!(wake_message_ask(&tl, &[mine], "realopsdu", &alias, Some("opsdu"), false).is_none());
     }
 
     #[test]

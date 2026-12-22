@@ -676,6 +676,128 @@ fn kept() -> &'static Mutex<HashMap<String, Arc<LoopProc>>> {
     KEPT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// How long the plugins have to say whether to wake. Longer than any hook
+/// should need: a first run may fetch an npm plugin.
+const WAKE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The files a loop was made of, and what they looked like then ([`stamp`]).
+type Loaded = (Vec<PathBuf>, u64);
+
+/// What a loop with no `inbox/wake` hook was made of, by agent and file: not
+/// started again to be asked until one of those files changes.
+fn wakeless() -> &'static Mutex<HashMap<String, Loaded>> {
+    static WAKELESS: OnceLock<Mutex<HashMap<String, Loaded>>> = OnceLock::new();
+    WAKELESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ask the loop's plugins, before any turn, whether to wake for each of
+/// `asks` (their `inbox/wake` hooks; ops 12-22 «我希望讓plugin也能決定是否
+/// wakeup»). One answer per ask, in order; `None` = no plugin has the hook, so
+/// the caller's own rule stands. `Err` = they couldn't be asked: the same.
+pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> Result<Option<Vec<bool>>, String> {
+    let key = format!("{}\n{}", host.agent, entry.display());
+    if wakeless().lock().unwrap().get(&key).is_some_and(|(files, at)| stamp(files) == *at) {
+        return Ok(None);
+    }
+    let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
+    let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
+    let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
+    let host = Arc::new(host);
+    *p.host.lock().unwrap() = Some(host.clone());
+    let (to_us, mut incoming) = mpsc::unbounded_channel();
+    *p.turn.lock().unwrap() = Some(to_us);
+    let to_loop = p.to_loop.lock().unwrap().clone();
+    let answer = match to_loop {
+        None => Err("the TypeScript loop is closed".to_string()),
+        Some(out) => {
+            let open = json!({
+                "jsonrpc": "2.0", "id": 0, "method": "wake.ask",
+                "params": {
+                    "protocol": bridge::PROTOCOL,
+                    "services": host.services(),
+                    "turn": {
+                        "prompt": "", "messages": [], "tools": [], "bot": host.agent, "agent": host.agent, "workdir": workdir,
+                        "plugins_dir": plugins_dir(&host.agent), "plugins_added": plugins_added(&host.agent),
+                    },
+                    "asks": asks,
+                },
+            });
+            let _ = out.send(open.to_string());
+            let answered = async {
+                while let Some(line) = incoming.recv().await {
+                    let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+                    if m.get("method").is_none() && m["id"] == json!(0) {
+                        return match m.get("error") {
+                            Some(e) => Err(e["message"].as_str().unwrap_or("the plugins failed").to_string()),
+                            None => Ok(m["result"].clone()),
+                        };
+                    }
+                    between_turns(m, Some(host.clone()), out.clone()).await;
+                }
+                Err("the TypeScript loop's process ended before it answered".to_string())
+            };
+            tokio::time::timeout(WAKE_WITHIN, answered)
+                .await
+                .unwrap_or_else(|_| Err(format!("the plugins didn't answer within {}s", WAKE_WITHIN.as_secs())))
+        }
+    };
+    p.turn.lock().unwrap().take();
+    let hookless = matches!(&answer, Ok(a) if a["hooks"] == json!(0));
+    if hookless {
+        if let Some((mut files, _)) = p.sources.lock().unwrap().clone() {
+            // The settings add plugins too, and one of those may have the hook.
+            files.extend(settings_file(&host.agent, None).ok().map(|(_, path)| path));
+            let at = stamp(&files);
+            wakeless().lock().unwrap().insert(key.clone(), (files, at));
+        }
+    }
+    let lines = p.tail.clone();
+    leave_loop(key, p, answer.is_ok()).await;
+    let answer = answer.map_err(|e| {
+        let tail = lines.lock().unwrap();
+        match tail.iter().rev().find(|l| l.contains("Error")) {
+            Some(why) if e.contains("ended before") => format!("{e}: {}", why.trim()),
+            _ => e,
+        }
+    })?;
+    if hookless {
+        return Ok(None);
+    }
+    let said: Vec<bool> = answer["wakes"].as_array().into_iter().flatten().map(|w| *w == json!(true)).collect();
+    if said.len() != asks.len() {
+        return Err(format!("the plugins answered {} of {} questions", said.len(), asks.len()));
+    }
+    Ok(Some(said))
+}
+
+/// The kept loop for this agent and file, while it still runs the code on
+/// disk, else a new one. In use by another turn (taken out of the map) ⇒ this
+/// one gets its own process.
+async fn take_loop(key: &str, node: &Path, sdk: &Path, entry: &Path, workdir: &str, env: &[(String, String)]) -> Result<Arc<LoopProc>, String> {
+    let held = kept().lock().unwrap().remove(key);
+    match held {
+        Some(p) if p.fresh() => Ok(p),
+        other => {
+            if let Some(stale) = other {
+                stale.end().await;
+            }
+            LoopProc::spawn(node, sdk, entry, workdir, env)
+        }
+    }
+}
+
+/// Done with a loop's process: kept for the next when it says `keepAlive` and
+/// is in a state to serve (`sound`), else ended.
+async fn leave_loop(key: String, p: Arc<LoopProc>, sound: bool) {
+    if sound && p.keep.load(Ordering::Relaxed) && p.alive.load(Ordering::Relaxed) {
+        if let Some(other) = kept().lock().unwrap().insert(key, p) {
+            tokio::spawn(async move { other.end().await });
+        }
+    } else {
+        p.end().await;
+    }
+}
+
 /// Run the turn's loop from `entry` on everything `turn` carries.
 pub async fn drive(
     turn: kernel::Turn,
@@ -688,19 +810,7 @@ pub async fn drive(
     let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
     let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
     let key = format!("{}\n{}", host.agent, entry.display());
-    // The kept loop for this agent and file, while it still runs the code on
-    // disk. In use by another turn (taken out of the map) ⇒ this turn gets
-    // its own process.
-    let held = kept().lock().unwrap().remove(&key);
-    let p = match held {
-        Some(p) if p.fresh() => p,
-        other => {
-            if let Some(stale) = other {
-                stale.end().await;
-            }
-            LoopProc::spawn(&node, &sdk, entry, workdir, &host.env)?
-        }
-    };
+    let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
     facts["plugins_dir"] = json!(plugins_dir(&host.agent));
     facts["plugins_added"] = json!(plugins_added(&host.agent));
     let host = Arc::new(host);
@@ -714,15 +824,8 @@ pub async fn drive(
     drop(out);
 
     let abandoned = matches!(&ended, Ok(e) if e.abandoned);
-    if p.keep.load(Ordering::Relaxed) && p.alive.load(Ordering::Relaxed) && !abandoned {
-        if let Some(other) = kept().lock().unwrap().insert(key, p.clone()) {
-            tokio::spawn(async move { other.end().await });
-        }
-    } else {
-        // Done with it either way: a loop that answered has nothing left to
-        // do, and one that was left behind at Stop must not go on.
-        p.end().await;
-    }
+    // A loop that was left behind at Stop must not go on.
+    leave_loop(key, p.clone(), !abandoned).await;
     let tail = p.tail.lock().unwrap().clone();
     ended.map_err(|e| {
         // A loop that died says why on its stderr: the reason, not just "ended".
@@ -736,6 +839,53 @@ pub async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plugins asked before any turn (`inbox/wake`): each ask answered, the
+    /// store served, a file without the hook not started again until it
+    /// changes, a broken one an error rather than an answer.
+    #[tokio::test]
+    async fn the_plugins_say_whether_to_wake() {
+        if super::super::resolve("node").is_none() {
+            eprintln!("no node here — skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mafold-wake-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mafold.harness.mjs");
+        let agent = format!("wake-{}", uuid::Uuid::new_v4().simple());
+        let asks = [json!({ "why": "message", "wakes": false, "dm": true }), json!({ "why": "heartbeat", "wakes": true })];
+        let ask = || {
+            let host = TsHost { agent: agent.clone(), client: None, env: vec![] };
+            let (file, dir) = (file.clone(), dir.to_string_lossy().into_owned());
+            let asks = asks.clone();
+            async move { wake(&file, &dir, host, &asks).await }
+        };
+        let write = |hook: &str| {
+            let src = format!(
+                "import {{ appendFileSync }} from \"node:fs\"\nimport {{ harness }} from \"@mafold/harness\"\nappendFileSync(\"starts\", \"x\")\nexport default harness({{ plugins: [{{ id: \"p\", setup(api) {{ {hook} }} }}] }})\n"
+            );
+            std::fs::write(&file, src).unwrap();
+        };
+        let starts = || std::fs::read_to_string(dir.join("starts")).unwrap_or_default().len();
+
+        write("");
+        assert_eq!(ask().await.unwrap(), None);
+        assert_eq!(ask().await.unwrap(), None);
+        assert_eq!(starts(), 1, "a file without the hook was started again to be asked");
+
+        write(
+            "api.on(\"inbox/wake\", async (ask, ctx) => { if (ask.dm) return true; const n = (await ctx.store.get(\"n\")) ?? 0; await ctx.store.set(\"n\", n + 1); return n < 1 })",
+        );
+        assert_eq!(ask().await.unwrap(), Some(vec![true, true]));
+        assert_eq!(ask().await.unwrap(), Some(vec![true, false]), "the store forgot the budget");
+
+        write("throw new Error(\"broken\")");
+        assert!(ask().await.unwrap_err().contains("broken"));
+        std::fs::write(&file, "nonsense(").unwrap();
+        assert!(ask().await.unwrap_err().contains("ended before it answered"));
+        let _ = std::fs::remove_file(store_path(&agent));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_loop_is_found_by_its_names_in_order() {

@@ -52,6 +52,8 @@ struct Seen {
     downloads: usize,
     /// Offers `NEWER` while true; else this very build, which isn't installed.
     offering: bool,
+    /// Offers it on nightly only: a cut nobody has promoted yet.
+    nightly_only: bool,
 }
 
 /// A stand-in Mafold api: `cliUpdateCheck` answers with a release whose
@@ -66,11 +68,15 @@ struct Api {
 
 impl Api {
     fn start(offering: bool) -> Api {
+        Api::with(Seen { offering, ..Seen::default() })
+    }
+
+    fn with(seen: Seen) -> Api {
         let bytes = Arc::new(std::fs::read(env!("CARGO_BIN_EXE_mafold")).expect("read the binary"));
         let sha = sha256_hex(&bytes);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stand-in api");
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Seen { offering, ..Seen::default() }));
+        let seen = Arc::new(Mutex::new(seen));
         let (b, s) = (base.clone(), seen.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -105,8 +111,8 @@ fn serve(mut s: TcpStream, bytes: &[u8], sha: &str, base: &str, seen: &Mutex<See
     };
     let text = String::from_utf8_lossy(&got[..end]).to_string();
     let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
-    // Read the body to its end (what the check asks doesn't change the answer
-    // here): a socket closed with unread bytes is reset, not answered.
+    // Read the body to its end: a socket closed with unread bytes is reset,
+    // not answered.
     let length = text
         .lines()
         .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse::<usize>().unwrap_or(0)))
@@ -120,9 +126,12 @@ fn serve(mut s: TcpStream, bytes: &[u8], sha: &str, base: &str, seen: &Mutex<See
     let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/api/cliUpdateCheck" {
         let mut seen = seen.lock().unwrap();
         seen.checks += 1;
-        let version = if seen.offering { NEWER } else { env!("CARGO_PKG_VERSION") };
+        let asked: Value = serde_json::from_slice(&got[end..]).unwrap_or_default();
+        let channel = asked["channel"].as_str().unwrap_or("stable");
+        let offering = seen.offering && (channel == "nightly" || !seen.nightly_only);
+        let version = if offering { NEWER } else { env!("CARGO_PKG_VERSION") };
         let answer = json!({ "ok": true, "result": {
-            "known": true, "channel": "stable", "version": version,
+            "known": true, "channel": channel, "version": version,
             "url": format!("{base}/dl/mafold"), "sha256": sha,
         } });
         ("200 OK", "application/json", answer.to_string().into_bytes())
@@ -132,6 +141,13 @@ fn serve(mut s: TcpStream, bytes: &[u8], sha: &str, base: &str, seen: &Mutex<See
         seen.offering = false;
         ("200 OK", "application/octet-stream", bytes.to_vec())
     } else {
+        // A refused `getMe` is asked 5 times, 10 s apart, and then the daemon
+        // leaves for good (agent.rs STARTUP_REJECT_LIMIT) — sooner than a debug
+        // build's update is done on a slow machine. Answered late, it stays up
+        // past every wait in these tests.
+        if path == "/api/getMe" {
+            std::thread::sleep(Duration::from_secs(20));
+        }
         ("401 Unauthorized", "application/json", b"{}".to_vec())
     };
     let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
@@ -270,6 +286,43 @@ fn alive(pid: u64) -> bool {
         Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().is_ok_and(|o| {
             String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
         })
+    }
+}
+
+/// THE LANES (ops 2026-12-21): a cut nobody has promoted is installed by a
+/// machine on nightly and by no other; once promoted, stable takes it too.
+#[test]
+fn a_nightly_machine_takes_the_cut_and_a_stable_one_waits_for_the_promote() {
+    let api = Api::with(Seen { offering: true, nightly_only: true, ..Seen::default() });
+
+    let stable_home = temp_home("lane-stable");
+    let stable = install_copy(&stable_home);
+    let (code, r, err) = update(&stable, &stable_home, &api.base, &[]);
+    assert_eq!((code, r["code"].as_str(), r["channel"].as_str()), (Some(0), Some("current"), Some("stable")), "{r} {err}");
+    assert_eq!(api.downloads(), 0, "a stable machine downloads nothing");
+
+    let nightly_home = temp_home("lane-nightly");
+    let nightly = install_copy(&nightly_home);
+    let (code, r, err) = update(&nightly, &nightly_home, &api.base, &["--channel", "nightly"]);
+    assert_eq!((code, r["code"].as_str(), r["channel"].as_str(), r["latest"].as_str()), (Some(0), Some("updated"), Some("nightly"), Some(NEWER)), "{r} {err}");
+    assert_eq!(api.downloads(), 1);
+    // It stays on nightly, and says so where a person and a program look.
+    assert_eq!(std::fs::read_to_string(nightly_home.join(".mafold/channel")).unwrap(), "nightly");
+    assert_eq!(status(&nightly, &nightly_home, &api.base)["update"]["channel"], "nightly");
+    let said = |bin: &Path, home: &Path| String::from_utf8_lossy(&mafold(bin, home, &api.base).arg("status").output().unwrap().stdout).into_owned();
+    assert!(said(&nightly, &nightly_home).contains("release channel: nightly"));
+    assert!(said(&stable, &stable_home).contains("release channel: stable"));
+
+    // Promoted: the stable machine's next check finds it.
+    {
+        let mut seen = api.seen.lock().unwrap();
+        (seen.offering, seen.nightly_only) = (true, false);
+    }
+    let (_, r, err) = update(&stable, &stable_home, &api.base, &[]);
+    assert_eq!((r["code"].as_str(), r["latest"].as_str()), (Some("updated"), Some(NEWER)), "{r} {err}");
+
+    for home in [stable_home, nightly_home] {
+        let _ = std::fs::remove_dir_all(home);
     }
 }
 

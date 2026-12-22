@@ -53,7 +53,17 @@ param([Parameter(ValueFromRemainingArguments = $true)][string[]]$MafoldArgs)
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $bin = Join-Path $dir 'mafold.exe'
 
+  # The stable release is the one Mafold's server names; GitHub's own "latest"
+  # can be one behind it, and is what we take when the server can't be reached.
   $base = "https://github.com/$repo/releases/latest/download"
+  try {
+    $api = if ($env:MAFOLD_BASE) { $env:MAFOLD_BASE } else { 'https://api.mafold.com' }
+    $ask = @{ target = $target; channel = 'stable' } | ConvertTo-Json -Compress
+    $rel = Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 -Method Post -ContentType 'application/json' -Uri "$api/api/cliUpdateCheck" -Body $ask
+    if ("$($rel.result.url)".StartsWith("https://github.com/$repo/releases/download/")) {
+      $base = $rel.result.url -replace '/[^/]*$', ''
+    }
+  } catch {}
   # `mafold-<triple>.exe` and `mafold-<triple>` are the same bytes (release.yml
   # uploads both); the extension-less one is what the self-updater fetches, and
   # the .sha256 is taken over those same bytes, so it verifies either.
