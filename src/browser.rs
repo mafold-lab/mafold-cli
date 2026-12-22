@@ -66,6 +66,9 @@ pub enum BrowserCmd {
     ///                            is none (it shows from its second tab)
     ///   browser.tabs()           the tabs this run opened, and those its tabs opened (a link to a new
     ///                            tab, window.open) — these come in the background a moment after
+    ///   browser.row()            every tab open in the app, your owner's too: [{id, kind, url, title, by, stack,
+    ///                            profile, active, pinned, incognito, busy}]; `by` is the agent that opened it
+    ///   browser.close(tabs)      close any of them (one from browser.row() or its id, or a list) → how many
     ///   browser.ask(why)         hand the tabs to the person for a step only they do (a sign-in, a passkey,
     ///                            a code) and wait until they hand them back
     ///   console.log(...)         printed here
@@ -100,6 +103,8 @@ pub enum BrowserCmd {
     ///
     ///   1. By default, work on your own in your owner's profile, signed in where they are, with the
     ///      job's tabs in one stack named for the job: browser.open(url, {stack: "Tokyo flights"}).
+    ///      Close each tab you are done with; leave open only what your owner should see. Close a tab
+    ///      you didn't open only when that is the job.
     ///   2. When the work could change something in their profile (signing in or out, another account
     ///      on a site they use, a cart, a site's settings), run it in a profile of your own:
     ///      `--profile own`. It is signed in nowhere until someone signs in there, and is kept
