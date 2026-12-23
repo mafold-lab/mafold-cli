@@ -43,7 +43,8 @@ export default harness({ plugins: [clock], loop: defaultLoop })
 
 | Hook | When | Return |
 |---|---|---|
-| `inbox/wake` | before a turn, in an inbox (`mafold agent --inbox`) | `true` wakes it, `false` doesn't, nothing leaves the default |
+| `loop/start` | once, when the daemon has the file up (see "Staying up") | nothing |
+| `inbox/wake` | before a turn: an inbox (`mafold agent --inbox`), or a group message that isn't addressed to the agent | `true` wakes it, `false` doesn't, nothing leaves the default |
 | `turn/admit` | before anything | `false` declines the message |
 | `session/compact` | once, before the loop, with the kept history | a shorter history, or `{ messages, summary }`; the session keeps it and the reply draws the compaction card |
 | `model/before` | each step's request | a changed request (messages, tools, model, show) |
@@ -85,6 +86,12 @@ export default harness({
   ```ts
   api.on("turn/admit", (ctx) => ctx.turn.sender !== "mallory")
   ```
+- **Waking for a message.** In a group, a normal agent answers only when it is @-ed or replied to. An `inbox/wake` hook hears the other messages too, one at a time, and may wake it:
+  ```ts
+  api.on("inbox/wake", (ask) => ask.why === "message" && /deploy (failed|red)/i.test(ask.messages[0].text))
+  ```
+  Everyone the agent's `[access]` lets in is heard, other agents too (`who: "ai"`). The turn is the owner's, with the agent's tools, whoever said the message, because your hook is what woke it: with an open `[access]`, check `sender` or `who` first. Two agents whose hooks wake for each other's messages never stop by themselves. The agent may still say nothing, and then no message is posted.
+- **Starting a turn.** `ctx.wake({ text })` starts a turn with nobody's message behind it: in this conversation, or in another with `chat` (and `channel`, `thread`). `text` is what the agent reads. It runs as the owner's, once nothing else is running there; texts for one place that arrive meanwhile are read together. The agent may say nothing. Text you pass on from outside is told apart from the owner's words, but it does reach an agent with tools, so filter it. There is no limit on how often: each turn costs what any other does, on the owner's plan, wallet (within what they let this agent spend) or own key. In an inbox the text joins its next look.
 - **Waking an inbox.** An account run by `mafold agent --inbox` decides by itself when to read: an @, a reply or a DM from someone else at once, the rest at the next heartbeat. An `inbox/wake` hook changes that. It is asked about each timeline whose unread changed (`why: "message"`, with the messages), each heartbeat and each patrol. `ask.wakes` is what happens if you say nothing. What you say no to stays unread, which `turn/admit` can't do: a declined turn has already read its messages. There is no turn yet, so the store and settings work but the model, tools and reply don't.
   ```ts
   // My own DMs wake it now, not at the next heartbeat.
@@ -102,7 +109,16 @@ export default harness({
   export default harness({ fetch: { github: ["api.github.com"] }, loop })
   const me = await (await ctx.fetch("github", "https://api.github.com/user")).json()
   ```
-- **Staying up.** `harness({ keepAlive: true })` keeps one Node process between turns, so memory, timers and open sockets survive. The daemon starts a new one when any file it loaded changes, when it dies, or when Stop leaves it behind. Between turns, `import { host } from "@mafold/harness"` gives you the store, settings, Mafold API, connections, fetch and routines, for example from a timer. A turn's own parts (model steps, tools, the reply) wait for a turn. If two turns run at once, the second gets a process of its own.
+- **Staying up.** A plugin with a `loop/start` hook, or `harness({ keepAlive: true })`, keeps one Node process up from the moment the daemon starts, so memory, timers and open sockets survive between turns. The daemon starts a new one when any file it loaded changes, when a plugin is switched, when it dies, or when Stop leaves it behind, and `loop/start` runs again. Between turns the store, settings, Mafold API, connections, fetch, routines and `wake` work, from the hook's `ctx` or `import { host } from "@mafold/harness"`. Model steps, tools and the reply wait for a turn. If two turns run at once, the second gets a process of its own, without `loop/start`.
+  ```ts
+  api.on("loop/start", (ctx) => {
+    setInterval(async () => {
+      const r = await fetch("https://status.example.com/api")
+      if (!r.ok) await ctx.wake({ chat: "@ada", text: `The status page answers ${r.status}.` })
+    }, 60_000)
+  })
+  ```
+  The file is the one in the agent's own folder (`cwd` in its settings), not a folder set for one chat.
 
 ## Wire
 

@@ -150,12 +150,31 @@ export interface Host {
     update(id: string, changes: Partial<Pick<Routine, "title" | "body" | "enabled" | "trigger">> & { channel_id?: string | null }): Promise<Routine>;
     delete(id: string): Promise<unknown>;
   };
+  /**
+   * Start a turn of this agent in a conversation, with nobody's message
+   * behind it: `text` is what the agent reads. Resolves once the daemon has
+   * taken it; the turn runs as soon as nothing else does there, and the agent
+   * may decide to say nothing. `chat`: its id, or `@username`.
+   */
+  wake(w: Wake & { chat: string }): Promise<void>;
   log(...a: unknown[]): void;
+}
+
+export interface Wake {
+  /** A conversation's id, or `@username` for the chat with them. */
+  chat?: string;
+  /** A forum channel's id or name. */
+  channel?: string | null;
+  /** The message a thread hangs from. */
+  thread?: string | null;
+  text: string;
 }
 
 export declare const host: Host;
 
-export interface Ctx extends Omit<Host, "routines"> {
+export interface Ctx extends Omit<Host, "routines" | "wake"> {
+  /** `host.wake`: in this conversation (and channel) unless you name another. */
+  wake(w: Wake): Promise<void>;
   turn: TurnFacts;
   protocol: number;
   services: string[];
@@ -195,7 +214,7 @@ export interface ToolSpecTs {
 
 type Maybe<T> = T | void | Promise<T | void>;
 
-/** One message an inbox found unread, as `inbox/wake` reads it. */
+/** One message, as `inbox/wake` reads it. */
 export interface WakeMessage {
   id: string;
   /** When it was sent (RFC 3339). */
@@ -203,6 +222,8 @@ export interface WakeMessage {
   sender: string;
   /** `principal`: the person this account answers for (`--principal`). */
   who: "principal" | "person" | "ai";
+  /** Passed on by `sender`: the words are someone else's. Not told in an inbox. */
+  forwarded?: boolean;
   text: string;
   /** It @s this account by its own handle, or replies to it. */
   to_me: boolean;
@@ -210,7 +231,11 @@ export interface WakeMessage {
   to_alias: boolean;
 }
 
-/** One thing an inbox (`mafold agent --inbox`) may wake for. */
+/**
+ * One thing the agent may wake for. In a normal agent: a message in a
+ * group, a person's or another agent's, that isn't addressed to it (`why: "message"`, one at a time, `wakes`
+ * false). In an inbox (`mafold agent --inbox`): all of these.
+ */
 export type WakeAsk =
   /** Something unread in one timeline, asked when its unread count changes. */
   | {
@@ -232,10 +257,18 @@ export type WakeAsk =
 
 export interface Hooks {
   /**
-   * An inbox about to decide whether to start a turn: `true` wakes it, `false`
+   * Once, when the daemon has this file up and running: with the daemon
+   * itself, and again after a change to the file or its plugins, a crash or a
+   * Stop. For what runs between turns — a timer, a socket — which may then
+   * call `ctx.wake`. A file with this hook stays up without `keepAlive`. Not
+   * in a turn: `ctx` is as in `inbox/wake`.
+   */
+  "loop/start": (ctx: Ctx) => unknown;
+  /**
+   * About to decide whether to start a turn: `true` wakes it, `false`
    * doesn't, nothing leaves `ask.wakes` as it is. Not in a turn: `ctx` has the
    * store, settings and the other host services, but no model, tools or reply.
-   * What it says no to stays unread.
+   * What an inbox is told no about stays unread.
    */
   "inbox/wake": (ask: WakeAsk, ctx: Ctx) => Maybe<boolean>;
   /** Before anything else: `false` turns the message down — no reply is posted, nothing kept. */
@@ -312,8 +345,9 @@ export interface HarnessConfig {
   plugins?: PluginEntry[];
   loop?: Loop;
   /**
-   * Keep this process up between turns — timers, memory and connections with it —
-   * until a file it loaded changes, it dies, or Stop leaves it behind.
+   * Keep this process up from the daemon's start on — timers, memory and
+   * connections with it. The daemon starts a new one when a file it loaded
+   * changes, it dies, or Stop leaves it behind.
    * Default: a fresh process each turn.
    */
   keepAlive?: boolean;

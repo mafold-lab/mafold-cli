@@ -59,6 +59,42 @@ pub struct MessageOrigin {
     pub open: bool,
 }
 
+/// Which turn a model key is asked for (`mintReplyKey`, `openModelKey`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFor<'a> {
+    /// The reply being written in this draft.
+    Draft(&'a str),
+    /// A team's deciding turn about this message.
+    Decide(&'a str),
+    /// A turn the agent's own plugins started in this chat.
+    Plugin(&'a str),
+}
+
+impl KeyFor<'_> {
+    pub fn id(&self) -> &str {
+        let (KeyFor::Draft(id) | KeyFor::Decide(id) | KeyFor::Plugin(id)) = self;
+        id
+    }
+
+    fn body(&self) -> Value {
+        match self {
+            KeyFor::Draft(draft) => json!({ "message_id": draft }),
+            KeyFor::Decide(about) => json!({ "message_id": about, "decide": true }),
+            KeyFor::Plugin(chat) => json!({ "plugin_in": chat }),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyFor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyFor::Draft(draft) => write!(f, "reply {draft}"),
+            KeyFor::Decide(about) => write!(f, "deciding about {about}"),
+            KeyFor::Plugin(chat) => write!(f, "a plugin's turn in {chat}"),
+        }
+    }
+}
+
 /// A wallet agent's key for ONE reply (`mintReplyKey`, PR 4b/4c 10-31): a
 /// router key scoped to the reply's draft, to `models` and to six hours, and
 /// dead once the reply is finalized. It reaches the harness through the turn's
@@ -393,14 +429,14 @@ impl Client {
         Ok(MessageOrigin { person: v["origin"].as_str().map(str::to_lowercase), open: v["open"].as_bool().unwrap_or(false) })
     }
 
-    /// The one-reply wallet key for `draft` ([`ReplyKey`]), asked with the bot
+    /// The one-turn wallet key for `turn` ([`ReplyKey`]), asked with the bot
     /// token. Retried on transport failures only: the server answers the same
     /// draft with the same live key, so a repeat is harmless, and a refusal
     /// (guest, no grant, cap, flag) is a verdict that comes back in the
     /// server's words ([`server_words`]).
-    pub async fn mint_reply_key(&self, draft: &str) -> Result<ReplyKey> {
+    pub async fn mint_reply_key(&self, turn: KeyFor<'_>) -> Result<ReplyKey> {
         let v = self
-            .post_idempotent("mintReplyKey", json!({ "message_id": draft }))
+            .post_idempotent("mintReplyKey", turn.body())
             .await
             .map_err(server_words)?;
         // Not serde's message: a wrong-typed field is quoted in it, and the
@@ -413,28 +449,12 @@ impl Client {
         Ok(key)
     }
 
-    /// A wallet key for a team's deciding turn about message `about`
-    /// (`fuel::decide_step`): no draft — the api gives the key an id of its
-    /// own. Refusals come back in the server's words, as [`Self::mint_reply_key`]'s.
-    pub async fn mint_decide_key(&self, about: &str) -> Result<ReplyKey> {
-        let v = self
-            .post_idempotent("mintReplyKey", json!({ "message_id": about, "decide": true }))
-            .await
-            .map_err(server_words)?;
-        let key: ReplyKey = serde_json::from_value(v)
-            .map_err(|_| anyhow::anyhow!("mintReplyKey answered in a shape this client can't read"))?;
-        if key.key.trim().is_empty() || key.base_url.trim().is_empty() {
-            anyhow::bail!("mintReplyKey answered without a key or a router base");
-        }
-        Ok(key)
-    }
-
-    /// The key `draft`'s reply runs on, for an agent signed in with its
+    /// The key `turn` runs on, for an agent signed in with its
     /// owner's own key ([`ModelKey`]). `Err` is in the server's words when it
     /// refused (flag / fuel / owner-only).
-    pub async fn open_model_key(&self, draft: &str) -> Result<ModelKey> {
+    pub async fn open_model_key(&self, turn: KeyFor<'_>) -> Result<ModelKey> {
         let v = self
-            .post_idempotent("openModelKey", json!({ "message_id": draft }))
+            .post_idempotent("openModelKey", turn.body())
             .await
             .map_err(server_words)?;
         // Not serde's message, for mint_reply_key's reason.

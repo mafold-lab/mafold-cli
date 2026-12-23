@@ -14,8 +14,9 @@
 // turn中间基本都是需要能做到的»): the agent's store, its settings, the server's
 // API (routines among it), its owner's connections — `fetch` with a
 // connection's credential added by the daemon, only to the hosts this file
-// names. A loop that says `keepAlive` stays up between turns and may use them
-// of its own accord, from a timer.
+// names. A loop that says `keepAlive`, or has a plugin with a `loop/start`
+// hook, is up as long as the daemon is and may use them of its own accord,
+// from a timer — and start a turn itself with `wake` (ops 12-23 «先补口子»).
 //
 // Wire: newline-delimited JSON-RPC 2.0 on stdin/stdout (mafold-harness
 // `bridge.rs`). stdout is the wire, so `console.log` goes to stderr.
@@ -39,7 +40,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 /** The wire's version this SDK speaks. */
 export const PROTOCOL = 1;
 /** This SDK's version: what a plugin's `peerDependencies["@mafold/harness"]` is checked against. */
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 /** Error code of a request cut short by Stop. */
 export const STOPPED = -32001;
 
@@ -52,6 +53,7 @@ let nextId = 1;
 let onTurn = null;
 let onStop = null;
 let onWake = null;
+let onLoopStart = null;
 
 function send(msg) {
   out(JSON.stringify({ jsonrpc: "2.0", ...msg }));
@@ -92,6 +94,7 @@ function receive(line) {
   if (msg.method === "turn.start") return onTurn?.(msg.id, msg.params);
   if (msg.method === "turn.stop") return onStop?.();
   if (msg.method === "wake.ask") return onWake?.(msg.id, msg.params ?? {});
+  if (msg.method === "loop.start") return onLoopStart?.(msg.id, msg.params ?? {});
   if (msg.method === "model.event") return listening.get(msg.params?.step)?.(msg.params);
   const waiting = pending.get(msg.id);
   if (!waiting) return;
@@ -239,6 +242,22 @@ export const host = {
     delete(id) {
       return request("mafold.call", { method: "deleteRoutine", params: { id } });
     },
+  },
+  /**
+   * Start a turn of this agent in a conversation, with nobody's message
+   * behind it: `text` is what the agent reads. Answers once the daemon has
+   * taken it; the turn runs when nothing else does there. The agent may
+   * decide there is nothing to say, and then no message is posted.
+   */
+  async wake({ chat, channel, thread, text } = {}) {
+    if (!chat) throw new Error("wake needs a chat (its id, or @username)");
+    if (!String(text ?? "").trim()) throw new Error("wake needs text: what the agent should know");
+    try {
+      await request("wake", { chat, channel: channel ?? undefined, thread: thread ?? undefined, text: String(text) });
+    } catch (e) {
+      if (e?.code === -32601) throw new Error("this mafold can't start a turn for a plugin; update it");
+      throw e;
+    }
   },
   log(...a) {
     notify("log", { text: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") });
@@ -405,6 +424,7 @@ async function buildCtx(params, stop) {
   const sections = [];
   const local = new Map();
   const hooks = {
+    "loop/start": [],
     "inbox/wake": [],
     "turn/admit": [],
     "session/compact": [],
@@ -472,6 +492,8 @@ async function buildCtx(params, stop) {
     mafold: host.mafold,
     connections: host.connections,
     fetch: host.fetch,
+    /** `host.wake`, here (and in this channel) unless you name another conversation. */
+    wake: (w = {}) => host.wake(w.chat ? w : { chat: turn.conv, channel: turn.channel, ...w }),
     routines: {
       ...host.routines,
       create: (r = {}) => host.routines.create({ conversation: turn.conv, channel: turn.channel, ...r }),
@@ -745,6 +767,26 @@ export function harness(config = {}) {
       await setUp(built, host.log);
       const hooks = built.ctx._hooks["inbox/wake"].length;
       send({ id, result: { hooks, wakes: hooks ? await wakes(built.ctx, params.asks ?? []) : [] } });
+    } catch (e) {
+      send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
+    }
+  };
+  // With the daemon, and again when it starts this file anew: once per
+  // process, never beside another copy. What `loop/start` hooks set going
+  // (timers, sockets) is what this process is then kept up for.
+  onLoopStart = async (id, params) => {
+    try {
+      const built = await buildCtx(params, new AbortController());
+      await setUp(built, host.log);
+      const hooks = built.ctx._hooks["loop/start"];
+      for (const h of hooks) {
+        try {
+          await h(built.ctx);
+        } catch (e) {
+          host.log(`loop/start: ${e?.message ?? e}`);
+        }
+      }
+      send({ id, result: { hooks: hooks.length } });
     } catch (e) {
       send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
     }

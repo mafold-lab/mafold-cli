@@ -496,7 +496,22 @@ where
     let mut out: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
     while let Some(line) = lines.next_line().await? {
-        let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+        let ev: Value = match serde_json::from_str(&line) {
+            Ok(ev) => ev,
+            // Never skipped in silence: a `done` nobody heard left the run
+            // «running» for good (12-23: half an emoji, from apps before
+            // `eventLine`). The app writes `ev` first. Anything else is noted
+            // in the log, and the run goes on: leaving would stop it.
+            Err(e) if run.is_empty() => bail!("the app's answer to the run can't be read ({e})"),
+            Err(e) if line.starts_with(r#"{"ev":"done""#) => bail!(
+                "the program ended, but its answer can't be read ({e}). It did run: look at what it changed before running it again. \
+                 Text cut in the middle of an emoji does this: call .toWellFormed() on it, or update the Mafold app on this computer"
+            ),
+            Err(e) => {
+                hear.log(&format!("[mafold: a line from the app couldn't be read, so it is missing here: {e}]"));
+                continue;
+            }
+        };
         let mine = |ev: &Value| !run.is_empty() && ev["run"].as_str() == Some(run.as_str());
         match ev["ev"].as_str() {
             Some("run") if ev["id"].as_str() == Some(RUN_ID) => {
@@ -706,5 +721,33 @@ mod tests {
         app.await.unwrap();
         assert!(format!("{err:#}").contains("try again when one ends"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Half an emoji, as apps before `eventLine` send it: a log line is noted
+    /// and the run goes on; the end is an error, never a wait without end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_that_cant_be_read_is_said() {
+        let (app, cli) = tokio::io::duplex(4096);
+        // Held open past `done`, as the app holds it: only the line ends this.
+        let (r, mut w) = tokio::io::split(app);
+        let lines = [
+            r#"{"ev":"hello","v":1,"app":"1"}"#,
+            r#"{"ev":"run","id":"cli","run":"r1"}"#,
+            r#"{"ev":"log","run":"r1","text":"cut \ud83d"}"#,
+            r#"{"ev":"log","run":"r1","text":"whole"}"#,
+            r#"{"ev":"done","run":"r1","ok":true,"value":"cut \ud83d"}"#,
+        ];
+        w.write_all(format!("{}\n", lines.join("\n")).as_bytes()).await.unwrap();
+        let key = DoorKey { v: 1, socket: String::new(), token: "c".repeat(64), app: String::new() };
+        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let mut said = Collected::default();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), talk(cli, &key, &ask, &mut said)).await.expect("it waited for good");
+        let err = format!("{:#}", ended.unwrap_err());
+        assert!(err.contains("the program ended, but its answer can't be read"), "{err}");
+        assert_eq!(said.log.len(), 2, "{:?}", said.log);
+        assert!(said.log[0].contains("couldn't be read"), "{:?}", said.log);
+        assert_eq!(said.log[1], "whole");
+        drop((r, w));
     }
 }

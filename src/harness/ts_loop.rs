@@ -14,6 +14,10 @@
 //!   turns (its timers and memory with it) until a file it loaded changes,
 //!   it dies, or it is left behind at Stop. Either way: save the file, and
 //!   the next message runs the new code. Nothing to restart or release.
+//! - **Up with the daemon** ([`keep_up`], ops 12-23 «先补口子»). A file that
+//!   says `keepAlive`, or whose plugins have a `loop/start` hook, is started
+//!   with the daemon and kept up: ONE process per agent runs that hook, so no
+//!   timer in it ever runs twice. Between turns it may start one ([`Waker`]).
 //! - **The SDK is this CLI's.** `import "@mafold/harness"` resolves to the copy
 //!   carried in this binary (`mafold-harness/ts/src`), written out once per
 //!   version — always the one that speaks this CLI's protocol.
@@ -134,6 +138,36 @@ pub struct TsHost {
     pub env: Vec<(String, String)>,
 }
 
+/// Where a plugin asks to wake the agent (`wake` in the SDK), and what it says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wake {
+    pub chat: String,
+    pub channel: Option<String>,
+    pub thread: Option<String>,
+    pub text: String,
+}
+
+/// Starts a turn nobody's message is behind: the agent's daemon has one, and
+/// the inbox loop another. `Ok` = taken; the turn runs when it can.
+#[async_trait::async_trait]
+pub trait Waker: Send + Sync {
+    async fn wake(&self, w: Wake) -> Result<(), String>;
+}
+
+static WAKER: OnceLock<Arc<dyn Waker>> = OnceLock::new();
+
+/// This process's way to start a turn (once: one process, one agent).
+pub fn set_waker(w: Arc<dyn Waker>) {
+    let _ = WAKER.set(w);
+}
+
+fn wake_of(p: &Value) -> Result<Wake, String> {
+    let of = |k: &str| p[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let chat = of("chat").ok_or("wake needs a chat (its id, or @username)")?;
+    let text = of("text").ok_or("wake needs text: what the agent should know")?;
+    Ok(Wake { chat, channel: of("channel"), thread: of("thread"), text })
+}
+
 const HOST_SERVICES: &[&str] = &[
     "store.get",
     "store.set",
@@ -150,7 +184,7 @@ const HOST_SERVICES: &[&str] = &[
 #[async_trait::async_trait]
 impl Host for TsHost {
     fn services(&self) -> Vec<String> {
-        HOST_SERVICES.iter().map(|s| s.to_string()).collect()
+        HOST_SERVICES.iter().copied().chain(WAKER.get().map(|_| "wake")).map(str::to_string).collect()
     }
 
     async fn call(&self, method: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -194,6 +228,11 @@ impl Host for TsHost {
             }
             "plugins.install" => self.install(&str_of("spec")).await,
             "plugins.report" => plugins_report(&self.agent, &p["plugins"]),
+            "wake" => match (WAKER.get(), wake_of(p)) {
+                (None, _) => return None,
+                (_, Err(e)) => Err(e),
+                (Some(w), Ok(ask)) => w.wake(ask).await.map(|_| json!({})),
+            },
             _ => return None,
         })
     }
@@ -392,6 +431,19 @@ fn plugins_added(agent: &str) -> Vec<String> {
     table.values().filter(|v| plugin_on(Some(v))).filter_map(|v| Some(v.get("npm")?.as_str()?.to_string())).collect()
 }
 
+/// Which plugins the settings switch off and which npm ones they add: what a
+/// kept process is made of besides its files. (Not the list itself, which the
+/// loop's own report rewrites.)
+fn switches(agent: &str) -> String {
+    let Ok((_, path)) = settings_file(agent, None) else { return String::new() };
+    let table = plugins_table(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default();
+    let mut off: Vec<&str> = table.iter().filter(|(_, v)| !plugin_on(Some(v))).map(|(k, _)| k.as_str()).collect();
+    off.sort_unstable();
+    let mut added = plugins_added(agent);
+    added.sort_unstable();
+    format!("off {} · added {}", off.join(" "), added.join(" "))
+}
+
 /// A value on one line, tables inline — the way the server writes a `[run]`
 /// value back (mafold-api `space_config::to_toml`).
 fn inline(v: &toml::Value) -> String {
@@ -525,8 +577,13 @@ struct LoopProc {
     turn: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     /// Who answers the loop between turns — the last turn's host.
     host: Arc<Mutex<Option<Arc<TsHost>>>>,
-    /// The loop said `keepAlive` (its `hello`).
+    /// Kept between turns: the loop said `keepAlive` (its `hello`), or one of
+    /// its plugins has a `loop/start` hook.
     keep: Arc<AtomicBool>,
+    /// Its `loop/start` hooks ran ([`keep_up`]): the host it has between
+    /// turns, and which plugins were switched then ([`switches`]). It is the
+    /// agent's one such process.
+    started: Mutex<Option<(Arc<TsHost>, String)>>,
     /// The files it loaded (its `hello`), and what they looked like then.
     sources: Arc<Mutex<Option<(Vec<PathBuf>, u64)>>>,
     alive: Arc<AtomicBool>,
@@ -552,6 +609,7 @@ impl LoopProc {
             turn: Arc::new(Mutex::new(None)),
             host: Arc::new(Mutex::new(None)),
             keep: Arc::new(AtomicBool::new(false)),
+            started: Mutex::new(None),
             sources: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
             tail: Arc::new(Mutex::new(Vec::new())),
@@ -630,9 +688,26 @@ impl LoopProc {
         }
     }
 
-    /// Still the same code it started with: alive, and no file it loaded changed.
+    /// `e` with what a loop that died said on its stderr: the reason, not
+    /// just "ended".
+    fn why(&self, e: String) -> String {
+        let tail = self.tail.lock().unwrap();
+        match tail.iter().rev().find(|l| l.contains("Error")) {
+            Some(why) if e.contains("ended before") => format!("{e}: {}", why.trim()),
+            _ => e,
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.lock().unwrap().is_some()
+    }
+
+    /// Still the same code it started with: alive, and no file it loaded
+    /// changed — nor, once its `loop/start` ran, which plugins are on (a turn
+    /// sets its plugins up anew; a timer already running does not hear).
     fn fresh(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+            && self.started.lock().unwrap().as_ref().is_none_or(|(host, with)| switches(&host.agent) == *with)
             && self.sources.lock().unwrap().as_ref().is_some_and(|(files, at)| stamp(files) == *at)
     }
 }
@@ -670,6 +745,13 @@ async fn between_turns(m: Value, host: Option<Arc<TsHost>>, reply: mpsc::Unbound
     let _ = reply.send(msg.to_string());
 }
 
+/// The agent and its file, as the loops below are kept by. A turn has the
+/// agent's name off its surface (`ada_bot`), the daemon its handle (`ada:bot`):
+/// one agent, one process.
+fn key_of(agent: &str, entry: &Path) -> String {
+    format!("{}\n{}", file_name(agent), entry.display())
+}
+
 /// Loops kept alive between turns, by agent and file.
 fn kept() -> &'static Mutex<HashMap<String, Arc<LoopProc>>> {
     static KEPT: OnceLock<Mutex<HashMap<String, Arc<LoopProc>>>> = OnceLock::new();
@@ -695,7 +777,7 @@ fn wakeless() -> &'static Mutex<HashMap<String, Loaded>> {
 /// wakeup»). One answer per ask, in order; `None` = no plugin has the hook, so
 /// the caller's own rule stands. `Err` = they couldn't be asked: the same.
 pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> Result<Option<Vec<bool>>, String> {
-    let key = format!("{}\n{}", host.agent, entry.display());
+    let key = key_of(&host.agent, entry);
     if wakeless().lock().unwrap().get(&key).is_some_and(|(files, at)| stamp(files) == *at) {
         return Ok(None);
     }
@@ -703,6 +785,32 @@ pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> 
     let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
     let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
     let host = Arc::new(host);
+    let answer = between(&p, &host, workdir, "wake.ask", json!({ "asks": asks }), WAKE_WITHIN).await;
+    let hookless = matches!(&answer, Ok(a) if a["hooks"] == json!(0));
+    if hookless {
+        if let Some((mut files, _)) = p.sources.lock().unwrap().clone() {
+            // The settings add plugins too, and one of those may have the hook.
+            files.extend(settings_file(&host.agent, None).ok().map(|(_, path)| path));
+            let at = stamp(&files);
+            wakeless().lock().unwrap().insert(key.clone(), (files, at));
+        }
+    }
+    let answer = answer.map_err(|e| p.why(e));
+    leave_loop(key, p, answer.is_ok()).await;
+    let answer = answer?;
+    if hookless {
+        return Ok(None);
+    }
+    let said: Vec<bool> = answer["wakes"].as_array().into_iter().flatten().map(|w| *w == json!(true)).collect();
+    if said.len() != asks.len() {
+        return Err(format!("the plugins answered {} of {} questions", said.len(), asks.len()));
+    }
+    Ok(Some(said))
+}
+
+/// One question to a loop with no turn (`wake.ask`, `loop.start`), and its
+/// answer. Its plugins are set up for it, and what they ask the host is served.
+async fn between(p: &LoopProc, host: &Arc<TsHost>, workdir: &str, method: &str, params: Value, within: std::time::Duration) -> Result<Value, String> {
     *p.host.lock().unwrap() = Some(host.clone());
     let (to_us, mut incoming) = mpsc::unbounded_channel();
     *p.turn.lock().unwrap() = Some(to_us);
@@ -710,19 +818,18 @@ pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> 
     let answer = match to_loop {
         None => Err("the TypeScript loop is closed".to_string()),
         Some(out) => {
-            let open = json!({
-                "jsonrpc": "2.0", "id": 0, "method": "wake.ask",
-                "params": {
-                    "protocol": bridge::PROTOCOL,
-                    "services": host.services(),
-                    "turn": {
-                        "prompt": "", "messages": [], "tools": [], "bot": host.agent, "agent": host.agent, "workdir": workdir,
-                        "plugins_dir": plugins_dir(&host.agent), "plugins_added": plugins_added(&host.agent),
-                    },
-                    "asks": asks,
+            let mut open = json!({
+                "protocol": bridge::PROTOCOL,
+                "services": host.services(),
+                "turn": {
+                    "prompt": "", "messages": [], "tools": [], "bot": host.agent, "agent": host.agent, "workdir": workdir,
+                    "plugins_dir": plugins_dir(&host.agent), "plugins_added": plugins_added(&host.agent),
                 },
             });
-            let _ = out.send(open.to_string());
+            for (k, v) in params.as_object().into_iter().flatten() {
+                open[k] = v.clone();
+            }
+            let _ = out.send(json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": open }).to_string());
             let answered = async {
                 while let Some(line) = incoming.recv().await {
                     let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
@@ -736,38 +843,193 @@ pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> 
                 }
                 Err("the TypeScript loop's process ended before it answered".to_string())
             };
-            tokio::time::timeout(WAKE_WITHIN, answered)
+            tokio::time::timeout(within, answered)
                 .await
-                .unwrap_or_else(|_| Err(format!("the plugins didn't answer within {}s", WAKE_WITHIN.as_secs())))
+                .unwrap_or_else(|_| Err(format!("the plugins didn't answer within {}s", within.as_secs())))
         }
     };
     p.turn.lock().unwrap().take();
-    let hookless = matches!(&answer, Ok(a) if a["hooks"] == json!(0));
-    if hookless {
-        if let Some((mut files, _)) = p.sources.lock().unwrap().clone() {
-            // The settings add plugins too, and one of those may have the hook.
-            files.extend(settings_file(&host.agent, None).ok().map(|(_, path)| path));
-            let at = stamp(&files);
-            wakeless().lock().unwrap().insert(key.clone(), (files, at));
+    answer
+}
+
+// ── up with the daemon ──────────────────────────────────────────────────────
+
+/// The process whose `loop/start` ran, by agent and file — wherever it is:
+/// kept, or serving a turn. While it lives there is no second.
+fn residents() -> &'static Mutex<HashMap<String, std::sync::Weak<LoopProc>>> {
+    static RESIDENTS: OnceLock<Mutex<HashMap<String, std::sync::Weak<LoopProc>>>> = OnceLock::new();
+    RESIDENTS.get_or_init(Default::default)
+}
+
+/// How often the daemon looks whether the agent's loop should be up and is.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest `loop/start` may take: a first run may fetch npm plugins.
+const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(240);
+/// A process that ends sooner than this after its start didn't work.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How `loop.start` went.
+enum Started {
+    /// Up, and kept.
+    Up,
+    /// Nothing in it runs between turns: ended, until its files or its
+    /// plugins' switches change.
+    Idle(Vec<PathBuf>, u64, String),
+}
+
+/// What [`keep_up`] remembers of one file between looks.
+#[derive(Default)]
+struct Upkeep {
+    /// The code (files, switches) that wants no process of its own.
+    idle: Option<(Vec<PathBuf>, u64, String)>,
+    /// It was started and, as far as was known, is up.
+    up: bool,
+    /// Starts in a row that didn't last, when the last one was, and what the
+    /// file was then: changed since, it is tried again at once.
+    failed: u32,
+    since: Option<std::time::Instant>,
+    tried: u64,
+}
+
+impl Upkeep {
+    /// How long to leave a loop that keeps ending: 10 s, doubling to 10 min.
+    fn wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs((5u64 << self.failed.min(7)).min(600))
+    }
+
+    /// One look: start the loop if it should be up and isn't.
+    async fn look(&mut self, entry: &Path, workdir: &str, host: TsHost) {
+        let key = key_of(&host.agent, entry);
+        let running = residents().lock().unwrap().get(&key).and_then(std::sync::Weak::upgrade);
+        if let Some(p) = running {
+            if p.fresh() {
+                if self.since.is_some_and(|t| t.elapsed() > SETTLED) {
+                    self.failed = 0;
+                }
+                return;
+            }
+            let held = {
+                let mut kept = kept().lock().unwrap();
+                if kept.get(&key).is_some_and(|k| Arc::ptr_eq(k, &p)) {
+                    kept.remove(&key).is_some()
+                } else {
+                    false
+                }
+            };
+            // Serving a turn, on the code it had: replaced once that is over.
+            if !held && p.alive.load(Ordering::Relaxed) {
+                return;
+            }
+            p.end().await;
+        }
+        let now = stamp(std::slice::from_ref(&entry.to_path_buf()));
+        if now != self.tried {
+            self.failed = 0;
+        } else if std::mem::take(&mut self.up) && self.since.is_some_and(|t| t.elapsed() < SETTLED) {
+            self.failed += 1;
+        }
+        self.up = false;
+        if self.idle.as_ref().is_some_and(|(files, at, with)| stamp(files) == *at && switches(&host.agent) == *with) {
+            return;
+        }
+        if self.failed > 0 && self.since.is_some_and(|t| t.elapsed() < self.wait()) {
+            return;
+        }
+        self.since = Some(std::time::Instant::now());
+        self.tried = now;
+        self.idle = None;
+        match start(&key, entry, workdir, host).await {
+            Ok(Started::Up) => {
+                self.up = true;
+                println!("▸ {} is up with the daemon", entry.display());
+            }
+            Ok(Started::Idle(files, at, with)) => self.idle = Some((files, at, with)),
+            Err(e) => {
+                self.failed += 1;
+                eprintln!(
+                    "{} couldn't be started with the daemon ({e}) — again in {}s, or when the file changes",
+                    entry.display(),
+                    self.wait().as_secs()
+                );
+            }
         }
     }
-    let lines = p.tail.clone();
-    leave_loop(key, p, answer.is_ok()).await;
-    let answer = answer.map_err(|e| {
-        let tail = lines.lock().unwrap();
-        match tail.iter().rev().find(|l| l.contains("Error")) {
-            Some(why) if e.contains("ended before") => format!("{e}: {}", why.trim()),
-            _ => e,
+}
+
+/// Run the loop's `loop/start` hooks in a process kept from then on.
+async fn start(key: &str, entry: &Path, workdir: &str, host: TsHost) -> Result<Started, String> {
+    let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
+    let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
+    let p = take_loop(key, &node, &sdk, entry, workdir, &host.env).await?;
+    let host = Arc::new(host);
+    let hooks = match between(&p, &host, workdir, "loop.start", json!({}), START_WITHIN).await {
+        Ok(a) => a["hooks"].as_u64().unwrap_or(0),
+        Err(e) => {
+            let e = p.why(e);
+            p.end().await;
+            return Err(e);
         }
-    })?;
-    if hookless {
-        return Ok(None);
+    };
+    let with = switches(&host.agent);
+    if hooks > 0 {
+        p.keep.store(true, Ordering::Relaxed);
     }
-    let said: Vec<bool> = answer["wakes"].as_array().into_iter().flatten().map(|w| *w == json!(true)).collect();
-    if said.len() != asks.len() {
-        return Err(format!("the plugins answered {} of {} questions", said.len(), asks.len()));
+    if !p.keep.load(Ordering::Relaxed) {
+        let (files, at) = p.sources.lock().unwrap().clone().unwrap_or_default();
+        p.end().await;
+        return Ok(Started::Idle(files, at, with));
     }
-    Ok(Some(said))
+    *p.started.lock().unwrap() = Some((host, with));
+    residents().lock().unwrap().insert(key.to_string(), Arc::downgrade(&p));
+    leave_loop(key.to_string(), p, true).await;
+    Ok(Started::Up)
+}
+
+/// End what is up for `agent` (its flag went off, its file is gone, its folder
+/// moved to another), except the one at `but`. One serving a turn goes with it.
+async fn stand_down(agent: &str, but: Option<&str>) {
+    let own = format!("{}\n", file_name(agent));
+    let gone: Vec<Arc<LoopProc>> = {
+        let mut kept = kept().lock().unwrap();
+        let keys: Vec<String> = kept
+            .iter()
+            .filter(|(k, p)| k.starts_with(&own) && Some(k.as_str()) != but && p.is_started())
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.iter().filter_map(|k| kept.remove(k)).collect()
+    };
+    for p in gone {
+        p.end().await;
+    }
+}
+
+/// Keep the agent's loop up for as long as the daemon is, where its file asks
+/// for it: `keepAlive`, or a plugin with a `loop/start` hook. `workdir` is the
+/// agent's own folder, asked each time (its owner may move it); a folder set
+/// for one chat only runs that chat's turns.
+pub async fn keep_up<F, Fut>(client: crate::client::Client, agent: String, env: Vec<(String, String)>, workdir: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    let mut upkeep: Option<(PathBuf, Upkeep)> = None;
+    let mut tick = tokio::time::interval(LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let dir = workdir().await;
+        let Some(entry) = crate::flags::enabled(FLAG).then(|| entry(&dir)).flatten() else {
+            stand_down(&agent, None).await;
+            upkeep = None;
+            continue;
+        };
+        if upkeep.as_ref().is_none_or(|(of, _)| *of != entry) {
+            stand_down(&agent, Some(&key_of(&agent, &entry))).await;
+            upkeep = Some((entry.clone(), Upkeep::default()));
+        }
+        let Some((_, up)) = upkeep.as_mut() else { continue };
+        up.look(&entry, &dir, TsHost { agent: agent.clone(), client: Some(client.clone()), env: env.clone() }).await;
+    }
 }
 
 /// The kept loop for this agent and file, while it still runs the code on
@@ -789,12 +1051,23 @@ async fn take_loop(key: &str, node: &Path, sdk: &Path, entry: &Path, workdir: &s
 /// Done with a loop's process: kept for the next when it says `keepAlive` and
 /// is in a state to serve (`sound`), else ended.
 async fn leave_loop(key: String, p: Arc<LoopProc>, sound: bool) {
-    if sound && p.keep.load(Ordering::Relaxed) && p.alive.load(Ordering::Relaxed) {
-        if let Some(other) = kept().lock().unwrap().insert(key, p) {
-            tokio::spawn(async move { other.end().await });
+    if !(sound && p.keep.load(Ordering::Relaxed) && p.alive.load(Ordering::Relaxed)) {
+        return p.end().await;
+    }
+    // Between turns it is served as it was started, not as its last turn was.
+    if let Some((host, _)) = p.started.lock().unwrap().as_ref() {
+        *p.host.lock().unwrap() = Some(host.clone());
+    }
+    // One is kept: the one with the timers (`loop/start`), when there is one.
+    let extra = {
+        let mut kept = kept().lock().unwrap();
+        match kept.get(&key) {
+            Some(there) if there.is_started() && there.fresh() && !p.is_started() => Some(p),
+            _ => kept.insert(key, p),
         }
-    } else {
-        p.end().await;
+    };
+    if let Some(p) = extra {
+        tokio::spawn(async move { p.end().await });
     }
 }
 
@@ -809,7 +1082,7 @@ pub async fn drive(
 ) -> Result<bridge::Ended, String> {
     let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
     let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
-    let key = format!("{}\n{}", host.agent, entry.display());
+    let key = key_of(&host.agent, entry);
     let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
     facts["plugins_dir"] = json!(plugins_dir(&host.agent));
     facts["plugins_added"] = json!(plugins_added(&host.agent));
@@ -826,14 +1099,7 @@ pub async fn drive(
     let abandoned = matches!(&ended, Ok(e) if e.abandoned);
     // A loop that was left behind at Stop must not go on.
     leave_loop(key, p.clone(), !abandoned).await;
-    let tail = p.tail.lock().unwrap().clone();
-    ended.map_err(|e| {
-        // A loop that died says why on its stderr: the reason, not just "ended".
-        match tail.iter().rev().find(|l| l.contains("Error")) {
-            Some(why) if e.contains("ended before") => format!("{e}: {}", why.trim()),
-            _ => e,
-        }
-    })
+    ended.map_err(|e| p.why(e))
 }
 
 #[cfg(test)]
@@ -885,6 +1151,123 @@ mod tests {
         assert!(ask().await.unwrap_err().contains("ended before it answered"));
         let _ = std::fs::remove_file(store_path(&agent));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `ctx.wake` said, in the one place a process has for it.
+    struct Heard(Mutex<Vec<Wake>>);
+    #[async_trait::async_trait]
+    impl Waker for Heard {
+        async fn wake(&self, w: Wake) -> Result<(), String> {
+            if w.chat == "refused" {
+                return Err("not that chat".into());
+            }
+            self.0.lock().unwrap().push(w);
+            Ok(())
+        }
+    }
+
+    /// Up with the daemon: started once and kept, its timers reach the waker,
+    /// started again when its file changes or it dies, and left alone when
+    /// nothing in it runs between turns.
+    #[tokio::test]
+    async fn a_loop_that_asks_to_is_up_without_a_turn() {
+        if super::super::resolve("node").is_none() {
+            eprintln!("no node here — skipped");
+            return;
+        }
+        let heard = Arc::new(Heard(Mutex::new(Vec::new())));
+        set_waker(heard.clone());
+        let dir = std::env::temp_dir().join(format!("mafold-up-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mafold.harness.mjs");
+        let agent = format!("up-{}", uuid::Uuid::new_v4().simple());
+        let folder = dir.to_string_lossy().into_owned();
+        let host = || TsHost { agent: agent.clone(), client: None, env: vec![] };
+        let write = |hook: &str| {
+            let src = format!(
+                "import {{ appendFileSync }} from \"node:fs\"\nimport {{ harness }} from \"@mafold/harness\"\nappendFileSync(\"starts\", \"x\")\nexport default harness({{ plugins: [{{ id: \"p\", setup(api) {{ {hook} }} }}] }})\n"
+            );
+            std::fs::write(&file, src).unwrap();
+        };
+        let starts = || std::fs::read_to_string(dir.join("starts")).unwrap_or_default().len();
+        let key = key_of(&agent, &file);
+        let up = || residents().lock().unwrap().get(&key).and_then(std::sync::Weak::upgrade);
+        let said = |text: &str| {
+            let (heard, chat, text) = (heard.clone(), agent.clone(), text.to_string());
+            async move {
+                for _ in 0..200 {
+                    if heard.0.lock().unwrap().iter().any(|w| w.chat == chat && w.text == text) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                false
+            }
+        };
+        let mut upkeep = Upkeep::default();
+
+        // Nothing to keep up: looked at once, not at every look.
+        write("");
+        upkeep.look(&file, &folder, host()).await;
+        upkeep.look(&file, &folder, host()).await;
+        assert!(up().is_none());
+        assert_eq!(starts(), 1, "a file with nothing to keep up was started again");
+
+        let tick = |text: &str| {
+            format!("api.on(\"loop/start\", (ctx) => {{ setTimeout(() => ctx.wake({{ chat: \"{agent}\", text: \"{text}\" }}), 20) }})")
+        };
+        write(&tick("one"));
+        upkeep.look(&file, &folder, host()).await;
+        assert!(said("one").await, "the plugin's own turn never came");
+        upkeep.look(&file, &folder, host()).await;
+        assert_eq!(starts(), 2, "it was up, and started again");
+
+        // A turn takes it and puts it back; one beside that turn doesn't
+        // take its place, and no second is started meanwhile.
+        let node = super::super::resolve("node").unwrap();
+        let sdk = sdk_dir().unwrap();
+        let first = take_loop(&key, &node, &sdk, &file, &folder, &[]).await.unwrap();
+        assert!(first.is_started());
+        upkeep.look(&file, &folder, host()).await;
+        assert_eq!(starts(), 2);
+        leave_loop(key.clone(), first.clone(), true).await;
+        assert!(Arc::ptr_eq(&up().unwrap(), &first));
+
+        // Changed on disk: the old one ends, the new one is up.
+        write(&tick("two!"));
+        upkeep.look(&file, &folder, host()).await;
+        assert!(said("two!").await);
+        assert!(!first.alive.load(Ordering::Relaxed), "the old one is still running");
+        drop(first);
+
+        // Died on its own soon after its start: not at once again, but a
+        // changed file is.
+        up().unwrap().end().await;
+        let before = starts();
+        upkeep.look(&file, &folder, host()).await;
+        assert_eq!(starts(), before, "a loop that keeps dying was started again at once");
+        write(&tick("three!!"));
+        upkeep.look(&file, &folder, host()).await;
+        assert!(said("three!!").await);
+
+        stand_down(&agent, None).await;
+        assert!(up().is_none_or(|p| !p.fresh()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_and_the_daemon_mean_the_same_process() {
+        let f = Path::new("/w/mafold.harness.ts");
+        assert_eq!(key_of("ada:bot", f), key_of("ada_bot", f));
+        assert_ne!(key_of("ada:bot", f), key_of("ada:other", f));
+    }
+
+    #[test]
+    fn a_wake_says_where_and_what() {
+        let w = wake_of(&json!({ "chat": " c1 ", "channel": "", "text": "tick" })).unwrap();
+        assert_eq!(w, Wake { chat: "c1".into(), channel: None, thread: None, text: "tick".into() });
+        assert!(wake_of(&json!({ "text": "x" })).unwrap_err().contains("chat"));
+        assert!(wake_of(&json!({ "chat": "c1", "text": " " })).unwrap_err().contains("text"));
     }
 
     #[test]

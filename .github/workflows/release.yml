@@ -28,6 +28,13 @@
 # GitHub excludes prereleases from /releases/latest, what a machine reads when
 # it can't reach that server; the last job in this file asserts it on every run.
 #
+# THE MAC BINARIES MAY COME FROM ELSEWHERE (ops 12-23: GitHub had no arm64 Mac
+# for 29 of 69 jobs in two days). When the train's tag also says `release-train:
+# mac elsewhere`, build-mac is skipped here and the monorepo's cli-mac-build.yml
+# attaches the four mac files to the draft from ops-mac. If that Mac is asleep,
+# busy or fails, the monorepo pushes `mac/v<X.Y.Z>` (the same commit), and THIS
+# workflow builds only them after all. Both run scripts/release-mac.sh.
+#
 # Secrets — set on THIS repo (Settings → Secrets → Actions). Fork PRs can never
 # read them, and this workflow has no pull_request trigger by design:
 #   MACOS_CERT_P12_BASE64 + MACOS_CERT_PASSWORD        REQUIRED — see build-mac
@@ -36,7 +43,9 @@ name: release
 
 on:
   push:
-    tags: ["v*"]
+    # `mac/v*` = only the mac files, for a draft that waits for them (above).
+    # `v*` does not match it (a pattern's `*` stops at `/`).
+    tags: ["v*", "mac/v*"]
   # Rescue path: re-build/re-upload assets for a tag that already exists.
   workflow_dispatch:
     inputs:
@@ -54,8 +63,39 @@ jobs:
   # One creator → no matrix race. (A matrix that each create-if-missing once
   # silently dropped an asset: v0.9.8 shipped without its linux binary.)
   draft:
+    if: ${{ !startsWith(github.ref_name, 'mac/') }}
     runs-on: ubuntu-latest
+    outputs:
+      held: ${{ steps.hold.outputs.held }}
+      mac: ${{ steps.hold.outputs.mac }}
     steps:
+      # The monorepo's release train mirrors its tag ANNOTATED with
+      # `release-train: hold`: build everything, leave the release a complete
+      # DRAFT, and let the train flip it once the api it depends on is live.
+      # A plain (lightweight) tag — every hand release — publishes by itself,
+      # and builds its mac files here: only a held draft can wait for others.
+      - name: Held by the release train?
+        id: hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          held=false; mac=here
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [ "${ref%% *}" = tag ]; then
+            says=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${ref#* }" --jq .message)
+            if grep -qx 'release-train: hold' <<<"$says"; then
+              held=true
+              if grep -qx 'release-train: mac elsewhere' <<<"$says"; then mac=elsewhere; fi
+            fi
+          fi
+          case "$TAG" in *-dry.*) held=true ;; esac
+          # The rescue path rebuilds everything, here.
+          [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || mac=here
+          echo "held=$held" >> "$GITHUB_OUTPUT"
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "$TAG: held=$held, mac files built $mac"
+
       - name: Ensure the release exists (draft)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,23 +136,14 @@ jobs:
             "mafold-x86_64-unknown-linux-gnu.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
-  # ONE macOS runner builds BOTH apple targets (arm64 native + x86_64 cross —
-  # first-class on macOS toolchains).
-  #
-  # Code signing (Developer ID) + notarization: an ADHOC-signed binary is keyed
-  # in macOS TCC by its cdhash, so every auto-update (new bytes) INVALIDATES a
-  # Full-Disk-Access grant and re-prompts the user. Signing with a stable
-  # Developer ID identity + a FIXED identifier gives TCC a durable "designated
-  # requirement" — the FDA grant then survives every update. Notarization keeps
-  # Gatekeeper happy on downloaded binaries.
+  # ONE macOS runner builds BOTH apple targets and signs them; the how and why
+  # are in scripts/release-mac.sh. An Intel Mac: the arm64 ones run out (12-22:
+  # "not acquired … capacity constraints"), these have not. vars.MAC_RUNNER
+  # moves it.
   build-mac:
     needs: draft
-    runs-on: macos-latest
-    env:
-      # STABLE across ALL releases — TCC keys the FDA grant on (identifier +
-      # Team ID). NEVER change these or every user's grant breaks.
-      MAC_IDENTIFIER: com.mafold.cli
-      MAC_TEAM_ID: UGZPUZZYDD
+    if: ${{ !cancelled() && (startsWith(github.ref_name, 'mac/') || (needs.draft.result == 'success' && needs.draft.outputs.mac == 'here')) }}
+    runs-on: ${{ vars.MAC_RUNNER || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -123,65 +154,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-mac
-      - name: Build both apple targets
-        run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --target "$target"
-            cp "target/$target/release/mafold" "mafold-$target"
-          done
-      - name: Sign (Developer ID) + notarize
+      - name: Build both apple targets, sign them
         env:
           CERT_P12:      ${{ secrets.MACOS_CERT_P12_BASE64 }}
           CERT_PW:       ${{ secrets.MACOS_CERT_PASSWORD }}
           NOTARY_P8:     ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          # HARD FAIL, not a warning: shipping an adhoc binary silently breaks
-          # the Full-Disk-Access grant of every existing user. A release that
-          # can't sign must not happen at all.
-          if [ -z "${CERT_P12:-}" ]; then
-            echo "::error::MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD are not set on this repo. Signing is mandatory — an adhoc binary invalidates every user's Full Disk Access grant. Add the Developer ID secrets and re-run."
-            exit 1
-          fi
-          # Import the Developer ID cert into a throwaway keychain.
-          KC="$RUNNER_TEMP/mafold.keychain-db"; KCPW="$(uuidgen)"
-          security create-keychain -p "$KCPW" "$KC"
-          security set-keychain-settings -lut 21600 "$KC"
-          security unlock-keychain -p "$KCPW" "$KC"
-          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PW" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
-          security list-keychains -d user -s "$KC" $(security list-keychains -d user | sed s/\"//g)
-          IDENTITY="$(security find-identity -v -p codesigning "$KC" | grep 'Developer ID Application' | head -1 | grep -oE '[0-9A-F]{40}')"
-          echo "signing identity: $IDENTITY"
-          NOTARIZE=0
-          if [ -n "${NOTARY_P8:-}" ]; then echo "$NOTARY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"; NOTARIZE=1; fi
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            f="mafold-$target"
-            codesign --force --timestamp --options runtime \
-              --identifier "$MAC_IDENTIFIER" --sign "$IDENTITY" "$f"
-            codesign --verify --strict --verbose=2 "$f"
-            if [ "$NOTARIZE" = "1" ]; then
-              ditto -c -k --keepParent "$f" "$f.zip"   # notarytool needs an archive, not a bare Mach-O
-              xcrun notarytool submit "$f.zip" \
-                --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
-              rm -f "$f.zip"   # can't staple a bare executable — Gatekeeper checks the ticket online
-            else
-              echo "::warning::notary secrets unset — signed but NOT notarized (Gatekeeper may warn on download; TCC/FDA still works from the Developer ID signature)."
-            fi
-          done
-      - name: Checksums (post-signing bytes)
-        run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            shasum -a 256 "mafold-$target" | awk '{print $1}' > "mafold-$target.sha256"
-          done
+        run: T="${TAG#mac/}"; scripts/release-mac.sh "${T#v}"
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$TAG" \
+          gh release upload "${TAG#mac/}" \
             mafold-aarch64-apple-darwin mafold-aarch64-apple-darwin.sha256 \
             mafold-x86_64-apple-darwin mafold-x86_64-apple-darwin.sha256 \
             --repo "$GITHUB_REPOSITORY" --clobber
@@ -234,46 +219,35 @@ jobs:
   # published` webhook (→ api /githubWebhook → events.cliUpdate → daemons
   # auto-update) fires when the binaries actually exist.
   publish:
-    needs: [build-linux, build-mac, build-win]
+    needs: [draft, build-linux, build-mac, build-win]
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-win.result == 'success' && (needs.build-mac.result == 'success' || needs.draft.outputs.mac == 'elsewhere') }}
     runs-on: ubuntu-latest
     steps:
+      # The mac files coming from elsewhere are the train's to wait for
+      # (wait-public-draft.sh counts all eight before it publishes).
       - name: All eight assets present?
         env:
           GH_TOKEN: ${{ github.token }}
+          MAC: ${{ needs.draft.outputs.mac }}
         run: |
           set -euo pipefail
+          targets="x86_64-unknown-linux-gnu x86_64-pc-windows-msvc"
+          [ "$MAC" = elsewhere ] || targets="$targets aarch64-apple-darwin x86_64-apple-darwin"
           HAVE="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
-          for t in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
+          for t in $targets; do
             for f in "mafold-$t" "mafold-$t.sha256"; do
               echo "$HAVE" | grep -qx "$f" || { echo "::error::missing asset $f — not publishing"; exit 1; }
             done
           done
 
-      # The monorepo's release train mirrors its tag ANNOTATED with
-      # `release-train: hold`: build everything, leave the release a complete
-      # DRAFT, and let the train flip it once the api it depends on is live.
-      # A plain (lightweight) tag — every hand release — publishes here as before.
-      - name: Held by the release train?
-        id: hold
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Held by the release train
+        if: needs.draft.outputs.held == 'true'
         run: |
-          set -euo pipefail
-          held=false
-          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
-          if [ "${ref%% *}" = tag ] \
-             && gh api "repos/$GITHUB_REPOSITORY/git/tags/${ref#* }" --jq .message | grep -qx 'release-train: hold'; then
-            held=true
-          fi
-          case "$TAG" in *-dry.*) held=true ;; esac
-          echo "held=$held" >> "$GITHUB_OUTPUT"
-          if [ "$held" = true ]; then
-            echo "::notice::$TAG is held by the release train — left as a complete draft; the train publishes it"
-            echo "### $TAG held as a complete draft — the monorepo's release train publishes it" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "::notice::$TAG is held by the release train — left as a draft; the train publishes it"
+          echo "### $TAG held as a draft — the monorepo's release train publishes it" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish
-        if: steps.hold.outputs.held != 'true'
+        if: needs.draft.outputs.held != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

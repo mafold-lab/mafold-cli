@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use mafold_transcript::{failure, AgentEvent, RunStats};
 
-use crate::client::{Client, ReplyCost, ReplyKey};
+use crate::client::{Client, KeyFor, ReplyCost, ReplyKey};
 
 /// `getBot`'s `fuel` for an agent the owner's wallet pays for.
 pub const WALLET: &str = "wallet";
@@ -215,17 +215,17 @@ pub fn is_key(fuel: Option<&str>) -> bool {
     fuel.is_some_and(|f| f.trim().eq_ignore_ascii_case(KEY))
 }
 
-/// The turn's key step, for an agent on its owner's own key, once `draft`
-/// exists: the key, its format and Base URL join `env`, and the guard that
+/// The turn's key step, for an agent on its owner's own key, once what it is
+/// `turn` for exists: the key, its format and Base URL join `env`, and the guard that
 /// masks the key comes back for the turn to hold. `Err` is the turn's error,
 /// in the server's words when it refused (flag / fuel / owner-only).
 pub async fn key_step(
     client: &Client,
     owner: Option<&str>,
-    draft: &str,
+    turn: KeyFor<'_>,
     env: &mut Vec<(String, String)>,
 ) -> Result<crate::conceal::LiveSecret, String> {
-    let opened = client.open_model_key(draft).await.map_err(|e| format!("{e:#}"))?;
+    let opened = client.open_model_key(turn).await.map_err(|e| format!("{e:#}"))?;
     let key = match (opened.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()), opened.connection.as_deref()) {
         (Some(k), _) => k.to_string(),
         (None, Some(name)) => {
@@ -239,7 +239,7 @@ pub async fn key_step(
         (None, None) => return Err("openModelKey answered without a key".into()),
     };
     let masked = crate::conceal::hide_while_live(&key);
-    println!("🔑 own key: reply {draft} has its {} key", opened.format);
+    println!("🔑 own key: {turn} has its {} key", opened.format);
     env.push((OWN_KEY_FORMAT_ENV.to_string(), opened.format));
     env.push((OWN_KEY_BASE_ENV.to_string(), opened.base_url.trim_end_matches('/').to_string()));
     env.push((OWN_KEY_ENV.to_string(), key));
@@ -294,8 +294,10 @@ impl Pays {
 /// not another owner's agent carrying the owner's words, and not a turn nobody's
 /// message started (an introduction, a background-task update, words queued
 /// behind a running reply whose message wasn't recorded — [`Queued`]) — the
-/// api hands over a key only for a draft whose trigger the owner started. `Err`
-/// is the refusal, worded for the error card.
+/// api hands over a key only for a draft whose trigger the owner started, or
+/// for a turn the agent's own plugins started: that is the owner's code asking
+/// (ops 12-23 «plugin搞这么多限制干什么 都去掉»), and counts as `triggered`.
+/// `Err` is the refusal, worded for the error card.
 pub fn gate(pays: Pays, owner: Option<&str>, sender: &str, relayed_for: Option<&str>, triggered: bool) -> Result<(), String> {
     let norm = crate::agent::norm_user;
     let what = pays.what();
@@ -351,7 +353,7 @@ pub struct Fuel {
 /// A reply picked up after a restart mints again: the api answers the same
 /// draft with the same live key.
 pub async fn mint(client: &Client, draft: &str) -> Result<Fuel, String> {
-    let key = client.mint_reply_key(draft).await.map_err(|e| format!("{e:#}"))?;
+    let key = client.mint_reply_key(KeyFor::Draft(draft)).await.map_err(|e| format!("{e:#}"))?;
     let masked = crate::conceal::hide_while_live(&key.key);
     println!(
         "🔑 wallet: reply {draft} has its key ({} model(s), until {})",
@@ -374,17 +376,18 @@ pub async fn step(client: &Client, wallet: bool, draft: &str, env: &mut Vec<(Str
     Ok(Some(fuel))
 }
 
-/// [`step`] for a team's deciding turn (`crate::team`), which opens no draft:
-/// the key answers `about`, the message being decided on, and the api gives
-/// it an id of its own — billed and counted as a reply of its own.
-pub async fn decide_step(client: &Client, wallet: bool, about: &str, turn_env: &mut Vec<(String, String)>) -> Result<Option<Fuel>, String> {
+/// [`step`] for a turn that opens no draft of its own — a team's deciding one
+/// (`crate::team`), or one the agent's own plugins started
+/// (`agent::plugin_wake`): the api gives its key an id of its own — billed and
+/// counted as a reply of its own.
+pub async fn held_step(client: &Client, wallet: bool, turn: KeyFor<'_>, turn_env: &mut Vec<(String, String)>) -> Result<Option<Fuel>, String> {
     if !wallet {
         return Ok(None);
     }
-    let key = client.mint_decide_key(about).await.map_err(|e| format!("{e:#}"))?;
+    let key = client.mint_reply_key(turn).await.map_err(|e| format!("{e:#}"))?;
     let masked = crate::conceal::hide_while_live(&key.key);
-    println!("🔑 wallet: deciding about {about} has its key ({} model(s), until {})", key.models.len(), key.expires_at);
-    let fuel = Fuel { draft: about.to_string(), env: env(&key), _masked: masked };
+    println!("🔑 wallet: {turn} has its key ({} model(s), until {})", key.models.len(), key.expires_at);
+    let fuel = Fuel { draft: turn.id().to_string(), env: env(&key), _masked: masked };
     turn_env.extend(fuel.env.iter().cloned());
     Ok(Some(fuel))
 }
@@ -806,14 +809,37 @@ mod tests {
         )
         .await;
         let mut env = Vec::new();
-        assert!(decide_step(&client, false, "m-1", &mut env).await.unwrap().is_none(), "off the wallet: nothing");
+        assert!(held_step(&client, false, KeyFor::Decide("m-1"), &mut env).await.unwrap().is_none(), "off the wallet: nothing");
         assert!(env.is_empty() && seen.lock().unwrap().is_empty());
-        let fuel = decide_step(&client, true, "m-1", &mut env).await.unwrap().expect("minted");
+        let fuel = held_step(&client, true, KeyFor::Decide("m-1"), &mut env).await.unwrap().expect("minted");
         assert!(env.contains(&(KEY_ENV.to_string(), "mk_decide_key_value_0000000042".to_string())), "{:?}", env.len());
         let req = seen.lock().unwrap()[0].clone();
         assert!(req.starts_with("POST /api/mintReplyKey"), "{req}");
         assert!(req.contains(r#""message_id":"m-1""#) && req.contains(r#""decide":true"#), "{req}");
         drop(fuel);
+    }
+
+    /// A turn the agent's own plugins started has no message at all: its key,
+    /// the wallet's or the owner's own, is asked for the chat it runs in.
+    #[tokio::test]
+    async fn a_plugins_turn_asks_for_its_key_by_the_chat_it_runs_in() {
+        let (client, seen) = api(
+            "200 OK",
+            r#"{"ok":true,"result":{"key":"mk_plugin_key_value_0000000042","expires_at":1793400000,"models":["mafold-free"],"base_url":"https://api.mafold.ai/v1"}}"#,
+        )
+        .await;
+        let mut env = Vec::new();
+        held_step(&client, true, KeyFor::Plugin("c-1"), &mut env).await.unwrap().expect("minted");
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /api/mintReplyKey") && req.contains(r#"{"plugin_in":"c-1"}"#), "{req}");
+        let (client, seen) = api(
+            "200 OK",
+            r#"{"ok":true,"result":{"format":"anthropic","base_url":"https://proxy.example/","api_key":"sk-ant-own-key-value-0043"}}"#,
+        )
+        .await;
+        key_step(&client, Some("ops"), KeyFor::Plugin("c-1"), &mut env).await.expect("opened");
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /api/openModelKey") && req.contains(r#"{"plugin_in":"c-1"}"#), "{req}");
     }
 
     /// A refusal is the turn's error in the server's own words — what the
@@ -842,7 +868,7 @@ mod tests {
         )
         .await;
         let mut env = Vec::new();
-        let masked = key_step(&client, Some("ops"), "d-9", &mut env).await.expect("opened");
+        let masked = key_step(&client, Some("ops"), KeyFor::Draft("d-9"), &mut env).await.expect("opened");
         assert_eq!(
             env,
             vec![
@@ -867,7 +893,7 @@ mod tests {
         )
         .await;
         let mut env = Vec::new();
-        let why = key_step(&client, Some("ops"), "d-8", &mut env).await.err().expect("refused");
+        let why = key_step(&client, Some("ops"), KeyFor::Draft("d-8"), &mut env).await.err().expect("refused");
         assert_eq!(why, failure::key_owner_only("ops"));
         assert!(env.is_empty());
     }

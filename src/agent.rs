@@ -20,9 +20,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, Notify, RwLock};
 
-use crate::client::{Client, Dest};
+use crate::client::{Client, Dest, KeyFor};
 use mafold_core::mafold_types::{a2a, brain, HarnessCaps};
 use crate::harness::{AgentEvent, Harness, Takes, Turn, Who};
+
+mod plugin_wake;
 
 #[derive(Deserialize)]
 struct Sender {
@@ -3309,6 +3311,20 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
         });
     }
 
+    // The agent's own plugins (`mafold.harness.ts`): up with the daemon where
+    // they ask to be, and able to start a turn themselves.
+    plugin_wake::install(plugin_wake::Agent {
+        client: client.clone(),
+        workdir: workdir.clone(),
+        me: my_username.clone(),
+        sessions: sessions.clone(),
+        workdirs: workdirs.clone(),
+        coord: coord.clone(),
+        chat_states: chat_states.clone(),
+        harness: harness.clone(),
+        owner: owner.clone(),
+    });
+
     // Reconnect loop: a dropped WS (network blip, server restart) must NOT kill
     // the daemon. Reconnect with backoff; sessions/coord persist across it.
     // A DELETED bot must not reconnect forever, though: botDeleted (live) or a
@@ -5817,6 +5833,10 @@ async fn connect_and_run(
             // An edit was background once already.
             if !edit {
                 feed_background(chat_states, &m, &raw_attachments, is_forward).await;
+                // …and the agent's own plugins may think it is for me after
+                // all, whoever said it — another agent included: that is
+                // theirs to judge (ops 12-23).
+                plugin_wake::heard(&m, agent_wrote);
             }
             continue;
         }
@@ -6397,7 +6417,7 @@ async fn connect_and_run(
                     None,
                     None,
                     // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
-                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), folds: None }),
+                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), plugin: None, folds: None }),
                 )
                 .await
                 {
@@ -11274,13 +11294,17 @@ async fn handle(
     // Code (no such pairing is created yet) gets no seat either, and ends as
     // `no_usable_account` rather than on a login the wallet doesn't pay for.
     let wallet = on_wallet().await;
+    // Whose words a turn the agent's own plugins started is about.
+    let about = update.as_ref().and_then(|u| u.plugin.clone());
     // The owner's own key answers its owner alone too (`fuel::key_step`).
     let wallet_refused = if let Some(pays) = owner_pays().await {
         // A reply picked up after a restart answers what the killed one did;
         // a team's deciding turn, the message it decides about.
         let decides = update.as_ref().and_then(|u| u.decides.as_deref());
         let answers = trigger_id.or(decides).or(resumed.as_ref().and_then(|r| r.journal.trigger.as_deref()));
-        crate::fuel::gate(pays, bot_owner().await.as_deref(), turn_sender, relayed_for, answers.is_some()).err()
+        // …and one its own plugins started, the owner's code.
+        let asked = answers.is_some() || about.is_some();
+        crate::fuel::gate(pays, bot_owner().await.as_deref(), turn_sender, relayed_for, asked).err()
     } else {
         None
     };
@@ -11311,7 +11335,7 @@ async fn handle(
     let mut env = claude_fuel_env(seat.as_ref().map(|a| a.env()).unwrap_or_default(), claude_fuel);
     let mut attempted_credential = seat.as_ref().and_then(|_| crate::commands::credential_fingerprint(&env));
     // Who this turn answers, for a loop that decides whether to (`ts_loop`).
-    env.push((crate::harness::SENDER_ENV.to_string(), turn_sender.to_string()));
+    env.push((crate::harness::SENDER_ENV.to_string(), about.clone().unwrap_or_else(|| turn_sender.to_string())));
     // The reasoning tier, held to what THIS machine's binary says the turn's
     // model takes (`harness::effort_for_turn`) — before anything is started
     // for it. Passed as picked, or refused out loud; never run at another.
@@ -11679,12 +11703,19 @@ async fn handle(
     // failover to replace it (no seat). Held to the turn's end: while it is,
     // the key is masked out of everything the turn writes.
     // A team's deciding turn opens no draft: its key is for the message it
-    // decides about, under an id of its own (`fuel::decide_step`).
+    // decides about, under an id of its own (`fuel::held_step`). Nor does one
+    // the agent's own plugins started: its key is for the chat it runs in.
     let decides = update.as_ref().and_then(|u| u.decides.clone());
-    let fuel = if refused.is_none() && !no_usable_account && !stopped_in_setup && (!is_held_draft(&msg_id) || decides.is_some()) {
-        let stepped = match &decides {
-            Some(about) => crate::fuel::decide_step(client, wallet, about, &mut env).await,
-            None => crate::fuel::step(client, wallet, &msg_id, &mut env).await,
+    let key_for = match (&decides, &about) {
+        (Some(message), _) => Some(KeyFor::Decide(message)),
+        (None, Some(_)) => Some(KeyFor::Plugin(chat_id)),
+        (None, None) if is_held_draft(&msg_id) => None,
+        (None, None) => Some(KeyFor::Draft(&msg_id)),
+    };
+    let fuel = if let Some(turn) = key_for.filter(|_| refused.is_none() && !no_usable_account && !stopped_in_setup) {
+        let stepped = match turn {
+            KeyFor::Draft(draft) => crate::fuel::step(client, wallet, draft, &mut env).await,
+            _ => crate::fuel::held_step(client, wallet, turn, &mut env).await,
         };
         match stepped {
             Ok(f) => f,
@@ -11698,13 +11729,15 @@ async fn handle(
         None
     };
     // What each renderer reads the reply's total for before its result card.
-    // A deciding turn has no reply to total (nor a card to show it on).
-    let wallet_draft = fuel.as_ref().filter(|_| decides.is_none()).map(|f| f.draft.clone());
+    // A turn with no draft has no reply to total.
+    let wallet_draft = fuel.as_ref().filter(|_| matches!(key_for, Some(KeyFor::Draft(_)))).map(|f| f.draft.clone());
     // An agent on its owner's OpenCode Go plan (`fuel::go_step`): the owner's
     // key, opened here from their Connections. Same road as a refused wallet
     // key: the reply says why and nothing starts. Held to the turn's end,
     // which is how long the key stays masked.
-    let _go_key = if refused.is_none() && !no_usable_account && !stopped_in_setup && !is_held_draft(&msg_id) && on_go().await {
+    // A held turn (a team's deciding turn, a background-task update, one a
+    // plugin started) runs the model as any other does, so it opens the key too.
+    let _go_key = if refused.is_none() && !no_usable_account && !stopped_in_setup && on_go().await {
         match crate::fuel::go_step(&client.base, bot_owner().await.as_deref(), &mut env).await {
             Ok(k) => Some(k),
             Err(why) => {
@@ -11720,8 +11753,12 @@ async fn handle(
     // this draft, from the api — or from the owner's Connections, opened here.
     // Same road as Go's: the reply says why and nothing starts. Held to the
     // turn's end, which is how long the key stays masked.
-    let _own_key = if refused.is_none() && !no_usable_account && !stopped_in_setup && !is_held_draft(&msg_id) && on_key().await {
-        match crate::fuel::key_step(client, bot_owner().await.as_deref(), &msg_id, &mut env).await {
+    let own_key_for = match key_for {
+        Some(turn) if refused.is_none() && !no_usable_account && !stopped_in_setup && on_key().await => Some(turn),
+        _ => None,
+    };
+    let _own_key = if let Some(turn) = own_key_for {
+        match crate::fuel::key_step(client, bot_owner().await.as_deref(), turn, &mut env).await {
             Ok(k) => Some(k),
             Err(why) => {
                 eprintln!("own key: no key for reply {msg_id} — {}", crate::logfile::one_line(&why));
@@ -11737,7 +11774,6 @@ async fn handle(
     let _codex_login = if refused.is_none()
         && !no_usable_account
         && !stopped_in_setup
-        && !is_held_draft(&msg_id)
         && harness_on_codex(harness.id()).await
     {
         match crate::fuel::codex_step(&client.base, bot_owner().await.as_deref(), codex_from().await.as_deref(), &mut env).await {
@@ -12734,8 +12770,12 @@ struct UpdateTurn {
     /// `QUIET_NOTE` — a team's deciding turn carries its own (`crate::team`).
     note: Option<String>,
     /// A team's deciding turn: the message it decides about. It opens no
-    /// draft, so on the wallet its key is minted for this (`fuel::decide_step`).
+    /// draft, so on the wallet its key is minted for this (`fuel::held_step`).
     decides: Option<String>,
+    /// One of the agent's own plugins started it (`plugin_wake`): whose words
+    /// it is about, which is who the agent's loop is told it answers. The turn
+    /// itself is the owner's, whose code the plugin is.
+    plugin: Option<String>,
     /// The reply whose task this update reports on (flag `bgtaskLead`): what
     /// the turn shows goes into it (`fold_into_reply`), not a message of its own.
     folds: Option<String>,
@@ -14085,7 +14125,7 @@ async fn deliver_update(
     let mut next = Some(prompt);
     let hush_failure = exits.iter().any(|p| retry.get(p).is_some_and(|r| r.tries > 0));
     let folds = crate::flags::enabled(crate::bgtasks::LEAD_FLAG).then(|| crate::bgtasks::folds_into(&events)).flatten();
-    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None, folds });
+    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None, plugin: None, folds });
     let mut landed = false;
     for round in 1..=3 {
         let Some(p) = next.take() else { break };
