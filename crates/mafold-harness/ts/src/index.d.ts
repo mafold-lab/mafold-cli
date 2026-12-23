@@ -29,8 +29,14 @@ export interface TurnFacts {
   workdir: string;
   /** Who sent the message this turn answers (lowercased handle). */
   sender: string | null;
+  /** Someone outside the owner's circle (an open `[access]`), or passed on for one: `tools` holds none of the computer's. */
+  guest?: boolean;
   /** The forum channel it came in, or null for the main timeline. */
   channel: string | null;
+  /** The thread it came in: the id of the message it hangs from, or null. */
+  thread: string | null;
+  /** The `turn/admit` hooks took it before its bubble opened, and aren't asked again. */
+  admitted?: boolean;
   /** This agent's handle. */
   agent: string;
   /** Where `messages` stops being the head (system, and what rides with it) and the kept history starts. */
@@ -271,7 +277,14 @@ export interface Hooks {
    * What an inbox is told no about stays unread.
    */
   "inbox/wake": (ask: WakeAsk, ctx: Ctx) => Maybe<boolean>;
-  /** Before anything else: `false` turns the message down — no reply is posted, nothing kept. */
+  /**
+   * Before anything else, the reply's bubble included: `false` turns the
+   * message down — no reply is posted, nothing kept, and the chat never shows
+   * one being written. Not in a turn yet: `ctx.turn` has the prompt (what was
+   * said, attachments named but not fetched), sender, guest, conv, channel
+   * and thread, and `ctx` the host services, but no model, tools or reply. A
+   * hook that throws here is asked again in the turn, bubble open.
+   */
   "turn/admit": (ctx: Ctx) => Maybe<boolean>;
   /**
    * The kept history (after the system head, before this turn's prompt), once

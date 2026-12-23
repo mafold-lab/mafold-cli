@@ -53,6 +53,7 @@ let nextId = 1;
 let onTurn = null;
 let onStop = null;
 let onWake = null;
+let onAsk = null;
 let onLoopStart = null;
 
 function send(msg) {
@@ -94,6 +95,7 @@ function receive(line) {
   if (msg.method === "turn.start") return onTurn?.(msg.id, msg.params);
   if (msg.method === "turn.stop") return onStop?.();
   if (msg.method === "wake.ask") return onWake?.(msg.id, msg.params ?? {});
+  if (msg.method === "turn.ask") return onAsk?.(msg.id, msg.params ?? {});
   if (msg.method === "loop.start") return onLoopStart?.(msg.id, msg.params ?? {});
   if (msg.method === "model.event") return listening.get(msg.params?.step)?.(msg.params);
   const waiting = pending.get(msg.id);
@@ -771,6 +773,25 @@ export function harness(config = {}) {
       send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
     }
   };
+  // Before the reply's bubble opens: does the agent take this message? A
+  // message turned down here never shows a bubble. A hook that fails is asked
+  // again in the turn, where the model, the tools and the reply are.
+  onAsk = async (id, params) => {
+    try {
+      const built = await buildCtx(params, new AbortController());
+      await setUp(built, host.log);
+      const hooks = built.ctx._hooks["turn/admit"].length;
+      let admit = null;
+      try {
+        if (hooks) admit = await admitted(built.ctx);
+      } catch (e) {
+        host.log(`turn/admit: ${e?.message ?? e}`);
+      }
+      send({ id, result: { hooks, admit } });
+    } catch (e) {
+      send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
+    }
+  };
   // With the daemon, and again when it starts this file anew: once per
   // process, never beside another copy. What `loop/start` hooks set going
   // (timers, sockets) is what this process is then kept up for.
@@ -799,7 +820,8 @@ export function harness(config = {}) {
       const built = await buildCtx(params, stop);
       ctx = built.ctx;
       await setUp(built, ctx.notice);
-      if (!(await admitted(ctx))) return send({ id, result: { messages: ctx.messages, declined: true } });
+      // Taken before its bubble opened (`turn.ask`): not asked twice.
+      if (!ctx.turn.admitted && !(await admitted(ctx))) return send({ id, result: { messages: ctx.messages, declined: true } });
       await compact(ctx);
       if (ctx._sections.length) {
         const sys = ctx.messages.find((x) => x.role === "system");

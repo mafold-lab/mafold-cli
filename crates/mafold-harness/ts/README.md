@@ -35,6 +35,7 @@ export default harness({ plugins: [clock], loop: defaultLoop })
 - `ctx.steer.take()` returns what people said while the turn was working. `ctx.steer.waiting()` tells you whether anyone is still typing.
 - `ctx.say(text)`, `ctx.notice(text)` and `ctx.emit(event)` draw onto the reply. `ctx.card("mafold/fold", attrs, body)` puts any card in it. `ctx.log(...)` writes to the daemon's log.
 - `ctx.turn` says who sent the message (`sender`), where (`conv`, `channel`) and which agent this is (`agent`).
+- `ctx.turn.guest` is true when the message came from someone outside the owner's circle, whom an open `[access]` lets in (`allow = ["*"]`, `others = "paid"`), or was passed on for one. They meet this same loop, but the daemon gives the turn none of the computer's tools and no web search. Your plugins' tools are still offered, and your own code runs as it always does, so check `guest` before doing anything only your people should be able to ask for.
 - `ctx.stopped` and `ctx.signal` report Stop.
 
 ## Hooks
@@ -45,7 +46,7 @@ export default harness({ plugins: [clock], loop: defaultLoop })
 |---|---|---|
 | `loop/start` | once, when the daemon has the file up (see "Staying up") | nothing |
 | `inbox/wake` | before a turn: an inbox (`mafold agent --inbox`), or a group message that isn't addressed to the agent | `true` wakes it, `false` doesn't, nothing leaves the default |
-| `turn/admit` | before anything | `false` declines the message |
+| `turn/admit` | before anything, the reply's bubble included | `false` declines the message |
 | `session/compact` | once, before the loop, with the kept history | a shorter history, or `{ messages, summary }`; the session keeps it and the reply draws the compaction card |
 | `model/before` | each step's request | a changed request (messages, tools, model, show) |
 | `model/step` | around each step | onion: call `next` or answer yourself |
@@ -82,7 +83,7 @@ export default harness({
 
 ## Past one turn
 
-- **Turning a message down.** A `turn/admit` hook that returns `false` declines it. No reply is posted and nothing is kept in the session.
+- **Turning a message down.** A `turn/admit` hook that returns `false` declines it. No reply is posted, nothing is kept in the session, and the chat never shows a reply being written: the hook is asked before the bubble opens. There is no turn yet, so `ctx.turn` has the prompt, sender, guest, conversation, channel and thread, and the store, settings and Mafold API work, but the model, tools and reply don't. A hook that throws is asked again inside the turn, with the bubble open.
   ```ts
   api.on("turn/admit", (ctx) => ctx.turn.sender !== "mallory")
   ```

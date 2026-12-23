@@ -283,6 +283,13 @@ impl Mount {
 /// environment — what a TypeScript loop's `turn/admit` judges by.
 pub const SENDER_ENV: &str = "MAFOLD_SENDER";
 
+/// The thread the turn answers in, the same way (absent: none).
+pub const THREAD_ENV: &str = "MAFOLD_THREAD";
+
+/// Set once the loop's `turn/admit` took the message before its bubble opened
+/// (`ts_loop::admit`): the turn doesn't ask again.
+pub const ADMITTED_ENV: &str = "MAFOLD_ADMITTED";
+
 pub fn turn_env(conv: &str, surface: &str, reads: &crate::chat::ReadsFor) -> [(&'static str, String); 3] {
     [
         ("MAFOLD_CONV", conv.to_string()),

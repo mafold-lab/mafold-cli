@@ -11136,6 +11136,55 @@ struct Turned {
     verdict: crate::team::Verdict,
 }
 
+/// What was said, for a plugin that decides before the turn is built: the
+/// room's lines before it, the message, and what it carried by name only —
+/// nothing is downloaded for a message the agent may not take.
+fn said_so_far(room: Option<&str>, prompt: &str, attachments: &[InAttachment]) -> String {
+    let mut out = room.map(|r| format!("{r}\n\n")).unwrap_or_default();
+    out.push_str(prompt);
+    for a in attachments {
+        let what = expression_label(&a.kind, a.emoji.as_deref()).unwrap_or_else(|| {
+            let name = a.file.as_ref().and_then(|f| f.filename.as_deref()).map(|n| one_line(n, 120)).filter(|n| !n.is_empty());
+            let kind = if a.kind.is_empty() { "file" } else { a.kind.as_str() };
+            name.map_or_else(|| format!("a {kind}"), |n| format!("a {kind}: {n}"))
+        });
+        out.push_str(&format!("\n[attached: {what}]"));
+    }
+    out
+}
+
+/// Whether the agent's plugins take the message `about` tells of
+/// (`ts_loop::admit`). `None` = none of them says, or they couldn't be asked:
+/// the turn runs, and asks for itself.
+#[allow(clippy::too_many_arguments)]
+async fn plugins_take(
+    client: &Client,
+    bot: &str,
+    harness: &str,
+    workdir: &str,
+    chat_id: &str,
+    surface: &str,
+    reads: &crate::chat::ReadsFor,
+    about: serde_json::Value,
+) -> Option<bool> {
+    use crate::harness::{computer, ts_loop};
+    if !is_mafold_harness(harness) || !crate::flags::enabled(ts_loop::FLAG) {
+        return None;
+    }
+    let entry = ts_loop::entry(workdir)?;
+    let mut env: Vec<(String, String)> =
+        crate::harness::turn_env(chat_id, surface, reads).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    env.push(("MAFOLD_SURFACE".into(), surface.to_string()));
+    let host = ts_loop::TsHost { agent: bot.to_string(), client: Some(client.clone()), env: computer::shell_env(&[], env) };
+    match ts_loop::admit(&entry, workdir, host, about).await {
+        Ok(said) => said,
+        Err(e) => {
+            eprintln!("the plugins couldn't say whether to take the message ({e}) — asked again in the turn");
+            None
+        }
+    }
+}
+
 /// Open a draft, run claude (resuming this conversation's session), ALWAYS
 /// finalize (surfacing any error).
 #[allow(clippy::too_many_arguments)]
@@ -11291,6 +11340,28 @@ async fn handle(
     // agent so any background task it detaches is registered here and reported
     // back HERE, by ME (see `surface_tag`).
     let surface = guest_tag(surface_tag(bot, chat_id, channel_id), guest_of.as_deref());
+    // The agent's own plugins may turn the message down (`turn/admit`): asked
+    // before anything is started or shown for it, so a message they don't take
+    // never opens a bubble that then goes.
+    let takes = match (&resumed, &update) {
+        (None, None) => {
+            let about = serde_json::json!({
+                "prompt": said_so_far(group_context.as_deref(), prompt, attachments),
+                "conv": chat_id, "channel": channel_id, "thread": thread_root,
+                "session": prior.clone().unwrap_or_default(), "draft": "",
+                "sender": turn_sender, "guest": guest,
+            });
+            plugins_take(client, bot, harness.id(), workdir, chat_id, &surface, &reads, about).await
+        }
+        _ => None,
+    };
+    if takes == Some(false) {
+        if let Some(t) = trigger_id {
+            crate::pending::clear(bot, t);
+        }
+        println!("· the agent declined the message in chat {chat_id} — no message");
+        return Ok(Turned { leftover: None, lost: false, draft: String::new(), led: false, verdict: crate::team::Verdict::Wait });
+    }
     // An agent on its owner's wallet (`crate::fuel`) has no seat on this
     // machine: each reply runs on a key minted for its draft once the draft
     // exists (below), so there is no seat to pick and nothing to prewarm —
@@ -11341,6 +11412,10 @@ async fn handle(
     let mut attempted_credential = seat.as_ref().and_then(|_| crate::commands::credential_fingerprint(&env));
     // Who this turn answers, for a loop that decides whether to (`ts_loop`).
     env.push((crate::harness::SENDER_ENV.to_string(), about.clone().unwrap_or_else(|| turn_sender.to_string())));
+    env.extend(thread_root.map(|t| (crate::harness::THREAD_ENV.to_string(), t.to_string())));
+    if takes == Some(true) {
+        env.push((crate::harness::ADMITTED_ENV.to_string(), "1".to_string()));
+    }
     // The reasoning tier, held to what THIS machine's binary says the turn's
     // model takes (`harness::effort_for_turn`) — before anything is started
     // for it. Passed as picked, or refused out loud; never run at another.

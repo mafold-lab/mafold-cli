@@ -765,11 +765,16 @@ const WAKE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// The files a loop was made of, and what they looked like then ([`stamp`]).
 type Loaded = (Vec<PathBuf>, u64);
 
-/// What a loop with no `inbox/wake` hook was made of, by agent and file: not
-/// started again to be asked until one of those files changes.
-fn wakeless() -> &'static Mutex<HashMap<String, Loaded>> {
-    static WAKELESS: OnceLock<Mutex<HashMap<String, Loaded>>> = OnceLock::new();
-    WAKELESS.get_or_init(|| Mutex::new(HashMap::new()))
+/// How long they have to say whether they take a message (`turn/admit`)
+/// before its bubble opens anyway and the turn asks them itself.
+const ADMIT_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a loop without the hook a question is for was made of, by question,
+/// agent and file: not started again to be asked it until one of those files
+/// changes.
+fn hookless() -> &'static Mutex<HashMap<String, Loaded>> {
+    static HOOKLESS: OnceLock<Mutex<HashMap<String, Loaded>>> = OnceLock::new();
+    HOOKLESS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Ask the loop's plugins, before any turn, whether to wake for each of
@@ -777,30 +782,7 @@ fn wakeless() -> &'static Mutex<HashMap<String, Loaded>> {
 /// wakeup»). One answer per ask, in order; `None` = no plugin has the hook, so
 /// the caller's own rule stands. `Err` = they couldn't be asked: the same.
 pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> Result<Option<Vec<bool>>, String> {
-    let key = key_of(&host.agent, entry);
-    if wakeless().lock().unwrap().get(&key).is_some_and(|(files, at)| stamp(files) == *at) {
-        return Ok(None);
-    }
-    let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
-    let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
-    let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
-    let host = Arc::new(host);
-    let answer = between(&p, &host, workdir, "wake.ask", json!({ "asks": asks }), WAKE_WITHIN).await;
-    let hookless = matches!(&answer, Ok(a) if a["hooks"] == json!(0));
-    if hookless {
-        if let Some((mut files, _)) = p.sources.lock().unwrap().clone() {
-            // The settings add plugins too, and one of those may have the hook.
-            files.extend(settings_file(&host.agent, None).ok().map(|(_, path)| path));
-            let at = stamp(&files);
-            wakeless().lock().unwrap().insert(key.clone(), (files, at));
-        }
-    }
-    let answer = answer.map_err(|e| p.why(e));
-    leave_loop(key, p, answer.is_ok()).await;
-    let answer = answer?;
-    if hookless {
-        return Ok(None);
-    }
+    let Some(answer) = ask(entry, workdir, host, "wake.ask", json!({ "asks": asks }), WAKE_WITHIN).await? else { return Ok(None) };
     let said: Vec<bool> = answer["wakes"].as_array().into_iter().flatten().map(|w| *w == json!(true)).collect();
     if said.len() != asks.len() {
         return Err(format!("the plugins answered {} of {} questions", said.len(), asks.len()));
@@ -808,8 +790,45 @@ pub async fn wake(entry: &Path, workdir: &str, host: TsHost, asks: &[Value]) -> 
     Ok(Some(said))
 }
 
-/// One question to a loop with no turn (`wake.ask`, `loop.start`), and its
-/// answer. Its plugins are set up for it, and what they ask the host is served.
+/// Ask the loop's plugins whether the agent takes this message (`turn/admit`),
+/// before the reply's bubble opens: one turned down never shows a bubble (ops
+/// 12-23 «不发那个generating气泡»). `about` is the turn as far as it is known
+/// (`TurnFacts` in the SDK). `None` = no plugin has the hook, or the one that
+/// has it couldn't say from here: the turn itself asks.
+pub async fn admit(entry: &Path, workdir: &str, host: TsHost, about: Value) -> Result<Option<bool>, String> {
+    let answer = ask(entry, workdir, host, "turn.ask", json!({ "about": about }), ADMIT_WITHIN).await?;
+    Ok(answer.and_then(|a| a["admit"].as_bool()))
+}
+
+/// One question to the loop's plugins with no turn running, in its kept
+/// process or one started for it. `None` = none of them has the hook for it.
+async fn ask(entry: &Path, workdir: &str, host: TsHost, method: &str, params: Value, within: std::time::Duration) -> Result<Option<Value>, String> {
+    let key = key_of(&host.agent, entry);
+    let without = format!("{method}\n{key}");
+    if hookless().lock().unwrap().get(&without).is_some_and(|(files, at)| stamp(files) == *at) {
+        return Ok(None);
+    }
+    let Some(node) = super::resolve("node") else { return Err(NO_NODE.into()) };
+    let sdk = sdk_dir().map_err(|e| format!("couldn't write @mafold/harness for the loop ({e})"))?;
+    let p = take_loop(&key, &node, &sdk, entry, workdir, &host.env).await?;
+    let host = Arc::new(host);
+    let answer = between(&p, &host, workdir, method, params, within).await;
+    let none = matches!(&answer, Ok(a) if a["hooks"] == json!(0));
+    if none {
+        if let Some((mut files, _)) = p.sources.lock().unwrap().clone() {
+            // The settings add plugins too, and one of those may have the hook.
+            files.extend(settings_file(&host.agent, None).ok().map(|(_, path)| path));
+            let at = stamp(&files);
+            hookless().lock().unwrap().insert(without, (files, at));
+        }
+    }
+    let answer = answer.map_err(|e| p.why(e));
+    leave_loop(key, p, answer.is_ok()).await;
+    answer.map(|a| (!none).then_some(a))
+}
+
+/// One question to a loop with no turn (`wake.ask`, `turn.ask`, `loop.start`),
+/// and its answer. Its plugins are set up for it, and what they ask the host is served.
 async fn between(p: &LoopProc, host: &Arc<TsHost>, workdir: &str, method: &str, params: Value, within: std::time::Duration) -> Result<Value, String> {
     *p.host.lock().unwrap() = Some(host.clone());
     let (to_us, mut incoming) = mpsc::unbounded_channel();
@@ -827,7 +846,11 @@ async fn between(p: &LoopProc, host: &Arc<TsHost>, workdir: &str, method: &str, 
                 },
             });
             for (k, v) in params.as_object().into_iter().flatten() {
-                open[k] = v.clone();
+                match (k.as_str(), v.as_object()) {
+                    // What is known of the turn to come goes with its facts.
+                    ("about", Some(facts)) => facts.iter().for_each(|(k, v)| open["turn"][k] = v.clone()),
+                    _ => open[k] = v.clone(),
+                }
             }
             let _ = out.send(json!({ "jsonrpc": "2.0", "id": 0, "method": method, "params": open }).to_string());
             let answered = async {
@@ -1150,6 +1173,45 @@ mod tests {
         std::fs::write(&file, "nonsense(").unwrap();
         assert!(ask().await.unwrap_err().contains("ended before it answered"));
         let _ = std::fs::remove_file(store_path(&agent));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A message turned down before its bubble opens (`turn/admit`), told who
+    /// said it and where; a file without the hook isn't started again to be
+    /// asked, though its other hook still is.
+    #[tokio::test]
+    async fn the_plugins_say_whether_they_take_a_message() {
+        if super::super::resolve("node").is_none() {
+            eprintln!("no node here — skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mafold-admit-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mafold.harness.mjs");
+        let agent = format!("admit-{}", uuid::Uuid::new_v4().simple());
+        let folder = dir.to_string_lossy().into_owned();
+        let host = || TsHost { agent: agent.clone(), client: None, env: vec![] };
+        let from = |who: &str| json!({ "prompt": "hi", "sender": who, "thread": "t1" });
+        let write = |hook: &str| {
+            let src = format!(
+                "import {{ appendFileSync }} from \"node:fs\"\nimport {{ harness }} from \"@mafold/harness\"\nappendFileSync(\"starts\", \"x\")\nexport default harness({{ plugins: [{{ id: \"p\", setup(api) {{ {hook} }} }}] }})\n"
+            );
+            std::fs::write(&file, src).unwrap();
+        };
+        let starts = || std::fs::read_to_string(dir.join("starts")).unwrap_or_default().len();
+
+        write("api.on(\"inbox/wake\", () => true)");
+        assert_eq!(admit(&file, &folder, host(), from("ada")).await.unwrap(), None);
+        assert_eq!(admit(&file, &folder, host(), from("ada")).await.unwrap(), None);
+        assert_eq!(starts(), 1, "a file without the hook was started again to be asked");
+        assert_eq!(wake(&file, &folder, host(), &[json!({ "why": "patrol" })]).await.unwrap(), Some(vec![true]));
+
+        write("api.on(\"turn/admit\", (ctx) => ctx.turn.sender !== \"mallory\" && ctx.turn.thread === \"t1\")");
+        assert_eq!(admit(&file, &folder, host(), from("ada")).await.unwrap(), Some(true));
+        assert_eq!(admit(&file, &folder, host(), from("mallory")).await.unwrap(), Some(false));
+
+        write("api.on(\"turn/admit\", (ctx) => ctx.model.step({ messages: [] }))");
+        assert_eq!(admit(&file, &folder, host(), from("ada")).await.unwrap(), None, "the turn has the model: it asks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

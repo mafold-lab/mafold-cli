@@ -3233,6 +3233,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // ops 12-23 (#圆角改 squircle 规划)「几乎所有圆角矩形的圆角用上squircle」;
+    // pills 「轻」, round buttons 「保持圆形」, one-line messages 「要像现在一样」.
+    FlagMeta {
+        key: "squircleCorners",
+        default: false,
+        dev_default: false,
+        label: "Squircle corners",
+        description: "Rounded rectangles — cards, buttons, sheets, pictures, message bubbles — \
+                      are drawn with macOS's continuous corner instead of a plain circle arc, \
+                      the radius made larger so each looks the size it was. Pills, search \
+                      bars, circles and one-line messages keep the shape they have. Needs \
+                      Chrome 139 or Safari 27.3: anywhere older the corners stay as they \
+                      are, as they do with this off.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // ops 12-20 (#应用内浏览器重设计): opening a site, a file or a chat's app
     // slides the whole window right to left into its tabs — the list column
     // narrows to the tabs (Dia's vertical tabs, in tab groups drawn as stacks),

@@ -517,9 +517,11 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     extra.push(("MAFOLD_DRAFT".into(), draft.clone()));
     extra.push(("MAFOLD_SURFACE".into(), surface.clone()));
     let shell_env = computer::shell_env(&env, extra);
-    // A loop of the owner's own in TypeScript (flag `tsHarness`): never on a
-    // guest's turn — the file runs with the owner's shell, as `Bash` does.
-    let ts_entry = (!mount.guest && crate::flags::enabled(ts_loop::FLAG)).then(|| ts_loop::entry(&workdir)).flatten();
+    // A loop of the owner's own in TypeScript (flag `tsHarness`), whoever is
+    // speaking: it is the agent, so someone let in by `[access]` meets the
+    // same one (ops 12-23 «所有人都能聊»). A guest's turn is said to be one
+    // (`turn.guest`) and is given none of the computer's tools below.
+    let ts_entry = crate::flags::enabled(ts_loop::FLAG).then(|| ts_loop::entry(&workdir)).flatten();
     if !mount.guest {
         plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), shell_env.clone(), proc.clone())));
         // …and what the server adds: searching the web and reading a page, on
@@ -638,10 +640,12 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     if let Some(entry) = ts_entry {
         // The loop is the owner's TypeScript; everything it asks for is the
         // turn built above (`ts_loop`, mafold-harness `bridge`).
-        let sender = env.iter().find(|(k, _)| k == super::SENDER_ENV).map(|(_, v)| v.clone());
+        let told = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let sender = told(super::SENDER_ENV);
         let facts = json!({
             "prompt": prompt, "session": session, "conv": conv, "draft": draft, "workdir": workdir,
-            "sender": sender, "channel": super::forum_channel_of(&surface), "agent": agent,
+            "sender": sender, "guest": mount.guest, "channel": super::forum_channel_of(&surface), "agent": agent,
+            "thread": told(super::THREAD_ENV), "admitted": told(super::ADMITTED_ENV).is_some(),
             // Where the kept history starts: a `session/compact` hook keeps the head.
             "history_from": kept_from,
         });
@@ -1614,6 +1618,33 @@ sys.stdin.read()
             _ => None,
         });
         assert_eq!(result.as_deref(), Some("key=[]"));
+    }
+
+    /// Someone let in by an open `[access]` meets the agent's own loop, told
+    /// they are a guest, with a plugin's tools and none of the computer's.
+    #[tokio::test]
+    async fn a_guests_turn_runs_the_loop_without_the_computers_tools() {
+        if super::super::resolve("node").is_none() {
+            return;
+        }
+        let work = folder("ts-guest");
+        let src = r#"import { harness } from "@mafold/harness"
+export default harness({
+  plugins: [{ id: "p", setup(api) { api.tool({ name: "wave", description: "", parameters: { type: "object", properties: {} } }, () => "o/") } }],
+  loop(ctx) { ctx.say(`guest=${ctx.turn.guest} tools=${ctx.tools.wire().map((t) => t.function.name)}`) },
+})
+"#;
+        std::fs::write(work.join("mafold.harness.ts"), src).unwrap();
+        crate::flags::ingest(&json!({ "values": { ts_loop::FLAG: true }, "version": 0 }));
+        let (base, _) = model(vec![]).await;
+        for (guest, want) in [(true, "guest=true tools=wave"), (false, "guest=false tools=Bash,Read,Write,Edit,Glob,Grep,wave")] {
+            let mut t = turn(&work, &surface("ts-guest"), None, "hi", wallet(&base));
+            t.mount.guest = guest;
+            let (out, events) = drive(t).await;
+            assert!(out.error.is_none(), "{:?}", out.error);
+            let said: String = events.iter().filter_map(|e| match e { AgentEvent::Text(t) => Some(t.as_str()), _ => None }).collect();
+            assert_eq!(said, want);
+        }
     }
 
     #[tokio::test]
