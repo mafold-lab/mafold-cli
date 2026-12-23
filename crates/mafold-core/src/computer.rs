@@ -243,18 +243,21 @@ pub const METHODS: &[Method] = &[
                       for this. The program is the body of an async function with \
                       `browser.open(url, {stack: \"name\"})` → tab (`stack`: the tab stack it goes in, made \
                       if there is none), `browser.row()` → every tab open: [{id, url, title, by, …}] (`by`: the agent \
-                      that opened it), `browser.resume(id)` → a tab you left open, as it is, `browser.close(ids)`, \
-                      `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
+                      that opened it), `browser.resume(id)` → a tab you left open, or have, as it is, `browser.close(ids)`, \
+                      `browser.ask(why)` (hands the tabs to the person for a sign-in, a code or a captcha), \
                       `console.log`, `sleep(ms)`; a tab has goto(url), look() (→ {url, title, text, items: [{ref, role, name}]}), \
                       click(ref|words), fill(target, text), upload(target, file) (a file of `files`), type(text), key(\"Enter\"), \
                       scroll(px) (a number, negative: up), wait(ms) or wait(\"words\"), read() (→ {url, title, text}), shot(name), \
-                      close(), and nothing that runs script in the page. A tab stays open when the program ends: go on in it \
-                      with `browser.resume(id)` instead of opening the page again, do several steps in one program, and close \
-                      what the owner needn't see. A program that throws closes the tabs it opened. Never a password field. Returns {ok, value | error, log, shots (paths on \
+                      close(), and nothing that runs script in the page. Do the whole job in ONE tab: go from page \
+                      to page in it, several steps in one program; it stays open when the program ends, so go on in it next time \
+                      with `browser.resume(id)` instead of opening another, and close what the owner needn't see. To search a site, \
+                      open its front page and use its own search box: a search address opened straight is what sites answer with \
+                      a check. Met by a check (a captcha, a code to scan), search from the front page; still there, `browser.ask(why)` \
+                      before giving the site up. A program that throws closes the tabs it opened. Never a password field. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
                       end with browser.status. The app asks the owner once before an agent's first run. \
-                      By default work in the owner's profile, with the job's tabs in one stack named for \
-                      it; work that could change something in their profile (signing in or out, another \
+                      By default work in the owner's profile; tabs you do need side by side go in one stack \
+                      named for the job. Work that could change something in their profile (signing in or out, another \
                       account, a cart, a site's settings) goes in your own: `profile: \"own\"`.",
         schema: browser_run_schema,
         read_only: false,

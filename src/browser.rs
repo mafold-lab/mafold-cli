@@ -64,7 +64,7 @@ pub enum BrowserCmd {
     ///                            a new tab, in the background, once its page has loaded; `stack` puts it in
     ///                            the tab stack of that name in your owner's tab list, made for you if there
     ///                            is none (it shows from its second tab)
-    ///   browser.resume(id)       a tab an earlier run of yours left open, as it is: its id from browser.row(),
+    ///   browser.resume(id)       a tab an earlier run of yours left open (or one this run has), as it is: its id from browser.row(),
     ///                            or from the line a run that leaves tabs ends its log with
     ///   browser.tabs()           the tabs this run has, and those its tabs opened (a link to a new
     ///                            tab, window.open) — these come in the background a moment after
@@ -103,13 +103,20 @@ pub enum BrowserCmd {
     ///
     /// How to work there:
     ///
-    ///   1. By default, work on your own in your owner's profile, signed in where they are, with the
-    ///      job's tabs in one stack named for the job: browser.open(url, {stack: "Tokyo flights"}).
-    ///      A tab stays open when the program ends: go on in it with browser.resume(id) rather than
-    ///      open the page again, and close each tab you are done with. Leave open only what your owner
+    ///   1. By default, work on your own in your owner's profile, signed in where they are, and
+    ///      do the whole job in one tab: go from page to page in it with tab.goto(url) and tab.click.
+    ///      It stays open when the program ends: your next run goes on in it with browser.resume(id)
+    ///      rather than open the page again. Open a second only when you need two pages side by side,
+    ///      all in one stack named for the job: browser.open(url, {stack: "Tokyo flights"}). Close
+    ///      each tab you are done with. Leave open only what your owner
     ///      should see. A program that throws, or runs out of time, closes the tabs it opened that
     ///      nobody looked at. Close a tab you didn't open only when that is the job.
-    ///   2. When the work could change something in their profile (signing in or out, another account
+    ///   2. To search a site, open its front page and use its own search box, as a person does:
+    ///      tab.fill("Search", "words"), then tab.key("Enter"). A search address opened straight is
+    ///      what sites answer with a check. Met by one (a captcha, a code to scan), go back to the
+    ///      front page and search from there; if it is still there, browser.ask("scan the code")
+    ///      hands the tab to your owner. Don't give the site up before you have asked.
+    ///   3. When the work could change something in their profile (signing in or out, another account
     ///      on a site they use, a cart, a site's settings), run it in a profile of your own:
     ///      `--profile own`. It is signed in nowhere until someone signs in there, and is kept
     ///      between runs.

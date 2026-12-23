@@ -9876,8 +9876,9 @@ fn browser_advice(guest: bool) -> &'static str {
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload). Keep a job's tabs in one stack, `browser.open(url, {stack: \"<the job>\"})`; \
-work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
+are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload). Do the whole job in one tab, run after run (`browser.resume(id)`), and search a site from its \
+own search box, not by a search address; a check (a captcha) you can't get round that way goes to your owner, `browser.ask(why)`. \
+Tabs you need side by side go in one stack, `browser.open(url, {stack: \"<the job>\"})`; work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
 with `--profile own`. Never Playwright, Puppeteer or a browser of your own, never a card.";
 
 /// [`browser_advice`] where the desktop app here isn't lending its browser.
@@ -9893,8 +9894,12 @@ and prints what it logs, saves each picture it takes (`mafold attach` it) and pr
 your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
 a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. To upload a file, start the run with `--file <path>` and \
 call `tab.upload(\"the button that asks for it\", \"its name\")`. HOW TO WORK THERE: (1) by default, work on your own in \
-your owner's profile, with the job's tabs in one tab stack named for it, `browser.open(url, {stack: \"Tokyo \
-flights\"})`; (2) when the work could change something in their profile (signing in or out, another account on a \
+your owner's profile, the whole job in ONE tab: go from page to page in it, and take it back in your next run \
+with `browser.resume(id)`. Open a second only when you need two pages side by side, all in one tab stack named \
+for the job, `browser.open(url, {stack: \"Tokyo flights\"})`; (2) to search a site, open its front page and use \
+its own search box, as a person does: a search address opened straight is what sites answer with a check. Met by \
+a check (a captcha, a code to scan), go back to the front page and search from there; if it is still there, \
+`await browser.ask(\"scan the code\")` rather than give the site up; (3) when the work could change something in their profile (signing in or out, another account on a \
 site they use, a cart, a site's settings), use a profile of your own instead, `--profile own`: signed in nowhere \
 until someone signs in there, and kept between runs. The whole API: \
 `mafold browser run --help`. This is the browser to use: never install Playwright, Puppeteer or a browser of \
@@ -17044,11 +17049,11 @@ mod inbound_file_tests {
     #[test]
     fn the_browser_line_teaches_one_program_and_skips_guests() {
         for line in [BROWSER_ADVICE, BROWSER_BRIEF] {
-            for want in ["mafold browser run", "--help", "background", "your owner's tab row", "{stack: ", "--profile own"] {
+            for want in ["mafold browser run", "--help", "background", "your owner's tab row", "{stack: ", "--profile own", "browser.resume(id)", "own search box", "captcha", "browser.ask("] {
                 assert!(line.contains(want), "missing {want:?} in {line}");
             }
         }
-        for want in ["whole job as one JavaScript program", "mafold attach", "browser.ask(", "password field", "asks your owner once"] {
+        for want in ["whole job as one JavaScript program", "mafold attach", "password field", "asks your owner once", "ONE tab"] {
             assert!(BROWSER_ADVICE.contains(want), "missing {want:?} in {BROWSER_ADVICE}");
         }
         for line in [BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED] {
