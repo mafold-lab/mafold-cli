@@ -64,7 +64,9 @@ pub enum BrowserCmd {
     ///                            a new tab, in the background, once its page has loaded; `stack` puts it in
     ///                            the tab stack of that name in your owner's tab list, made for you if there
     ///                            is none (it shows from its second tab)
-    ///   browser.tabs()           the tabs this run opened, and those its tabs opened (a link to a new
+    ///   browser.resume(id)       a tab an earlier run of yours left open, as it is: its id from browser.row(),
+    ///                            or from the line a run that leaves tabs ends its log with
+    ///   browser.tabs()           the tabs this run has, and those its tabs opened (a link to a new
     ///                            tab, window.open) — these come in the background a moment after
     ///   browser.row()            every tab open in the app, your owner's too: [{id, kind, url, title, by, stack,
     ///                            profile, active, pinned, incognito, busy}]; `by` is the agent that opened it
@@ -85,7 +87,7 @@ pub enum BrowserCmd {
     ///   tab.type(text)           type where the keyboard is
     ///   tab.key(name)            Enter Tab Escape Backspace Delete ArrowUp ArrowDown ArrowLeft ArrowRight
     ///                            PageUp PageDown Home End Space
-    ///   tab.scroll(by = 600)     down by that many px (negative: up)
+    ///   tab.scroll(by = 600)     down by that many px, a number (negative: up)
     ///   tab.wait(ms)             or tab.wait("words", {timeout: ms}) → whether the page came to say them
     ///   tab.read()               → {url, title, text}
     ///   tab.shot(name?)          → {name, w, h}; the picture is saved here
@@ -103,8 +105,10 @@ pub enum BrowserCmd {
     ///
     ///   1. By default, work on your own in your owner's profile, signed in where they are, with the
     ///      job's tabs in one stack named for the job: browser.open(url, {stack: "Tokyo flights"}).
-    ///      Close each tab you are done with; leave open only what your owner should see. Close a tab
-    ///      you didn't open only when that is the job.
+    ///      A tab stays open when the program ends: go on in it with browser.resume(id) rather than
+    ///      open the page again, and close each tab you are done with. Leave open only what your owner
+    ///      should see. A program that throws, or runs out of time, closes the tabs it opened that
+    ///      nobody looked at. Close a tab you didn't open only when that is the job.
     ///   2. When the work could change something in their profile (signing in or out, another account
     ///      on a site they use, a cart, a site's settings), run it in a profile of your own:
     ///      `--profile own`. It is signed in nowhere until someone signs in there, and is kept

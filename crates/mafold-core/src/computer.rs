@@ -242,10 +242,15 @@ pub const METHODS: &[Method] = &[
                       row, signed in where they are. Never install Playwright, Puppeteer or a browser \
                       for this. The program is the body of an async function with \
                       `browser.open(url, {stack: \"name\"})` → tab (`stack`: the tab stack it goes in, made \
-                      if there is none), `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
-                      `console.log`, `sleep(ms)`; a tab has goto, look (→ text + items with refs), \
-                      click(ref|words), fill(target, text), upload(target, file) (a file of `files`), type, key, scroll, wait, read, shot(name), \
-                      close. Never a password field. Returns {ok, value | error, log, shots (paths on \
+                      if there is none), `browser.row()` → every tab open: [{id, url, title, by, …}] (`by`: the agent \
+                      that opened it), `browser.resume(id)` → a tab you left open, as it is, `browser.close(ids)`, \
+                      `browser.ask(why)` (hands the tabs to the person for a sign-in or a code), \
+                      `console.log`, `sleep(ms)`; a tab has goto(url), look() (→ {url, title, text, items: [{ref, role, name}]}), \
+                      click(ref|words), fill(target, text), upload(target, file) (a file of `files`), type(text), key(\"Enter\"), \
+                      scroll(px) (a number, negative: up), wait(ms) or wait(\"words\"), read() (→ {url, title, text}), shot(name), \
+                      close(), and nothing that runs script in the page. A tab stays open when the program ends: go on in it \
+                      with `browser.resume(id)` instead of opening the page again, do several steps in one program, and close \
+                      what the owner needn't see. A program that throws closes the tabs it opened. Never a password field. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
                       end with browser.status. The app asks the owner once before an agent's first run. \
                       By default work in the owner's profile, with the job's tabs in one stack named for \
