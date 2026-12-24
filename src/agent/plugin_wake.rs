@@ -362,7 +362,7 @@ impl Wakes {
                 if first { room.clone() } else { None },
                 if first { &photos } else { &[] },
                 // Nobody asked for it: no trigger, nobody to bill.
-                answers.as_deref(), false, None, None,
+                answers.as_deref(), false, false, None, None,
                 // Its bubble is held; a follow-up round answers someone.
                 update.take(),
             )

@@ -21,7 +21,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 use crate::codex::{build_request_from_chat, read_stream};
-use crate::runtime::{effort_for, quota_signal, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime};
+use crate::runtime::{effort_for, quota_signal, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime, NO_OWN_SEARCH};
 
 /// Whether `base_url` is OpenAI's own API — the endpoint that speaks the
 /// Responses API, as opposed to the many that only copy `/chat/completions`.
@@ -40,6 +40,9 @@ pub struct OpenAiResponsesRuntime {
     max_output_tokens: Option<u32>,
     /// The prompt cache's key — the conversation, when the host knows it.
     cache_key: Option<String>,
+    /// OpenAI's own web search goes with the turn's tools: searching on this
+    /// key's bill, not on a wallet.
+    web_search: bool,
 }
 
 impl OpenAiResponsesRuntime {
@@ -54,6 +57,7 @@ impl OpenAiResponsesRuntime {
             reasoning_effort: None,
             max_output_tokens: None,
             cache_key: None,
+            web_search: false,
         }
     }
 
@@ -82,6 +86,13 @@ impl OpenAiResponsesRuntime {
         self
     }
 
+    /// Offer OpenAI's own web search (`{"type":"web_search"}`) alongside the
+    /// turn's tools.
+    pub fn with_web_search(mut self, on: bool) -> Self {
+        self.web_search = on;
+        self
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -90,6 +101,11 @@ impl OpenAiResponsesRuntime {
     /// its summary streamed back, at the effort picked when one was.
     fn body(&self, messages: &[Value], tools: Option<&Value>, model: &str) -> Value {
         let mut body = build_request_from_chat(model, messages, tools);
+        if self.web_search {
+            if let Some(tools) = body["tools"].as_array_mut() {
+                tools.push(json!({ "type": "web_search" }));
+            }
+        }
         // A step with no tools says nothing about them: OpenAI refuses a
         // `tool_choice` without `tools` to choose from.
         if body["tools"].as_array().is_some_and(Vec::is_empty) {
@@ -138,7 +154,8 @@ impl ModelRuntime for OpenAiResponsesRuntime {
 /// What a 400 asks to take out of the request, nicest part first: the
 /// thinking's summary (an organization OpenAI hasn't verified can't have
 /// one), the thinking itself (a model that takes no effort, or not this
-/// one), the output cap. `None`: nothing optional is to blame, and the
+/// one), the output cap, its own web search (a model that takes none).
+/// `None`: nothing optional is to blame, and the
 /// refusal is the step's answer.
 fn optional_to_drop(body: &Value, refused: &str) -> Option<&'static str> {
     let v: Value = serde_json::from_str(refused).unwrap_or(Value::Null);
@@ -152,9 +169,29 @@ fn optional_to_drop(body: &Value, refused: &str) -> Option<&'static str> {
         Some("reasoning")
     } else if has("/max_output_tokens") && names("max_output_tokens") {
         Some("max_output_tokens")
+    } else if said.contains("web_search") && body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["type"] == "web_search")) {
+        Some("web_search")
     } else {
         None
     }
+}
+
+/// Take OpenAI's own web search out of the request, and tell the model, which
+/// would otherwise answer from memory as if it had looked.
+fn drop_web_search(body: &mut Value) {
+    let none_left = body["tools"].as_array_mut().is_some_and(|tools| {
+        tools.retain(|t| t["type"] != "web_search");
+        tools.is_empty()
+    });
+    if none_left {
+        if let Some(o) = body.as_object_mut() {
+            for k in ["tools", "tool_choice", "parallel_tool_calls"] {
+                o.remove(k);
+            }
+        }
+    }
+    let said = body["instructions"].as_str().unwrap_or("").trim_end().to_string();
+    body["instructions"] = json!(format!("{said}\n\n{NO_OWN_SEARCH}").trim_start());
 }
 
 impl OpenAiResponsesRuntime {
@@ -184,6 +221,10 @@ impl OpenAiResponsesRuntime {
                     Some("summary") => {
                         tracing::warn!("harness: openai 400 on the thinking summary — asking again without it");
                         if let Some(r) = body["reasoning"].as_object_mut() { r.remove("summary"); }
+                    }
+                    Some("web_search") => {
+                        tracing::warn!("harness: openai 400 on its web search — asking again without it");
+                        drop_web_search(&mut body);
                     }
                     Some(field) => {
                         tracing::warn!("harness: openai 400 on {field} — asking again without it");
@@ -366,6 +407,45 @@ mod tests {
         let events = run(rt).await;
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert!(events.iter().any(|e| matches!(e, ChatEvent::Failed(t) if t.starts_with("openai 400") && t.contains("does not exist"))));
+    }
+
+    /// ops 12-23: an OpenAI key searches with OpenAI's own web search, drawn on
+    /// the reply as it runs, beside the turn's own tools.
+    #[tokio::test]
+    async fn the_keys_own_web_search_is_offered_and_drawn() {
+        let (base, seen) = upstream(|_| {
+            (200, sse(&[
+                r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","queries":["nvda close"]}}}"#,
+                r#"{"type":"response.output_text.delta","delta":"138.81"}"#,
+                r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            ]))
+        })
+        .await;
+        let events = run(OpenAiResponsesRuntime::new("sk-test".into(), base, "gpt-6.3-astra".into()).with_web_search(true)).await;
+        let body = seen.lock().unwrap()[0].clone();
+        assert_eq!((&body["tools"][0]["name"], &body["tools"][1]), (&json!("Bash"), &json!({ "type": "web_search" })));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Ran(mafold_transcript::AgentEvent::ToolCall { name, input, .. }) if name == "WebSearch" && input["query"] == "nvda close")));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done(m) if m.content == "138.81")));
+    }
+
+    /// A model that takes no web search answers without it, and knows it
+    /// couldn't look.
+    #[tokio::test]
+    async fn a_refused_web_search_is_dropped_and_said() {
+        let (base, seen) = upstream(|b| {
+            if b["tools"].as_array().unwrap().iter().any(|t| t["type"] == "web_search") {
+                (400, r#"{"error":{"message":"Hosted tool 'web_search' is not supported with gpt-x.","type":"invalid_request_error","param":"tools","code":null}}"#.into())
+            } else {
+                (200, a_reply())
+            }
+        })
+        .await;
+        let events = run(OpenAiResponsesRuntime::new("sk-test".into(), base, "gpt-x".into()).with_web_search(true)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 1, "the turn's own tool stays");
+        assert_eq!(bodies[1]["instructions"], json!(format!("be kind\n\n{NO_OWN_SEARCH}")));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done(_))));
     }
 
     #[test]

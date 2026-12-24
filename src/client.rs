@@ -892,6 +892,22 @@ impl Client {
         .await
     }
 
+    /// A room's channel stacks (`{ stacks: [{id, title, conv_ids, pinned,
+    /// folded}] }`, `conv_ids` = channel ids). The chat list's own stacks are
+    /// the same routes without `chat_id`, so it is always sent here.
+    pub async fn channel_stacks(&self, chat_id: &str) -> Result<Value> {
+        self.post_idempotent("getStacks", json!({ "chat_id": chat_id })).await
+    }
+    /// `body` carries `chat_id`, and `id` for a stack that exists; a field left
+    /// out stays as it was. Answers `{ stack?, stacks }`, without `stack` when
+    /// it went away (fewer than two channels).
+    pub async fn save_channel_stack(&self, body: Value) -> Result<Value> {
+        self.post("saveStack", body).await
+    }
+    pub async fn delete_channel_stack(&self, chat_id: &str, id: &str) -> Result<Value> {
+        self.post("deleteStack", json!({ "chat_id": chat_id, "id": id })).await
+    }
+
     pub async fn list_installs(&self, conv: &str) -> Result<Value> {
         self.post("listInstalls", json!({ "conversation_id": conv }))
             .await

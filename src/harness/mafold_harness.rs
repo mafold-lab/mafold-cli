@@ -71,6 +71,13 @@ enum Engine {
     Codex(Arc<CodexFuel>, String),
 }
 
+/// Told to a model that searches on its owner's own key — what the server's
+/// search says of itself (mafold-api `websearch.rs`), without the wallet.
+const KEY_SEARCH: &str = "WEB: you can search the web, billed to your owner's own API key. Search when the answer turns on \
+     anything current (prices, releases, news, who holds a job, whether something still exists) rather than answering from \
+     memory; as often as the answer needs, not more. Check each result's date against today before calling it recent, and \
+     link the pages an answer rests on. If a search fails or finds nothing, say so.";
+
 /// OpenCode Go's OpenAI-compatible door (models.dev, provider `opencode-go`).
 const GO_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 
@@ -172,6 +179,18 @@ impl Fuel {
             .map(|(_, v)| v.trim().to_string())
             .filter(|v| !v.is_empty())?;
         Some(Fuel::Go { key, base: dev_base(env, "MAFOLD_DEV_GO_BASE") })
+    }
+
+    /// The owner's own key searches the web on its own bill (ops 12-23): on
+    /// Anthropic's and OpenAI's own APIs, which have a search. An address that
+    /// only speaks their format may have none — there the server's search
+    /// stays, on the owner's wallet.
+    fn key_searches(&self) -> bool {
+        match self {
+            Fuel::Key { format: KeyFormat::Anthropic, base, .. } => mafold_harness::anthropic::is_anthropic(base),
+            Fuel::Key { format: KeyFormat::OpenAi, base, .. } => mafold_harness::responses::speaks_responses(base),
+            Fuel::Wallet(_) | Fuel::Go { .. } => false,
+        }
     }
 }
 
@@ -419,6 +438,9 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // What the turn runs on: the owner's Claude Code login here, or their
     // Codex login, when the daemon says so; else the wallet's key, the owner's
     // Go key or their own.
+    let key_searches = !mount.guest && Fuel::from_env(&env).is_some_and(|f| f.key_searches())
+        && !crate::fuel::claude_in(&env)
+        && !crate::fuel::codex_in(&env);
     let engine = if crate::fuel::claude_in(&env) {
         Engine::Claude(claude_fuel::claude_model(model.as_deref()))
     } else if crate::fuel::codex_in(&env) {
@@ -435,7 +457,9 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
             // The owner's own key in Anthropic's format goes to `/v1/messages`
             // (runtime #2); in OpenAI's, to the same door as the others.
             Fuel::Key { format: KeyFormat::Anthropic, key, base } => match own_key(model.as_deref()) {
-                Ok(m) => Engine::Anthropic(AnthropicRuntime::new(key, base, m).with_reasoning_effort(effort.clone())),
+                Ok(m) => {
+                    Engine::Anthropic(AnthropicRuntime::new(key, base, m).with_reasoning_effort(effort.clone()).with_web_search(key_searches))
+                }
                 Err(out) => return Ok(out),
             },
             // On OpenAI's own API, the Responses API: there a tool turn keeps
@@ -443,7 +467,9 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
             // thinking is off — or outright (harry 11-29, gpt-6.2-astra).
             Fuel::Key { format: KeyFormat::OpenAi, key, base } if mafold_harness::responses::speaks_responses(&base) => {
                 match own_key(model.as_deref()) {
-                    Ok(m) => Engine::Responses(OpenAiResponsesRuntime::new(key, base, m).with_reasoning_effort(effort.clone())),
+                    Ok(m) => {
+                        Engine::Responses(OpenAiResponsesRuntime::new(key, base, m).with_reasoning_effort(effort.clone()).with_web_search(key_searches))
+                    }
                     Err(out) => return Ok(out),
                 }
             }
@@ -528,7 +554,11 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         // the owner's wallet (`server_tools`) — but on a plan that searches
         // of its own (Codex's web search, Claude Code's WebSearch), the
         // plan's search, which nobody's wallet pays for (ops 12-05).
-        let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_));
+        // The owner's own key does too, on the API it came from.
+        let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_)) || key_searches;
+        if key_searches {
+            plugins.push(Arc::new(PersonaPlugin::new(KEY_SEARCH)));
+        }
         if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
             if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, copies.to_path_buf()).await {
                 plugins.push(Arc::new(server));
@@ -787,11 +817,14 @@ fn prompt_print(system: &str) -> String {
 /// - every tool call answered — one the turn ended before running (Stop, a
 ///   failure) gets a result saying so, or the next request is refused;
 /// - tool output of earlier exchanges cut to [`OLD_RESULT_CHARS`];
+/// - pages Anthropic's own search read in a step taken out
+///   ([`mafold_harness::anthropic::forget_own_blocks`]);
 /// - the oldest exchanges dropped, whole, past [`KEEP_CHARS`].
 fn tidy(messages: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     let mut owed: Vec<String> = Vec::new();
-    for m in messages {
+    for mut m in messages {
+        mafold_harness::anthropic::forget_own_blocks(&mut m);
         let role = m["role"].as_str().unwrap_or("").to_string();
         if role == "tool" {
             let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
@@ -1957,6 +1990,37 @@ export default harness({
         assert!(matches!(Fuel::from_env(&own_key("openai", "https://api.openai.com/v1")), Some(Fuel::Key { format: KeyFormat::OpenAi, .. })));
         assert_eq!(Fuel::from_env(&env(&[(crate::fuel::OWN_KEY_ENV, "sk-own-1")])), None, "a key with no Base URL runs nothing");
         assert!(!format!("{:?}", Fuel::from_env(&own_key("openai", "https://x/v1")).unwrap()).contains("sk-own-1"));
+    }
+
+    /// Whose search a turn on the owner's own key uses: the key's, on
+    /// Anthropic's and OpenAI's own APIs; the server's, behind any other
+    /// address and on every other fuel.
+    #[test]
+    fn a_key_searches_only_on_the_api_it_came_from() {
+        let searches = |format: &str, base: &str| Fuel::from_env(&own_key(format, base)).unwrap().key_searches();
+        assert!(searches("anthropic", "https://api.anthropic.com"));
+        assert!(searches("openai", "https://api.openai.com/v1"));
+        assert!(!searches("anthropic", "https://proxy.example"));
+        assert!(!searches("openai", "https://proxy.example/v1"));
+        assert!(!searches("openai", "https://api.anthropic.com/v1"), "OpenAI's format at Anthropic has no search");
+        assert!(!Fuel::Go { key: "k".into(), base: None }.key_searches());
+    }
+
+    /// Behind a shared or resold address a key's turn still gets the server's
+    /// search, asked for as before.
+    #[tokio::test]
+    async fn a_key_behind_another_address_keeps_the_servers_search() {
+        let work = folder("own-key-search");
+        let (api, calls) = server(false).await;
+        let (base, bodies) = model(vec![says("Hi.")]).await;
+        let mut t = turn(&work, &surface("own-key-search"), None, "hi", own_key("openai", &base));
+        t.model = Some("gpt-6-astra".into());
+        t.client = Some(Client::new(api, "mb_probe".into()));
+        let (out, _) = drive(t).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(calls.lock().unwrap()[0].1["search"], true);
+        let system = bodies.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(system.contains("@owner's wallet") && !system.contains(KEY_SEARCH), "{system}");
     }
 
     /// An OpenAI-format key of the owner's: the turn goes to its Base URL on

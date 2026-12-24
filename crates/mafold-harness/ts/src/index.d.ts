@@ -278,7 +278,8 @@ export interface Hooks {
    */
   "inbox/wake": (ask: WakeAsk, ctx: Ctx) => Maybe<boolean>;
   /**
-   * Before anything else, the reply's bubble included: `false` turns the
+   * Before anything else, the reply's bubble and a place in line behind a
+   * running reply included: `false` turns the
    * message down — no reply is posted, nothing kept, and the chat never shows
    * one being written. Not in a turn yet: `ctx.turn` has the prompt (what was
    * said, attachments named but not fetched), sender, guest, conv, channel

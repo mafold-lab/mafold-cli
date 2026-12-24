@@ -83,7 +83,7 @@ export default harness({
 
 ## Past one turn
 
-- **Turning a message down.** A `turn/admit` hook that returns `false` declines it. No reply is posted, nothing is kept in the session, and the chat never shows a reply being written: the hook is asked before the bubble opens. There is no turn yet, so `ctx.turn` has the prompt, sender, guest, conversation, channel and thread, and the store, settings and Mafold API work, but the model, tools and reply don't. A hook that throws is asked again inside the turn, with the bubble open.
+- **Turning a message down.** A `turn/admit` hook that returns `false` declines it. No reply is posted, nothing is kept in the session, and the chat never shows a reply being written: the hook is asked before the bubble opens, and before the message is put in line behind a reply that is still running. There is no turn yet, so `ctx.turn` has the prompt, sender, guest, conversation, channel and thread, and the store, settings and Mafold API work, but the model, tools and reply don't. A hook that throws is asked again inside the turn, with the bubble open.
   ```ts
   api.on("turn/admit", (ctx) => ctx.turn.sender !== "mallory")
   ```

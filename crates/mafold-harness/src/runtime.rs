@@ -180,6 +180,11 @@ pub struct TurnMsg {
 /// shared with the daemon's codex driver — see its definition.
 pub use mafold_transcript::failure::NO_VISIBLE_OUTPUT;
 
+/// What a model is told when its key's own web search was refused and the step
+/// goes on without it.
+pub(crate) const NO_OWN_SEARCH: &str = "WEB: the web search of this API key is turned off or not available for this model, so you can't \
+     search the web on this turn. If the answer turns on anything current, say so rather than answering from memory.";
+
 /// Whether a silent completion that stopped for `stop_reason` is one the model
 /// can be asked to finish: it ended its turn (`end_turn`, `stop_sequence`), or
 /// the runtime doesn't say why (`None` — most providers). Not a `refusal`:

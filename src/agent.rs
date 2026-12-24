@@ -4255,6 +4255,7 @@ async fn intro_turn(
         // An intro answers nobody's message — it is never billed.
         None,
         false,
+        false,
         None,
         settles,
         None,
@@ -6155,7 +6156,43 @@ async fn connect_and_run(
             // Everything below opens a reply — so first, the one running here.
             // Not the wallet's refusal: that is a sentence, not a reply, and it
             // is owed now.
+            let mut admitted = false;
             if !not_the_wallets {
+                // …but the agent's own plugins first, when something is running
+                // here or about to be: they may not take the message at all
+                // (`turn/admit`), and one they turn down has no reply to wait
+                // for — not to be told it is in line, nor put into a reply that
+                // isn't its. (@miu said «⏳ 我还在跑…» to people whose words she
+                // reads by herself, ops 12-24 «这种不要发».) With the surface
+                // free, `handle` asks, as ever.
+                let busy = {
+                    let states = chat_states.lock().await;
+                    states
+                        .get(&chat_id)
+                        .is_some_and(|st| line_ahead(st, arrived.order, channel_id.as_deref(), thread_root.as_deref()).is_some())
+                };
+                if busy && plugins_may_say(harness.id()) {
+                    let cc = TurnConfig::fetch(&client, &chat_id, channel_id.as_deref(), Some(&turn_sender), &oc).await;
+                    let pinned = workdirs.lock().await.get(&session_key(&chat_id, channel_id.as_deref())).cloned();
+                    let (dir, ..) = resolve_turn_workdir(pinned.as_deref(), cc.cwd.as_deref(), None, &workdir);
+                    let room = recent_group_context(&client, &chat_id, &me_user, &turn_sender, &trigger_id, thread_root.as_deref(), channel_id.as_deref(), &mut Vec::new(), None, None, &mut None, false).await;
+                    let said = with_msg_id(&trigger_id, mafold_transcript::render::strip_transcript_cards(&said_as));
+                    let guest_of = words_guest.then(|| guest_key(&turn_sender, relayed_for.as_deref()));
+                    let surface = guest_tag(surface_tag(&me_user, &chat_id, channel_id.as_deref()), guest_of.as_deref());
+                    let about = serde_json::json!({
+                        "prompt": said_so_far(room.as_deref(), &said, &attachments),
+                        "conv": chat_id, "channel": channel_id, "thread": thread_root,
+                        "session": "", "draft": "", "sender": turn_sender, "guest": words_guest,
+                    });
+                    let reads = reads_for(&turn_sender, relayed_for.as_deref()).await;
+                    match plugins_take(&client, &me_user, harness.id(), &dir, &chat_id, &surface, &reads, about).await {
+                        Some(false) => {
+                            println!("· the agent declined the message in chat {chat_id} — no message");
+                            return;
+                        }
+                        said => admitted = said == Some(true),
+                    }
+                }
                 // In order: a message of theirs that came in just before this
                 // one and is still opening its draft is the running turn this
                 // one belongs to — it just isn't in `turns` yet.
@@ -6414,6 +6451,7 @@ async fn connect_and_run(
                     relayed_for.as_deref(), group_context.clone(), NO_PHOTOS,
                     // Deciding answers nobody yet: nothing to bill.
                     None, false,
+                    false,
                     None,
                     None,
                     // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
@@ -6562,6 +6600,7 @@ async fn connect_and_run(
                     // wallet's, on the owner's queued message (above).
                     if first { Some(trigger_id.as_str()) } else { queued.as_deref() },
                     sender_pays,
+                    first && admitted,
                     None,
                     None,
                     None,
@@ -10787,7 +10826,7 @@ fn resume_turns(
                     &client, &j.workdir, j.workdir_ns, None, &bot, &j.chat, j.thread.as_deref(),
                     j.channel.as_deref(), &prompt, &[], &sessions, &coord, &chat_states, &harness,
                     j.model.clone(), j.effort.clone(), j.thinking, j.system.clone(), j.account.clone(),
-                    &j.sender, j.relayed_for.as_deref(), None, &[], queued.as_deref(), j.pays, r, j.settles.as_deref(),
+                    &j.sender, j.relayed_for.as_deref(), None, &[], queued.as_deref(), j.pays, false, r, j.settles.as_deref(),
                     None,
                 )
                 .await
@@ -11153,6 +11192,11 @@ fn said_so_far(room: Option<&str>, prompt: &str, attachments: &[InAttachment]) -
     out
 }
 
+/// Whether this agent runs a loop whose plugins could turn a message down.
+fn plugins_may_say(harness: &str) -> bool {
+    is_mafold_harness(harness) && crate::flags::enabled(crate::harness::ts_loop::FLAG)
+}
+
 /// Whether the agent's plugins take the message `about` tells of
 /// (`ts_loop::admit`). `None` = none of them says, or they couldn't be asked:
 /// the turn runs, and asks for itself.
@@ -11168,7 +11212,7 @@ async fn plugins_take(
     about: serde_json::Value,
 ) -> Option<bool> {
     use crate::harness::{computer, ts_loop};
-    if !is_mafold_harness(harness) || !crate::flags::enabled(ts_loop::FLAG) {
+    if !plugins_may_say(harness) {
         return None;
     }
     let entry = ts_loop::entry(workdir)?;
@@ -11234,6 +11278,9 @@ async fn handle(
     // them for it. With a trigger, that makes the turn a BILLED one, which
     // nobody else's words may ride in (`TurnHandle::pays`).
     sender_pays: bool,
+    // The agent's plugins took this message already (`turn/admit`), while it
+    // waited behind another reply: they aren't asked twice.
+    admitted: bool,
     // A turn the previous daemon process was killed in the middle of, being
     // picked back up (`resume_turns`): it runs in the bubble it already has,
     // on the session that holds what it did — or, with nothing on screen yet,
@@ -11344,6 +11391,7 @@ async fn handle(
     // before anything is started or shown for it, so a message they don't take
     // never opens a bubble that then goes.
     let takes = match (&resumed, &update) {
+        _ if admitted => Some(true),
         (None, None) => {
             let about = serde_json::json!({
                 "prompt": said_so_far(group_context.as_deref(), prompt, attachments),
@@ -13738,6 +13786,7 @@ fn arm_bg_wakeup(
                         &by, relayed.as_deref(), None, &[],
                         None,
                         false,
+                        false,
                         None,
                         None,
                         None,
@@ -14219,6 +14268,7 @@ async fn deliver_update(
             // the person a bot relayed), in their session and their surface.
             &by, relayed.as_deref(), None, &[],
             None,
+            false,
             false,
             None,
             None,

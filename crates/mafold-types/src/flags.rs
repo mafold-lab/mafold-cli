@@ -440,6 +440,22 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone, Daemon],
         server: NotRead,
     },
+    // One copy per picture (`.docs/thumbnail-v1.md` §3.6, ops 12-24 «没有勾选原图,
+    // 是否传一个压缩版就够了呢» → «长边 1280»).
+    FlagMeta {
+        key: "onePhoto",
+        default: false,
+        dev_default: false,
+        label: "Pictures: send one light copy",
+        description: "A picture sent in a chat goes up as one ≤1280 lossy copy (never under 720 on its \
+                      short side), screenshots too, with nothing beside it; ticking Original sends the \
+                      picked file as well. Needs thumbSend, and photoSmall does nothing with it. Off = \
+                      the ≤2560 view, screenshots untouched.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
     // Inline media in replies (`.docs` design: 回复嵌图方案稿 v4): open_url lists
     // a page's pictures, `unfurlUrl` answers, and the media/cite cards are
     // offered to agents.
@@ -1046,6 +1062,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[],
         server: ClosedWithoutRecord,
     },
+    // The Christmas pop-up (fei_pota 12-24, ops 「两条都没问题, 开到Dec 31」).
+    // Seasonal: the clients stop at the end of December 31 by themselves;
+    // after it this flag, the marks and the windows come out.
+    FlagMeta {
+        key: "christmasCard",
+        default: false,
+        dev_default: false,
+        label: "Christmas pop-up, once per account",
+        description: "Until the end of December 31, someone opening the app gets one window: \
+                      Mafold wishes you a Merry Christmas. Open puts Mafold's Christmas card \
+                      in their chat with @mafold and goes there; Not now says any of their \
+                      agents can send it later. Once per account, on whichever device \
+                      (`recordTutorialEvent` `christmas.seen`). An account still owed the \
+                      onboarding modal gets that first.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // The 新朋友 card (ops 10-24 design, built 10-30): a new account's way to
     // its first AI and its first friend, at the end of the chat list. Gone for
     // good once closed, once both are done, or once the list holds 9 chats —
@@ -1544,6 +1579,27 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       Off = no stacks drawn, and rows drag and long-press as before.",
         owner: "ops",
         added: "2026-11",
+        clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-24 «channelpicker我想做一个channelstack的功能», picks on the demo:
+    // the whole group sees the same stacks; folded, a pile of # tiles.
+    FlagMeta {
+        key: "channelStacks",
+        default: false,
+        dev_default: true,
+        label: "Channel picker: stacks",
+        description: "In a chat's # picker, channels go together in stacks, by the chat list's \
+                      rules: drag one onto another and name it, drop one on a stack to add it, \
+                      drag it out to take it out, or \"Add to stack\" in its menu. The stacks are \
+                      the room's: whoever may pin a channel there sorts them and everyone sees \
+                      the same ones; folded or open is each person's own, and a stack somebody \
+                      else made starts folded. Folded, it is one row with a pile of # tiles and \
+                      its channels' unread added up. + on an open one makes a channel in it, and \
+                      search finds channels by their stack's name. On the phone a channel is held \
+                      to be dragged. Off = the flat list as before.",
+        owner: "ops",
+        added: "2026-12",
         clients: &[Web, Phone],
         server: NotRead,
     },

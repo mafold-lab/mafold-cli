@@ -453,7 +453,7 @@ enum Cmd {
         #[arg(long)]
         clear: bool,
     },
-    /// Manage a forum's channels (list/create/rename/close/pin/delete).
+    /// Manage a forum's channels (list/create/rename/close/pin/stack/delete).
     ///
     /// One piece of work, one channel: before you start a new topic in a chat,
     /// `list` its channels; if none fits, `create` one and do the work in it

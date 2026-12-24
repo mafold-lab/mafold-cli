@@ -17,7 +17,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use mafold_transcript::RunStats;
+use mafold_transcript::{AgentEvent, RunStats};
 use serde_json::{json, Value};
 
 use crate::runtime::{
@@ -60,6 +60,45 @@ pub struct AnthropicRuntime {
     /// [`apply_reasoning`] — for the Claude models that take it, nothing for
     /// any other model id behind an Anthropic-format proxy.
     reasoning_effort: Option<String>,
+    /// Anthropic's own web search and fetch go with the turn's tools
+    /// ([`OWN_TOOLS`]): searching on this key's bill, not on a wallet.
+    web_search: bool,
+}
+
+/// Anthropic's web search and page fetch, run by the API inside a step. The
+/// plain versions: the later ones filter results in a code sandbox of
+/// Anthropic's, which not every model takes.
+const OWN_TOOLS: [(&str, &str); 2] = [("web_search", "web_search_20250305"), ("web_fetch", "web_fetch_20250910")];
+
+/// About how much of one page `web_fetch` reads into the context, in tokens.
+const FETCH_TOKENS: u32 = 20_000;
+
+/// How often one step may go on after `pause_turn` — Anthropic's word for "ten
+/// rounds of my own tools, send this back and I'll go on".
+const MAX_PAUSES: usize = 5;
+
+/// The `reasoning_details` type of a step that used Anthropic's own tools: its
+/// blocks as they came, in order ([`Blocks`]).
+const OWN_BLOCKS: &str = "anthropic.blocks";
+
+/// Whether `base_url` is Anthropic's own API — where a key can search the
+/// web, as opposed to the proxies that only speak its format.
+pub fn is_anthropic(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim()).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).as_deref() == Some("api.anthropic.com")
+}
+
+/// Take a step's own-tool blocks off a message a host keeps past its turn.
+/// They hold whole pages, sealed for the organization that searched: kept,
+/// they would crowd out the conversation, and a refusal after the owner
+/// changes keys would repeat on every turn. The words the step said stay.
+pub fn forget_own_blocks(message: &mut Value) {
+    let Some(details) = message.get_mut("reasoning_details").and_then(Value::as_array_mut) else { return };
+    details.retain(|d| d["type"] != OWN_BLOCKS);
+    if details.is_empty() {
+        if let Some(m) = message.as_object_mut() {
+            m.remove("reasoning_details");
+        }
+    }
 }
 
 impl AnthropicRuntime {
@@ -75,6 +114,7 @@ impl AnthropicRuntime {
             url: messages_url(&base_url),
             max_tokens: None,
             reasoning_effort: None,
+            web_search: false,
         }
     }
 
@@ -92,6 +132,12 @@ impl AnthropicRuntime {
 
     pub fn with_max_tokens(mut self, n: Option<u32>) -> Self {
         self.max_tokens = n.filter(|n| *n > 0);
+        self
+    }
+
+    /// Offer Anthropic's own web search and fetch alongside the turn's tools.
+    pub fn with_web_search(mut self, on: bool) -> Self {
+        self.web_search = on;
         self
     }
 
@@ -153,6 +199,10 @@ impl AnthropicRuntime {
         let effort = effort_for(self.reasoning_effort.as_deref(), &model);
         let mut body = request_body(&model, messages, tools, self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS));
         apply_reasoning(&mut body, &model, effort.as_deref());
+        if self.web_search {
+            offer_own_tools(&mut body);
+        }
+        let own_tools = self.web_search;
         let label = self.label();
 
         Box::pin(async_stream::stream! {
@@ -168,105 +218,129 @@ impl AnthropicRuntime {
                     .await
                 }
             };
-            let mut resp = match send(&body).await {
-                Ok(r) => r,
-                Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
-            };
-            // The optional asks, dropped one at a time on a 400 that names
-            // them — thinking harder and a bigger cap are niceties, the reply
-            // is not. A 400 about anything else is the answer.
-            for _ in 0..2 {
-                if resp.status() != reqwest::StatusCode::BAD_REQUEST {
-                    break;
-                }
-                let st = resp.status();
-                let t = resp.text().await.unwrap_or_default();
-                let lower = t.to_ascii_lowercase();
-                let dropped = if body.get("thinking").is_some() && ["thinking", "effort", "output_config"].iter().any(|w| lower.contains(w)) {
-                    tracing::warn!("harness: anthropic 400 on thinking — retrying without it");
-                    if let Some(o) = body.as_object_mut() { o.remove("thinking"); o.remove("output_config"); }
-                    true
-                } else if lower.contains("max_tokens") && body["max_tokens"].as_u64().is_some_and(|n| n > SMALL_MAX_TOKENS as u64) {
-                    tracing::warn!("harness: anthropic 400 on max_tokens — retrying at {SMALL_MAX_TOKENS}");
-                    body["max_tokens"] = json!(SMALL_MAX_TOKENS);
-                    true
-                } else {
-                    false
-                };
-                if !dropped {
-                    yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {}", refusal(&t, &key))));
-                    return;
-                }
-                resp = match send(&body).await {
+            // A step is one request, unless Anthropic pauses it to be sent
+            // back (`pause_turn`): then it goes on in the next.
+            let mut so_far: Option<TurnMsg> = None;
+            let mut pauses = 0;
+            loop {
+                let mut resp = match send(&body).await {
                     Ok(r) => r,
                     Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
                 };
-            }
-            if !resp.status().is_success() {
-                let st = resp.status();
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let t = resp.text().await.unwrap_or_default();
-                let said = refusal(&t, &key);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                if let Some((kind, resets_at)) = quota_signal(st.as_u16(), retry_after.as_deref(), &t, now) {
-                    yield Attempt::Event(ChatEvent::QuotaExhausted { kind, resets_at, detail: format!("{label} {st}: {said}") });
-                    return;
-                }
-                yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {said}")));
-                return;
-            }
-
-            let mut bytes = resp.bytes_stream().map_err(transport_error);
-            let mut read = StreamRead::new(&model, label);
-            let mut carry: Vec<u8> = Vec::new();
-            let mut last_pulse = Instant::now();
-            'read: loop {
-                let chunk = match StreamExt::next(&mut bytes).await {
-                    None => break,
-                    // Already said why it stopped: at most the last usage
-                    // frame is lost, and asking again would swap out the
-                    // answer the person just read.
-                    Some(Err(e)) if read.finished => {
-                        tracing::warn!("harness: {label} stream: {e} — after the reply was whole, keeping it");
+                // The optional asks, dropped one at a time on a 400 that names
+                // them — thinking harder and a bigger cap are niceties, the reply
+                // is not. A 400 about anything else is the answer.
+                for _ in 0..4 {
+                    if resp.status() != reqwest::StatusCode::BAD_REQUEST {
                         break;
                     }
-                    Some(Err(e)) => { yield Attempt::Broke(format!("{label} stream: {e}")); return; }
-                    Some(Ok(b)) => b,
+                    let st = resp.status();
+                    let t = resp.text().await.unwrap_or_default();
+                    let lower = t.to_ascii_lowercase();
+                    let dropped = if body.get("thinking").is_some() && ["thinking", "effort", "output_config"].iter().any(|w| lower.contains(w)) {
+                        tracing::warn!("harness: anthropic 400 on thinking — retrying without it");
+                        if let Some(o) = body.as_object_mut() { o.remove("thinking"); o.remove("output_config"); }
+                        true
+                    } else if lower.contains("max_tokens") && body["max_tokens"].as_u64().is_some_and(|n| n > SMALL_MAX_TOKENS as u64) {
+                        tracing::warn!("harness: anthropic 400 on max_tokens — retrying at {SMALL_MAX_TOKENS}");
+                        body["max_tokens"] = json!(SMALL_MAX_TOKENS);
+                        true
+                    } else if drop_own_tool(&mut body, &lower) {
+                        tracing::warn!("harness: anthropic 400 on its own web tools — retrying without");
+                        true
+                    } else {
+                        false
+                    };
+                    if !dropped {
+                        yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {}", refusal(&t, &key))));
+                        return;
+                    }
+                    resp = match send(&body).await {
+                        Ok(r) => r,
+                        Err(e) => { yield Attempt::Event(ChatEvent::Failed(format!("{label}: {}", transport_error(e)))); return; }
+                    };
+                }
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let t = resp.text().await.unwrap_or_default();
+                    let said = refusal(&t, &key);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    if let Some((kind, resets_at)) = quota_signal(st.as_u16(), retry_after.as_deref(), &t, now) {
+                        yield Attempt::Event(ChatEvent::QuotaExhausted { kind, resets_at, detail: format!("{label} {st}: {said}") });
+                        return;
+                    }
+                    yield Attempt::Event(ChatEvent::Failed(format!("{label} {st}: {said}")));
+                    return;
+                }
+
+                let mut bytes = resp.bytes_stream().map_err(transport_error);
+                let mut read = StreamRead::new(&model, label);
+                if own_tools { read.blocks = Some(Blocks { goes_on: so_far.is_some(), ..Blocks::default() }); }
+                let mut carry: Vec<u8> = Vec::new();
+                let mut last_pulse = Instant::now();
+                'read: loop {
+                    let chunk = match StreamExt::next(&mut bytes).await {
+                        None => break,
+                        // Already said why it stopped: at most the last usage
+                        // frame is lost, and asking again would swap out the
+                        // answer the person just read.
+                        Some(Err(e)) if read.finished => {
+                            tracing::warn!("harness: {label} stream: {e} — after the reply was whole, keeping it");
+                            break;
+                        }
+                        Some(Err(e)) => { yield Attempt::Broke(format!("{label} stream: {e}")); return; }
+                        Some(Ok(b)) => b,
+                    };
+                    carry.extend_from_slice(&chunk);
+                    while let Some(pos) = carry.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = carry.drain(..=pos).collect();
+                        let shown = read.feed(String::from_utf8_lossy(&line).trim());
+                        if read.broke.is_some() {
+                            break 'read;
+                        }
+                        for ev in shown.events {
+                            yield Attempt::Event(ev);
+                        }
+                        if shown.progressed && last_pulse.elapsed() >= PULSE_EVERY {
+                            last_pulse = Instant::now();
+                            yield Attempt::Event(ChatEvent::Pulse);
+                        }
+                    }
+                }
+                if read.broke.is_none() && !carry.is_empty() {
+                    let shown = read.feed(String::from_utf8_lossy(&carry).trim());
+                    if read.broke.is_none() {
+                        for ev in shown.events {
+                            yield Attempt::Event(ev);
+                        }
+                    }
+                }
+                let m = match read.finish() {
+                    Ok(m) => m,
+                    Err(why) => { yield Attempt::Broke(why); return; }
                 };
-                carry.extend_from_slice(&chunk);
-                while let Some(pos) = carry.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = carry.drain(..=pos).collect();
-                    let shown = read.feed(String::from_utf8_lossy(&line).trim());
-                    if read.broke.is_some() {
-                        break 'read;
+                let paused = m.stop_reason.as_deref() == Some("pause_turn") && pauses < MAX_PAUSES;
+                let blocks = own_blocks(&json!({ "reasoning_details": m.reasoning }));
+                let m = match so_far.take() {
+                    Some(earlier) => joined(earlier, m),
+                    None => m,
+                };
+                match (paused, blocks) {
+                    (true, Some(blocks)) => {
+                        pauses += 1;
+                        go_on(&mut body, blocks);
+                        so_far = Some(m);
                     }
-                    for ev in shown.events {
-                        yield Attempt::Event(ev);
-                    }
-                    if shown.progressed && last_pulse.elapsed() >= PULSE_EVERY {
-                        last_pulse = Instant::now();
-                        yield Attempt::Event(ChatEvent::Pulse);
-                    }
+                    _ => { yield Attempt::Event(ChatEvent::Done(m)); return; }
                 }
-            }
-            if read.broke.is_none() && !carry.is_empty() {
-                let shown = read.feed(String::from_utf8_lossy(&carry).trim());
-                if read.broke.is_none() {
-                    for ev in shown.events {
-                        yield Attempt::Event(ev);
-                    }
-                }
-            }
-            match read.finish() {
-                Ok(m) => yield Attempt::Event(ChatEvent::Done(m)),
-                Err(why) => yield Attempt::Broke(why),
             }
         })
     }
@@ -288,6 +362,242 @@ fn refusal(body: &str, key: &str) -> String {
         })
         .unwrap_or_else(|| body.chars().take(400).collect());
     if key.len() >= 8 { said.replace(key, "[key]") } else { said }
+}
+
+// ───────────────────────────── its own tools ─────────────────────────────
+
+/// Add [`OWN_TOOLS`] to the request — but one the turn already has a tool by
+/// that name for: two of one name are a 400.
+fn offer_own_tools(body: &mut Value) {
+    if !body["tools"].is_array() {
+        body["tools"] = json!([]);
+    }
+    let Some(tools) = body["tools"].as_array_mut() else { return };
+    for (name, kind) in OWN_TOOLS {
+        if tools.iter().any(|t| t["name"] == name) {
+            continue;
+        }
+        let mut tool = json!({ "type": kind, "name": name });
+        if name == "web_fetch" {
+            tool["max_content_tokens"] = json!(FETCH_TOKENS);
+        }
+        tools.push(tool);
+    }
+}
+
+/// A 400 that names one of [`OWN_TOOLS`] — the organization's admin turned it
+/// off, or the model takes none: take that one out, and tell the model, which
+/// would otherwise answer from memory as if it had looked. `false`: it is
+/// about something else.
+fn drop_own_tool(body: &mut Value, refused: &str) -> bool {
+    for (name, kind) in OWN_TOOLS {
+        if !(refused.contains(name) || refused.contains(&name.replace('_', " "))) {
+            continue;
+        }
+        let Some(tools) = body["tools"].as_array_mut() else { return false };
+        let had = tools.len();
+        tools.retain(|t| t["type"] != kind);
+        if tools.len() == had {
+            continue;
+        }
+        if tools.is_empty() {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("tools");
+            }
+        }
+        if name == "web_search" {
+            let note = json!({ "type": "text", "text": crate::runtime::NO_OWN_SEARCH });
+            match body["system"].as_array_mut() {
+                Some(system) => system.push(note),
+                None => body["system"] = json!([note]),
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// A step's blocks as they came, when it used Anthropic's own tools
+/// (`OWN_BLOCKS`): sent back whole and in order, as Anthropic asks — a search
+/// result carries a seal that must come back untouched, and a search still
+/// owed its result (asked for beside a tool of ours) runs on the next request.
+fn own_blocks(m: &Value) -> Option<Vec<Value>> {
+    m["reasoning_details"].as_array()?.iter().find(|d| d["type"] == OWN_BLOCKS)?["blocks"].as_array().cloned()
+}
+
+/// The request that goes on with a paused step: everything it said so far, as
+/// the assistant's last message, and no user message after it.
+fn go_on(body: &mut Value, blocks: Vec<Value>) {
+    let Some(msgs) = body["messages"].as_array_mut() else { return };
+    match msgs.last_mut().filter(|m| m["role"] == "assistant").and_then(|m| m["content"].as_array_mut()) {
+        Some(said) => said.extend(blocks),
+        None => msgs.push(json!({ "role": "assistant", "content": blocks })),
+    }
+}
+
+/// Two requests of one paused step, as the one step they are.
+fn joined(earlier: TurnMsg, last: TurnMsg) -> TurnMsg {
+    let blocks: Vec<Value> = [&earlier, &last]
+        .into_iter()
+        .flat_map(|m| own_blocks(&json!({ "reasoning_details": m.reasoning })).unwrap_or_default())
+        .collect();
+    let mut stats = earlier.stats;
+    if stats.model_requests.is_none() {
+        let first = std::mem::take(&mut stats);
+        stats.add_request(&first);
+    }
+    stats.add_request(&last.stats);
+    TurnMsg {
+        content: earlier.content + &last.content,
+        calls: earlier.calls.into_iter().chain(last.calls).collect(),
+        tokens: earlier.tokens + last.tokens,
+        input_tokens: earlier.input_tokens + last.input_tokens,
+        reasoning: vec![json!({ "type": OWN_BLOCKS, "format": REASONING_FORMAT, "blocks": blocks })],
+        stats,
+        ..last
+    }
+}
+
+/// While a search is owed its result, the user message after it may hold tool
+/// results and nothing else (a 400 otherwise): what else was in it — a word
+/// said meanwhile, a picture — goes inside the last result.
+fn only_results_after_owed_search(msgs: &mut [Value]) {
+    for i in 1..msgs.len() {
+        let owed = msgs[i - 1]["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b["type"] == "server_tool_use" && !blocks.iter().any(|r| r["tool_use_id"] == b["id"])
+            })
+        });
+        if !owed || msgs[i]["role"] != "user" {
+            continue;
+        }
+        let Some(blocks) = msgs[i]["content"].as_array_mut() else { continue };
+        let (mut results, rest): (Vec<Value>, Vec<Value>) = std::mem::take(blocks).into_iter().partition(|b| b["type"] == "tool_result");
+        match results.last_mut() {
+            Some(last) if !rest.is_empty() => {
+                let mut inside = as_blocks(last["content"].take());
+                inside.extend(rest);
+                last["content"] = json!(inside);
+                *blocks = results;
+            }
+            _ => {
+                results.extend(rest);
+                *blocks = results;
+            }
+        }
+    }
+}
+
+/// The blocks of one message as they stream, whole and in order, with the
+/// ones Anthropic runs itself drawn on the reply — the cards Claude Code's
+/// WebSearch and WebFetch draw.
+#[derive(Default)]
+struct Blocks {
+    open: BTreeMap<usize, (Value, String)>,
+    whole: BTreeMap<usize, Value>,
+    /// This request goes on with a paused step: its blocks belong after the
+    /// ones before the pause, whatever they are — words alone included.
+    goes_on: bool,
+}
+
+impl Blocks {
+    fn feed(&mut self, line: &str) -> Vec<AgentEvent> {
+        let Some(v) = line.strip_prefix("data:").and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok()) else {
+            return Vec::new();
+        };
+        let i = v["index"].as_u64().unwrap_or(0) as usize;
+        match v["type"].as_str().unwrap_or("") {
+            "content_block_start" => {
+                let block = v["content_block"].clone();
+                let drawn = own_result(&block);
+                self.open.insert(i, (block, String::new()));
+                drawn
+            }
+            "content_block_delta" => {
+                let Some((block, json_so_far)) = self.open.get_mut(&i) else { return Vec::new() };
+                let d = &v["delta"];
+                let mut append = |field: &str| {
+                    let had = block[field].as_str().unwrap_or("").to_string();
+                    block[field] = json!(had + d[field].as_str().unwrap_or(""));
+                };
+                match d["type"].as_str().unwrap_or("") {
+                    "text_delta" => append("text"),
+                    "thinking_delta" => append("thinking"),
+                    "signature_delta" => append("signature"),
+                    "input_json_delta" => json_so_far.push_str(d["partial_json"].as_str().unwrap_or("")),
+                    "citations_delta" => match block["citations"].as_array_mut() {
+                        Some(all) => all.push(d["citation"].clone()),
+                        None => block["citations"] = json!([d["citation"]]),
+                    },
+                    _ => {}
+                }
+                Vec::new()
+            }
+            "content_block_stop" => {
+                let Some((mut block, written)) = self.open.remove(&i) else { return Vec::new() };
+                if !written.is_empty() {
+                    block["input"] = serde_json::from_str::<Value>(&written).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                }
+                let drawn = own_call(&block);
+                self.whole.insert(i, block);
+                drawn
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// All of them — `None` when Anthropic ran nothing of its own: then the
+    /// step goes back the way every other does.
+    fn take(self) -> Option<Vec<Value>> {
+        // An empty text block may come down but may not go up (a 400).
+        let blocks: Vec<Value> = self.whole.into_values().filter(|b| b["type"] != "text" || b["text"] != "").collect();
+        let ran_its_own = blocks.iter().any(|b| b["type"] == "server_tool_use" || b["type"].as_str().is_some_and(is_own_result));
+        (self.goes_on || ran_its_own).then_some(blocks)
+    }
+}
+
+/// The result blocks of [`OWN_TOOLS`]; `tool_result` is ours to send, and
+/// never comes down.
+fn is_own_result(kind: &str) -> bool {
+    kind.ends_with("_tool_result")
+}
+
+fn own_call(block: &Value) -> Vec<AgentEvent> {
+    if block["type"] != "server_tool_use" {
+        return Vec::new();
+    }
+    let name = match block["name"].as_str().unwrap_or("") {
+        "web_search" => "WebSearch",
+        "web_fetch" => "WebFetch",
+        other => other,
+    };
+    vec![AgentEvent::ToolCall {
+        id: block["id"].as_str().unwrap_or("").to_string(),
+        name: name.to_string(),
+        input: block["input"].clone(),
+    }]
+}
+
+fn own_result(block: &Value) -> Vec<AgentEvent> {
+    if !block["type"].as_str().is_some_and(is_own_result) {
+        return Vec::new();
+    }
+    let id = block["tool_use_id"].as_str().unwrap_or("").to_string();
+    let content = &block["content"];
+    // A failure comes on a 200, as an object in place of the results.
+    if let Some(code) = content["error_code"].as_str() {
+        return vec![AgentEvent::ToolResult { id: id.clone(), text: code.to_string() }, AgentEvent::ToolStatus { id, failed: true }];
+    }
+    let line = |r: &Value| match (r["title"].as_str(), r["url"].as_str()) {
+        (Some(title), Some(url)) => Some(format!("{title} — {url}")),
+        (None, Some(url)) => Some(url.to_string()),
+        _ => None,
+    };
+    let text = match content.as_array() {
+        Some(found) => found.iter().filter_map(line).collect::<Vec<_>>().join("\n"),
+        None => line(&json!({ "title": content["content"]["title"], "url": content["url"] })).unwrap_or_default(),
+    };
+    vec![AgentEvent::ToolResult { id, text }]
 }
 
 // ───────────────────────────── going up ─────────────────────────────
@@ -332,13 +642,19 @@ fn to_messages(model: &str, messages: &[Value], tools: Option<&Value>, max_token
                 // Its own thinking first, byte for byte — Anthropic wants
                 // thinking ahead of text and tool_use, and the signature
                 // covers every byte.
-                let mut blocks = thinking_blocks(m);
+                let own = own_blocks(m);
+                let as_it_came = own.is_some();
+                let mut blocks = own.unwrap_or_else(|| thinking_blocks(m));
                 match to_content(content, false) {
+                    _ if as_it_came => {}
                     Value::String(t) if !t.is_empty() => blocks.push(json!({ "type": "text", "text": t })),
                     Value::Array(parts) => blocks.extend(parts),
                     _ => {}
                 }
                 for call in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                    if as_it_came && blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == call["id"]) {
+                        continue;
+                    }
                     let function = call.get("function").unwrap_or(call);
                     let input = function
                         .get("arguments")
@@ -380,6 +696,7 @@ fn to_messages(model: &str, messages: &[Value], tools: Option<&Value>, max_token
             _ => msgs.push(json!({ "role": role, "content": blocks })),
         }
     }
+    only_results_after_owed_search(&mut msgs);
     // An empty block list is a 400 ("all messages must have non-empty
     // content"); an empty string is what the router sends for nothing said.
     for m in &mut msgs {
@@ -690,6 +1007,8 @@ struct StreamRead {
     new_thought: bool,
     finished: bool,
     broke: Option<String>,
+    /// Kept when Anthropic's own tools are offered.
+    blocks: Option<Blocks>,
 }
 
 impl StreamRead {
@@ -708,6 +1027,7 @@ impl StreamRead {
             new_thought: false,
             finished: false,
             broke: None,
+            blocks: None,
         }
     }
 
@@ -727,6 +1047,9 @@ impl StreamRead {
 
     fn feed(&mut self, line: &str) -> Shown {
         let mut shown = Shown::default();
+        if let Some(blocks) = &mut self.blocks {
+            shown.events.extend(blocks.feed(line).into_iter().map(ChatEvent::Ran));
+        }
         let Some(frame) = parse_frame(line) else { return shown };
         match frame {
             Frame::Text(t) => {
@@ -821,6 +1144,9 @@ impl StreamRead {
                 context_basis: stats.input_tokens.map(|_| "last_request_input".into()),
                 ..stats
             };
+        }
+        if let Some(blocks) = self.blocks.and_then(Blocks::take) {
+            self.out.reasoning = vec![json!({ "type": OWN_BLOCKS, "format": REASONING_FORMAT, "blocks": blocks })];
         }
         self.out.calls = self.calls.into_iter().filter(|c| !c.name.is_empty()).collect();
         Ok(self.out)
@@ -1145,5 +1471,199 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, ChatEvent::Restart)), "what it showed is taken back");
         assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    // ── Anthropic's own web search ──
+
+    #[test]
+    fn only_anthropics_own_api_searches() {
+        assert!(is_anthropic("https://api.anthropic.com") && is_anthropic("https://API.anthropic.com/v1/"));
+        for other in ["https://proxy.example/anthropic", "https://api.anthropic.com.evil.example", "api.anthropic.com", ""] {
+            assert!(!is_anthropic(other), "{other}");
+        }
+    }
+
+    const USE: &str = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}"#;
+    const QUERY: &str = r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"nvda close\"}"}}"#;
+    const FOUND: &str = r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","title":"NVDA","url":"https://x.example/nvda","encrypted_content":"SEALED"}]}}"#;
+    const TEXT: &str = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+
+    fn stop(i: usize) -> String {
+        format!(r#"data: {{"type":"content_block_stop","index":{i}}}"#)
+    }
+
+    fn ended(reason: &str) -> String {
+        format!(r#"data: {{"type":"message_delta","delta":{{"stop_reason":"{reason}"}},"usage":{{"output_tokens":7}}}}"#)
+    }
+
+    fn started() -> &'static str {
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}"#
+    }
+
+    fn body_of(req: &str) -> Value {
+        serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    fn searcher(base: String) -> AnthropicRuntime {
+        AnthropicRuntime::new("k".into(), base, "claude-opus-5-6".into()).with_web_search(true)
+    }
+
+    /// The step that searched, then asked for a tool of ours: the search is
+    /// drawn as it runs, and the next request carries every block back as it
+    /// came — the seal on the results, the order, the citation, our call once.
+    #[tokio::test]
+    async fn a_search_is_drawn_and_goes_back_whole() {
+        let reply = sse(&[
+            started(),
+            TEXT,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Looking."}}"#,
+            &stop(0), USE, QUERY, &stop(1), FOUND, &stop(2),
+            r#"data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"138.81"}}"#,
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://x.example/nvda","encrypted_index":"IDX"}}}"#,
+            &stop(3),
+            r#"data: {"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+            &stop(4),
+            &ended("tool_use"),
+        ]);
+        let (base, seen) = upstream(vec![reply]).await;
+        let events = run(searcher(base)).await;
+        let drawn: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::Ran(AgentEvent::ToolCall { id, name, input }) => Some(format!("{id} {name} {}", input["query"])),
+                ChatEvent::Ran(AgentEvent::ToolResult { id, text }) => Some(format!("{id} {text}")),
+                ChatEvent::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, ["Looking.", "srv_1 WebSearch \"nvda close\"", "srv_1 NVDA — https://x.example/nvda", "138.81"]);
+
+        let sent = body_of(&seen.lock().unwrap()[0]);
+        assert_eq!(sent["tools"][1], json!({ "type": "web_search_20250305", "name": "web_search" }));
+        assert_eq!((&sent["tools"][0]["name"], &sent["tools"][2]["type"]), (&json!("Read"), &json!("web_fetch_20250910")));
+
+        let Some(ChatEvent::Done(m)) = events.last() else { panic!("no step") };
+        assert_eq!((m.content.as_str(), m.calls.len()), ("Looking.138.81", 1));
+        let mut said = crate::kernel::assistant_value(m);
+        let up = request_body("m", &[json!({ "role": "user", "content": "x" }), said.clone(), json!({ "role": "tool", "tool_call_id": "t1", "content": "A" })], None, 1000);
+        let back = up["messages"][1]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = back.iter().filter_map(|b| b["type"].as_str()).collect();
+        assert_eq!(kinds, ["text", "server_tool_use", "web_search_tool_result", "text", "tool_use"]);
+        assert_eq!(back[1]["input"], json!({ "query": "nvda close" }));
+        assert_eq!(back[2]["content"][0]["encrypted_content"], "SEALED");
+        assert_eq!(back[3]["citations"][0]["encrypted_index"], "IDX");
+        assert_eq!(back[4]["input"], json!({ "path": "a" }));
+
+        // Past its turn, only the words and the call stay.
+        forget_own_blocks(&mut said);
+        assert!(!said.to_string().contains("SEALED") && said.get("reasoning_details").is_none());
+        assert_eq!((said["content"].as_str(), said["tool_calls"][0]["id"].as_str()), (Some("Looking.138.81"), Some("t1")));
+    }
+
+    /// `pause_turn`: what it said goes back as the last message and the step
+    /// goes on — one step to the kernel, both requests counted.
+    #[tokio::test]
+    async fn a_paused_step_goes_on_in_the_next_request() {
+        let first = sse(&[started(), USE, QUERY, &stop(1), FOUND, &stop(2), &ended("pause_turn")]);
+        let second = sse(&[
+            started(),
+            TEXT,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"138.81"}}"#,
+            &stop(0),
+            &ended("end_turn"),
+        ]);
+        let (base, seen) = upstream(vec![first, second]).await;
+        let events = run(searcher(base)).await;
+        let done: Vec<&TurnMsg> = events.iter().filter_map(|e| match e { ChatEvent::Done(m) => Some(m), _ => None }).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].content.as_str(), done[0].tokens, done[0].input_tokens), ("138.81", 14, 6));
+        assert_eq!((done[0].stats.model_requests, done[0].stats.output_tokens), (Some(2), Some(14)));
+        assert_eq!(done[0].stop_reason.as_deref(), Some("end_turn"));
+        let whole = own_blocks(&crate::kernel::assistant_value(done[0])).unwrap();
+        assert_eq!(whole.len(), 3);
+        assert_eq!(whole[2]["text"], "138.81", "what it said after the pause goes back too");
+        let seen = seen.lock().unwrap();
+        let on = body_of(&seen[1]);
+        let last = on["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!((&last["role"], &last["content"][1]["type"]), (&json!("assistant"), &json!("web_search_tool_result")));
+        assert_eq!(on["tools"], body_of(&seen[0])["tools"], "the same tools");
+    }
+
+    /// A real search on a real key, then a second step with its results sent
+    /// back — what no stand-in can say yes to. A few cents a run:
+    /// `ANTHROPIC_API_KEY=… cargo test live_search -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "searches the web on a real Anthropic key"]
+    async fn live_search_goes_back_whole() {
+        let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
+        let model = std::env::var("MAFOLD_TEST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+        let rt = || AnthropicRuntime::new(key.clone(), "https://api.anthropic.com".into(), model.clone()).with_web_search(true);
+        let step = |messages: Vec<Value>| async { rt().step(messages, None, true, None).collect::<Vec<_>>().await };
+        let mut said = vec![json!({ "role": "user", "content": "Search the web once: what is the latest stable Rust version?" })];
+        let events = step(said.clone()).await;
+        let Some(ChatEvent::Done(m)) = events.last() else { panic!("no step") };
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Ran(AgentEvent::ToolCall { name, .. }) if name == "WebSearch")), "it searched");
+        println!("{}", m.content);
+        said.push(crate::kernel::assistant_value(m));
+        said.push(json!({ "role": "user", "content": "Which page did you read that on? One line." }));
+        let events = step(said).await;
+        let Some(ChatEvent::Done(m)) = events.last() else { panic!("its results were refused on the way back") };
+        println!("{}", m.content);
+    }
+
+    /// Search turned off for the organization: the step is answered without
+    /// it, and the model knows it couldn't look.
+    #[tokio::test]
+    async fn a_refused_search_is_dropped_and_said() {
+        let no = |what: &str| status("400 Bad Request", &format!(r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{what} is not enabled for this organization"}}}}"#));
+        let (base, seen) = upstream(vec![no("Web search"), no("web_fetch"), sse(STEP)]).await;
+        let events = run(searcher(base)).await;
+        assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
+        let last = body_of(&seen.lock().unwrap()[2]);
+        assert_eq!(last["tools"].as_array().unwrap().len(), 1, "the turn's own tool stays");
+        assert_eq!(last["system"][0]["text"], crate::runtime::NO_OWN_SEARCH);
+    }
+
+    /// A search asked for beside a tool of ours comes back unrun: its message
+    /// must be followed by results alone, so a word said meanwhile rides
+    /// inside the last one.
+    #[test]
+    fn after_a_search_still_owed_only_results_go_up() {
+        let owed = json!([
+            { "type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": { "query": "q" } },
+            { "type": "tool_use", "id": "t1", "name": "Read", "input": {} },
+        ]);
+        let msgs = [
+            json!({ "role": "user", "content": "x" }),
+            json!({ "role": "assistant", "content": "", "reasoning_details": [{ "type": OWN_BLOCKS, "blocks": owed }],
+                    "tool_calls": [{ "id": "t1", "type": "function", "function": { "name": "Read", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "A" }),
+            json!({ "role": "user", "content": "and hurry" }),
+        ];
+        let up = to_messages("m", &msgs, None, 1000);
+        assert_eq!(up["messages"][1]["content"], owed);
+        assert_eq!(
+            up["messages"][2]["content"],
+            json!([{ "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "text", "text": "A" }, { "type": "text", "text": "and hurry" }] }])
+        );
+    }
+
+    #[test]
+    fn a_failed_search_is_drawn_as_failed() {
+        let failed = json!({ "type": "web_search_tool_result", "tool_use_id": "s", "content": { "type": "web_search_tool_result_error", "error_code": "unavailable" } });
+        let drawn = own_result(&failed);
+        assert!(matches!(&drawn[..], [AgentEvent::ToolResult { text, .. }, AgentEvent::ToolStatus { failed: true, .. }] if text == "unavailable"));
+    }
+
+    /// A key whose search isn't offered asks and keeps exactly what it did.
+    #[tokio::test]
+    async fn without_it_nothing_of_anthropics_own_is_asked() {
+        let (base, seen) = upstream(vec![sse(STEP)]).await;
+        let events = run(AnthropicRuntime::new("k".into(), base, "claude-opus-5-6".into())).await;
+        assert_eq!(body_of(&seen.lock().unwrap()[0])["tools"].as_array().unwrap().len(), 1);
+        let Some(ChatEvent::Done(m)) = events.last() else { panic!("no step") };
+        assert_eq!(m.reasoning.len(), 2);
     }
 }
