@@ -69,9 +69,14 @@ pub enum ComputerCmd {
     /// so): take a shot, open the picture, and use {x, y} of it in your next
     /// program.
     ///
-    /// Never a password field: typing there throws (`password`). Before
-    /// anything your owner can't take back — sending a message, paying,
-    /// deleting — stop and ask them. For the web, `mafold browser run`.
+    /// Never a password field: typing there throws (`password`). A press that
+    /// sends, pays or deletes is shown to your owner first, and so is Return
+    /// (a new line in `type` too), which sends in a chat; the run waits for
+    /// their answer. A no throws (`declined`): leave it as it is, don't try it
+    /// another way, tell them. `fill` writes several lines without Return.
+    /// When your owner uses the app themselves the run waits until they hand
+    /// it back; Escape twice there stops it. Never send, pay or delete what
+    /// they didn't ask you to. For the web, `mafold browser run`.
     ///
     /// Example:
     ///

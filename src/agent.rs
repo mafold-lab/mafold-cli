@@ -9928,8 +9928,9 @@ fn apps_advice(guest: bool) -> &'static str {
 const APPS_BRIEF: &str = "\n• `mafold computer run job.js` — the apps on this Mac: one JavaScript program that \
 looks, clicks, types and takes pictures in your owner's own apps, in the background while they go on in theirs (the \
 API: `mafold computer run --help`). For the web, use the browser. The Mafold app asks your owner once for each app, and \
-a bar at the top of their screen shows you at work. Never a password: `computer.ask(why)` hands them the app for that \
-step. Never send, pay or delete anything they didn't ask you to. Never script the screen another way (AppleScript, \
+a bar at the top of their screen shows you at work; it asks them again before each press that sends, pays or deletes, \
+and a no (`declined`) is final. Never a password: `computer.ask(why)` hands them the app for that step. Never send, pay \
+or delete anything they didn't ask you to. Never script the screen another way (AppleScript, \
 `cliclick`, `screencapture`).";
 
 /// [`BROWSER_ADVICE`] as a line of the short preamble.

@@ -308,8 +308,10 @@ pub const METHODS: &[Method] = &[
                       background. They answer {done: \"confirmed\" | \"unsure\"}: after an unsure one, look again. An app that names \
                       little of what is in it (the look's `note`) is worked by its picture: shot, open it, then {x, y} in the next \
                       program. Never a password field; password managers, System Settings and Mafold are never lent, terminals only \
-                      looked at. Before anything the owner can't take back (sending, paying, deleting) stop and ask them. The app \
-                      asks the owner once for each app. One program at a time. Returns {ok, value | error, log, shots (paths on \
+                      looked at. The app asks the owner once for each app, \
+                      and shows them each press that sends, pays or deletes (Return and typed new lines too) before it is made: a \
+                      no throws `declined`, so leave it there and tell them. When they use the \
+                      app themselves the run waits until they hand it back. One program at a time. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its end with computer.status.",
         schema: computer_run_schema,
         read_only: false,
