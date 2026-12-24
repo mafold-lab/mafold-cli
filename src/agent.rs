@@ -4224,6 +4224,7 @@ async fn intro_turn(
         sys.push_str(&computer_advice(false));
         sys.push_str(sites_advice(false));
         sys.push_str(browser_advice(false));
+        sys.push_str(apps_advice(false));
         if let Some(extra) = cc.system_prompt.as_ref() {
             sys.push_str("\n\n");
             sys.push_str(extra);
@@ -6321,6 +6322,7 @@ async fn connect_and_run(
                 sys.push_str(&computer_advice(words_guest));
                 sys.push_str(sites_advice(words_guest));
                 sys.push_str(browser_advice(words_guest));
+                sys.push_str(apps_advice(words_guest));
                 if let Some(extra) = cc.system_prompt.as_ref() {
                     sys.push_str("\n\n");
                     sys.push_str(extra);
@@ -9903,7 +9905,7 @@ fn sites_advice(guest: bool) -> &'static str {
 fn browser_advice(guest: bool) -> &'static str {
     if guest || !crate::flags::enabled("browserRuns") {
         ""
-    } else if !crate::browser::door_open() {
+    } else if !crate::browser::Lent::Browser.open() {
         BROWSER_CLOSED
     } else if crate::flags::enabled(FOLDED_FLAG) {
         BROWSER_BRIEF
@@ -9911,6 +9913,24 @@ fn browser_advice(guest: bool) -> &'static str {
         BROWSER_ADVICE
     }
 }
+
+/// The apps on this Mac (`mafold computer`, flag `computerRuns`, ops 12-24):
+/// said only while the desktop app lends them here, never on a guest's turn.
+/// Where it doesn't, nothing is said: most computers have no such door.
+fn apps_advice(guest: bool) -> &'static str {
+    if guest || !crate::flags::enabled("computerRuns") || !crate::browser::Lent::Computer.open() {
+        ""
+    } else {
+        APPS_BRIEF
+    }
+}
+
+const APPS_BRIEF: &str = "\n• `mafold computer run job.js` — the apps on this Mac: one JavaScript program that \
+looks, clicks, types and takes pictures in your owner's own apps, in the background while they go on in theirs (the \
+API: `mafold computer run --help`). For the web, use the browser. The Mafold app asks your owner once for each app, and \
+a bar at the top of their screen shows you at work. Never a password: `computer.ask(why)` hands them the app for that \
+step. Never send, pay or delete anything they didn't ask you to. Never script the screen another way (AppleScript, \
+`cliclick`, `screencapture`).";
 
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
@@ -16791,7 +16811,7 @@ mod inbound_file_tests {
         account_options, attachment_label, cards_from_list, expression_label, expression_note, expression_tag,
         file_cache_name, flatten_body_records, forum_channels_advice, human_size, mafold_preamble, topped_up,
         computer_advice, computer_line, mail_advice, mail_line, settings_advice, sites_advice, MAIL_ADVICE, MAIL_GUEST,
-        browser_advice, BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED,
+        apps_advice, browser_advice, APPS_BRIEF, BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED,
     };
     use serde_json::{json, Value};
 
@@ -17192,10 +17212,24 @@ mod inbound_file_tests {
         assert_eq!(browser_advice(true), "");
         if !crate::flags::enabled("browserRuns") {
             assert_eq!(browser_advice(false), "");
-        } else if !crate::browser::door_open() {
+        } else if !crate::browser::Lent::Browser.open() {
             assert_eq!(browser_advice(false), BROWSER_CLOSED);
         }
         assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("mafold browser"), "per turn, not in the preamble");
+    }
+
+    /// The person's own apps: said only where the app lends them, and never to
+    /// a guest.
+    #[test]
+    fn the_apps_on_this_mac_are_told_only_where_they_are_lent() {
+        for want in ["mafold computer run", "Never a password", "computer.ask", "asks your owner once for each app"] {
+            assert!(APPS_BRIEF.contains(want), "missing {want:?} in {APPS_BRIEF}");
+        }
+        assert_eq!(apps_advice(true), "");
+        if !crate::flags::enabled("computerRuns") || !crate::browser::Lent::Computer.open() {
+            assert_eq!(apps_advice(false), "");
+        }
+        assert!(!mafold_preamble("ops:claude", "ops", &[]).contains("mafold computer"), "per turn, not in the preamble");
     }
 
     #[test]

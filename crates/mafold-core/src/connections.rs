@@ -962,10 +962,10 @@ pub async fn handle_event(rt: &mut Runtime, envelope: &str) -> bool {
     }
 
     let mut params = p.get("params").cloned().unwrap_or(serde_json::json!({}));
-    // Who asked, as the api says it (`from`), where a computer's browser run
-    // reads it — written over whatever the caller's own params put there.
+    // Who asked, as the api says it (`from`), where a computer's program run
+    // (the browser's, or its apps') reads it — written over whatever the caller's own params put there.
     // Only there: another provider's tool may refuse a key it doesn't know.
-    if let Some(obj) = params.as_object_mut().filter(|_| method == "browser.run") {
+    if let Some(obj) = params.as_object_mut().filter(|_| crate::computer::asks_as_caller(&method)) {
         obj.insert(crate::computer::CALLER_KEY.into(), serde_json::json!(get("from")));
     }
     let stream = p.get("stream").and_then(Value::as_bool).unwrap_or(false);

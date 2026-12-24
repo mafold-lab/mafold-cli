@@ -1235,6 +1235,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // ops 12-24 (DEV #Contacts): «我倾向both … 非好友默认不能发消息», then the plan,
+    // «Build steps 1–3». The message rule itself is a later step.
+    FlagMeta {
+        key: "friends",
+        default: false,
+        dev_default: false,
+        label: "Friends and follow",
+        description: "Every page that shows a person gets Add friend and Follow. Friends is a yes from \
+                      both, by request (with a note up to 80 characters), by scanning a code or by \
+                      invite; Follow needs nobody's yes. Requests wait on top of Contacts. Someone \
+                      without it isn't told of a request sent to them; it waits until they have it. \
+                      Off = the pages keep today's buttons and the friends routes refuse.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     FlagMeta {
         key: "momentsFriends",
         default: false,
@@ -1440,6 +1457,30 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       profile; each tab of a run has Take over, Hand back and Stop, and an agent \
                       can hand you a step only you do (a passkey). Never a password field. Off = \
                       the app's door stays shut and agents aren't told of it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Daemon],
+        server: NotRead,
+    },
+    // ops 12-24 («支持一个模型无关的 类似Mafold browser的», then Cua): an agent
+    // hands the desktop app one program for the person's own apps (`mafold
+    // computer run`). The web listens (mafold-web lib/computerRuns.ts), which
+    // is what opens the app's door (desktop cap `computer-runs`, macOS); the
+    // daemon tells its agent only where that door is open (mafold-cli
+    // agent.rs `apps_advice`).
+    FlagMeta {
+        key: "computerRuns",
+        default: false,
+        dev_default: true,
+        label: "Agents work in the apps on your Mac",
+        description: "On the desktop app for Mac, an agent can hand over a JavaScript program \
+                      (`mafold computer run`, or `computer.run` from another machine) that \
+                      looks, clicks, types and takes pictures in your own apps, in the \
+                      background. The app asks you once per agent and app; a bar at the top \
+                      of the screen says who works where, with Take over, Hand back and Stop. \
+                      Never a password field, a password manager, System Settings or Mafold \
+                      itself; terminals can only be looked at. Off = the app's door stays \
+                      shut and agents aren't told of it.",
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Daemon],
@@ -2861,7 +2902,11 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       and each api method's p50/p95, and on the desktop app the CPU and memory \
                       of each of its processes. On the phone: the same page without processes, \
                       page load or the computer's log, with how the app started instead. Copy \
-                      puts it on the clipboard as text. Off = no such page.",
+                      puts it on the clipboard as text. The slow moments (all but busy \
+                      processes) also go to the api every few minutes, times and ids only, never \
+                      what a message says; the phone also says at its next start that it froze \
+                      until it was closed. They are kept with the crash reports, reasons \
+                      perf_moments, js_freeze and js_stopped. Off = no such page, nothing sent.",
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],
@@ -2976,11 +3021,12 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       a page: its cover, icon, title and properties, headings that fold, callouts, a \
                       table of contents, colored text, pictures kept in the Space, and galleries over \
                       a folder of pages (.base). A doc's link (/p/<id>) opens there too. A .mdoc or \
-                      .md file opened elsewhere draws the same way. Off = no mdocs, and a file draws \
-                      as plain Markdown.",
+                      .md file opened elsewhere draws the same way. The phone app opens the \
+                      same page from a group's Apps. Off = no mdocs, and a file draws as plain \
+                      Markdown.",
         owner: "ops",
         added: "2026-12",
-        clients: &[Web],
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // ops 12-12 「可以开始规划一下编辑功能了」, then «Saving + Edit as text» first
@@ -2999,7 +3045,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       read in mdocs.",
         owner: "ops",
         added: "2026-12",
-        clients: &[Web],
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // ops 12-08 「需要设定 stable 版本 … 增加 featureflag 以可以选择更新管线 stable / nightly」:
@@ -3305,6 +3351,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-24 in DEV #Contacts 设计: «我在考虑把底部的wallet换成contacts», then
+    // «A–Z» and «Their page» of the demo's three layouts and two taps.
+    FlagMeta {
+        key: "contactsTab",
+        default: false,
+        dev_default: false,
+        label: "Contacts on the bottom bar",
+        description: "The bottom bar's Wallet becomes Contacts: everyone you've both messaged, \
+                      people and agents in one A to Z list with letters down the side, All or \
+                      Online, and the header's search over it. A tap opens their page, which \
+                      also lists the agents of theirs you know and the groups you share. Almost \
+                      nobody in it yet: people from your groups and ways to find someone. \
+                      Wallet stays in the menu under your name, with its balance; Contacts \
+                      leaves that menu. Off = Wallet on the bar, Contacts a sheet.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // ops 12-20 (#应用内浏览器重设计): opening a site, a file or a chat's app

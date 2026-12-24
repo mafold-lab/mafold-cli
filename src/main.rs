@@ -24,6 +24,7 @@ mod client;
 mod commands;
 mod compact_hook;
 mod computer;
+mod computer_run;
 mod conceal;
 mod connection;
 mod control;
@@ -564,6 +565,15 @@ enum Cmd {
     Browser {
         #[command(subcommand)]
         cmd: browser::BrowserCmd,
+    },
+    /// The apps on this Mac, through the Mafold desktop app (agent tool
+    /// surface): run / status. A whole JavaScript program handed over once
+    /// that looks, clicks and types in the background; its log, pictures and
+    /// value come back. The app asks the person once per app (flag
+    /// `computerRuns`).
+    Computer {
+        #[command(subcommand)]
+        cmd: computer_run::ComputerCmd,
     },
     /// Feature flags, with this identity's own token: list / show / add /
     /// remove / set / delete / check. The server decides who may
@@ -1368,6 +1378,7 @@ async fn main() -> Result<()> {
         Cmd::Video { cmd } => video::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Sandbox { cmd } => sandbox::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Browser { cmd } => browser::run(cmd, &Client::new(cli.base, token?)).await?,
+        Cmd::Computer { cmd } => computer_run::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Pin { message, chat, unpin } => {
             msgops::pin(&Client::new(cli.base, token?), message.as_deref(), chat.as_deref(), unpin).await?
         }

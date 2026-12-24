@@ -31,6 +31,9 @@ pub mod drive;
 /// The feature-flag registry — keys, defaults, who reads each, and what the
 /// server decides without a record (`flags.rs`, `.docs/feature-flags.md`).
 pub mod flags;
+/// Friends, follows and friend requests: what is kept, and how two accounts
+/// stand (`friends.rs`).
+pub mod friends;
 /// A handle's address at mafold.com and back — the one mapping the rcpt hook,
 /// the mail methods, @mail and the cli share (`mail.rs`).
 pub mod mail;

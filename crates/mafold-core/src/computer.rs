@@ -75,6 +75,17 @@ pub enum Job {
     },
     /// A browser run still going when `browser.run` had to answer: its end.
     BrowserStatus { run_id: String },
+    /// A JavaScript program for the apps on this machine, through its Mafold
+    /// desktop app (`mafold computer run`'s): `agent` as in `BrowserRun`.
+    ComputerRun { program: String, timeout_ms: u64, agent: String },
+    /// A computer run still going when `computer.run` had to answer: its end.
+    ComputerStatus { run_id: String },
+}
+
+/// The methods the app asks the person about, by who called: the host hands
+/// those the asker ([`CALLER_KEY`]).
+pub fn asks_as_caller(method: &str) -> bool {
+    matches!(method, "browser.run" | "computer.run")
 }
 
 /// The key under which a host hands the asker (the api's `from`) to
@@ -116,6 +127,26 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
         str_of("task_id")
             .ok_or_else(|| format!("{method} needs `task_id`, as returned by shell.spawn"))
     };
+    let program = || {
+        params
+            .get("program")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("{method} needs `program` — the JavaScript to run"))
+    };
+    let program_ms = || {
+        params
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(BROWSER_RUN_S)
+            .clamp(1, MAX_BROWSER_RUN_S)
+            * 1000
+    };
+    let agent = || {
+        str_of(CALLER_KEY)
+            .ok_or_else(|| format!("{method}: this call doesn't say who asked, so the app can't ask the person about them"))
+    };
     match method {
         "shell.exec" => {
             let asked = params
@@ -146,12 +177,7 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
         }),
         "shell.kill" => Ok(Job::Kill { task_id: task_id()? }),
         "browser.run" => Ok(Job::BrowserRun {
-            program: params
-                .get("program")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| format!("{method} needs `program` — the JavaScript to run"))?,
+            program: program()?,
             profile: str_of("profile").unwrap_or_else(|| "default".into()),
             files: match params.get("files") {
                 None | Some(Value::Null) => Vec::new(),
@@ -160,14 +186,13 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
                     .and_then(|a| a.iter().map(|f| f.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
                     .ok_or_else(|| format!("{method}: `files` is a list of paths on this machine"))?,
             },
-            timeout_ms: params
-                .get("timeout_s")
-                .and_then(Value::as_u64)
-                .unwrap_or(BROWSER_RUN_S)
-                .clamp(1, MAX_BROWSER_RUN_S)
-                * 1000,
-            agent: str_of(CALLER_KEY)
-                .ok_or_else(|| format!("{method}: this call doesn't say who asked, so the app can't ask the person about them"))?,
+            timeout_ms: program_ms(),
+            agent: agent()?,
+        }),
+        "computer.run" => Ok(Job::ComputerRun { program: program()?, timeout_ms: program_ms(), agent: agent()? }),
+        "computer.status" => Ok(Job::ComputerStatus {
+            run_id: str_of("run_id")
+                .ok_or_else(|| format!("{method} needs `run_id`, as returned by computer.run"))?,
         }),
         "browser.status" => Ok(Job::BrowserStatus {
             run_id: str_of("run_id")
@@ -269,7 +294,45 @@ pub const METHODS: &[Method] = &[
         schema: browser_status_schema,
         read_only: true,
     },
+    Method {
+        name: "computer.run",
+        description: "Use the apps on this machine (a Mac): run one JavaScript program that looks, clicks and types in \
+                      the owner's own apps through the Mafold desktop app here, in the background while they go on in \
+                      theirs. For the web use browser.run. The program is the body of an async function with \
+                      `computer.open(name)` → app (by name or bundle id), `computer.apps()` → [{id, name, running, use}], \
+                      `computer.ask(why)` (hands the app to the owner for a password or a code, and waits), `console.log`, \
+                      `sleep(ms)`; an app has windows(), look({find}) (→ {title, w, h, text, items: [{ref, role, name, value}], note}), \
+                      shot(name) (a picture), click(target, {count, button}) — target: a ref of the last look, the words on the \
+                      thing, or {x, y} of the last picture — type(text, {at: target}), fill(target, text), key(\"cmd+s\"), \
+                      scroll(notches, {at}); each takes {window: id}, and {front: true} where the app takes nothing in the \
+                      background. They answer {done: \"confirmed\" | \"unsure\"}: after an unsure one, look again. An app that names \
+                      little of what is in it (the look's `note`) is worked by its picture: shot, open it, then {x, y} in the next \
+                      program. Never a password field; password managers, System Settings and Mafold are never lent, terminals only \
+                      looked at. Before anything the owner can't take back (sending, paying, deleting) stop and ask them. The app \
+                      asks the owner once for each app. One program at a time. Returns {ok, value | error, log, shots (paths on \
+                      this machine)}; a run past ~20 s answers {run_id, running} instead — read its end with computer.status.",
+        schema: computer_run_schema,
+        read_only: false,
+    },
+    Method {
+        name: "computer.status",
+        description: "How a computer.run that was still going ended: the same answer computer.run gives, \
+                      or {running: true} while it goes on.",
+        schema: browser_status_schema,
+        read_only: true,
+    },
 ];
+
+fn computer_run_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "program": { "type": "string", "description": "The JavaScript: the body of an async function; what it returns comes back as `value`." },
+            "timeout_s": { "type": "integer", "description": "Seconds the program may take: 1–3600. Default 600." },
+        },
+        "required": ["program"],
+    })
+}
 
 fn browser_run_schema() -> Value {
     json!({
@@ -397,6 +460,20 @@ mod tests {
         assert!(parse("browser.run", &json!({ "program": "return 1" })).unwrap_err().contains("who asked"));
         assert!(parse("browser.run", &json!({ CALLER_KEY: "ops:bot" })).unwrap_err().contains("program"));
         assert!(owns_method("browser.run") && owns_method("browser.status"));
+    }
+
+    /// So does a computer run; and only those two are told who asked.
+    #[test]
+    fn a_computer_run_names_who_asked() {
+        let job = parse("computer.run", &json!({ "program": "return 1", "timeout_s": 5, CALLER_KEY: "ops:bot" })).unwrap();
+        assert_eq!(job, Job::ComputerRun { program: "return 1".into(), timeout_ms: 5_000, agent: "ops:bot".into() });
+        assert!(parse("computer.run", &json!({ "program": "return 1" })).unwrap_err().contains("who asked"));
+        assert!(parse("computer.run", &json!({ CALLER_KEY: "ops:bot" })).unwrap_err().contains("program"));
+        assert_eq!(parse("computer.status", &json!({ "run_id": "r1" })).unwrap(), Job::ComputerStatus { run_id: "r1".into() });
+        assert!(parse("computer.status", &json!({})).unwrap_err().contains("computer.run"));
+        assert!(owns_method("computer.run") && owns_method("computer.status"));
+        let told: Vec<_> = METHODS.iter().map(|m| m.name).filter(|m| asks_as_caller(m)).collect();
+        assert_eq!(told, ["browser.run", "computer.run"]);
     }
 
     #[test]

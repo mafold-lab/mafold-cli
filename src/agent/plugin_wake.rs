@@ -305,6 +305,7 @@ impl Wakes {
         system.push_str(&computer_advice(false));
         system.push_str(sites_advice(false));
         system.push_str(browser_advice(false));
+        system.push_str(apps_advice(false));
         if let Some(extra) = &cc.system_prompt {
             system.push_str("\n\n");
             system.push_str(extra);

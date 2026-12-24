@@ -30,8 +30,49 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 use crate::client::Client;
 
-/// The app's key, in the mafold home (mafold-desktop browserRuns/plan.ts `DOOR_FILE`).
-pub const DOOR_FILE: &str = "browser-door.json";
+/// What the app lends an agent's program, each by a door of its own (its key in
+/// the mafold home: mafold-desktop browserRuns/plan.ts `DOOR_FILES`) that
+/// speaks the same frames: its browser, or the person's own apps
+/// (computer_run.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lent {
+    Browser,
+    Computer,
+}
+
+impl Lent {
+    pub(crate) fn file(self) -> &'static str {
+        match self {
+            Lent::Browser => "browser-door.json",
+            Lent::Computer => "computer-door.json",
+        }
+    }
+
+    /// What no key here means, said once.
+    pub(crate) fn closed(self) -> &'static str {
+        match self {
+            Lent::Browser => NO_APP,
+            Lent::Computer => crate::computer_run::NO_APP,
+        }
+    }
+
+    /// The app lends it here now: its key is there. The prompt says so only
+    /// then (agent.rs `browser_advice`, `computer_advice`).
+    pub(crate) fn open(self) -> bool {
+        self.key_path().is_file()
+    }
+
+    pub(crate) fn key_path(self) -> PathBuf {
+        home().join(self.file())
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Lent::Browser => "browser",
+            Lent::Computer => "computer",
+        }
+    }
+}
 /// What the door speaks (plan.ts `DOOR_VERSION`).
 const DOOR_VERSION: u64 = 1;
 /// The agent's own profile (plan.ts `OWN_PROFILE`).
@@ -183,24 +224,14 @@ fn home() -> PathBuf {
         .join(".mafold")
 }
 
-pub fn key_path() -> PathBuf {
-    home().join(DOOR_FILE)
-}
-
-/// The app lends its browser here now: its key is there. The prompt says so
-/// only then (agent.rs `browser_advice`).
-pub fn door_open() -> bool {
-    key_path().is_file()
-}
-
-/// What a desktop app with no key here means, said once.
+/// What a desktop app with no browser key here means.
 pub(crate) const NO_APP: &str = "the Mafold desktop app on this computer isn't lending its browser now: it does while it's open and \
 signed in, for an account with agent browser runs on";
 
-pub fn read_key(path: &Path) -> Result<DoorKey> {
+pub fn read_key(lent: Lent, path: &Path) -> Result<DoorKey> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{NO_APP}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{}", lent.closed()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let key: DoorKey = serde_json::from_str(&text).with_context(|| format!("{} isn't the app's key", path.display()))?;
@@ -213,18 +244,7 @@ pub fn read_key(path: &Path) -> Result<DoorKey> {
 pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
     match cmd {
         BrowserCmd::Run { script, code, profile, files, timeout, out, json } => {
-            let program = match (code, script.as_deref()) {
-                (Some(c), _) => c,
-                (None, Some("-")) => std::io::read_to_string(std::io::stdin()).context("reading the program from stdin")?,
-                (None, Some(p)) => std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
-                (None, None) => bail!("no program — give a .js file, `-` for stdin, or -c '<code>'"),
-            };
-            if program.trim().is_empty() {
-                bail!("the program is empty");
-            }
-            if program.len() > MAX_PROGRAM {
-                bail!("the program is {} bytes; the app takes {MAX_PROGRAM} at most", program.len());
-            }
+            let program = read_program(code, script.as_deref())?;
             if !profile_ok(&profile) {
                 bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
             }
@@ -234,41 +254,69 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
             if crate::turnenv::skill_plugins().is_some() {
                 bail!("this turn is a guest's: the browser here is your owner's, signed in as them, so only their turns use it");
             }
-            let key = read_key(&key_path())?;
-            let agent = whoami(client).await?;
-            let ask = Ask { agent, program, profile, files, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
-            if json {
-                let mut said = Collected::default();
-                let ended = talk_to(&key, &ask, &mut said).await;
-                let out = said.json(&ended);
-                println!("{}", serde_json::to_string_pretty(&out)?);
-                // Said once, in the JSON: only the exit code says it again.
-                if out["ok"] != json!(true) {
-                    std::process::exit(1);
-                }
-                return Ok(());
-            }
-            match talk_to(&key, &ask, &mut Printed::default()).await? {
-                // One line, marked: a log line can't pass for it.
-                Ended::Done(v) => println!("result: {}", serde_json::to_string(&v)?),
-                Ended::Failed { error, message } => bail!("{}", failure_text(&error, message.as_deref())),
-            }
-            Ok(())
+            run_here(client, Lent::Browser, program, profile, files, timeout, out, json).await
         }
         BrowserCmd::Status => {
-            match read_key(&key_path()) {
+            match knock(client, Lent::Browser).await? {
+                Ok(app) => println!("open: the desktop app {app} lends its browser on this computer"),
                 Err(e) => println!("closed: {e:#}"),
-                Ok(key) => {
-                    let agent = whoami(client).await?;
-                    match hello(&key, &agent).await {
-                        Ok(app) => println!("open: the desktop app {app} lends its browser on this computer"),
-                        Err(e) => println!("closed: {e:#}"),
-                    }
-                }
             }
             Ok(())
         }
     }
+}
+
+/// The program: said on the command line, in a file, or on stdin.
+pub(crate) fn read_program(code: Option<String>, script: Option<&str>) -> Result<String> {
+    let program = match (code, script) {
+        (Some(c), _) => c,
+        (None, Some("-")) => std::io::read_to_string(std::io::stdin()).context("reading the program from stdin")?,
+        (None, Some(p)) => std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
+        (None, None) => bail!("no program — give a .js file, `-` for stdin, or -c '<code>'"),
+    };
+    if program.trim().is_empty() {
+        bail!("the program is empty");
+    }
+    if program.len() > MAX_PROGRAM {
+        bail!("the program is {} bytes; the app takes {MAX_PROGRAM} at most", program.len());
+    }
+    Ok(program)
+}
+
+/// Is the door there, and does it answer? The app's version, or why not.
+pub(crate) async fn knock(client: &Client, lent: Lent) -> Result<Result<String>> {
+    let key = match read_key(lent, &lent.key_path()) {
+        Ok(key) => key,
+        Err(e) => return Ok(Err(e)),
+    };
+    let agent = whoami(client).await?;
+    Ok(hello(lent, &key, &agent).await)
+}
+
+/// One run for whoever typed the command: printed as it comes, or as one JSON
+/// object at its end.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, timeout: Option<u64>, out: Option<PathBuf>, json: bool) -> Result<()> {
+    let key = read_key(lent, &lent.key_path())?;
+    let agent = whoami(client).await?;
+    let ask = Ask { lent, agent, program, profile, files, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
+    if json {
+        let mut said = Collected::default();
+        let ended = talk_to(&key, &ask, &mut said).await;
+        let out = said.json(&ended);
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        // Said once, in the JSON: only the exit code says it again.
+        if out["ok"] != json!(true) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    match talk_to(&key, &ask, &mut Printed::default()).await? {
+        // One line, marked: a log line can't pass for it.
+        Ended::Done(v) => println!("result: {}", serde_json::to_string(&v)?),
+        Ended::Failed { error, message } => bail!("{}", failure_text(&error, message.as_deref())),
+    }
+    Ok(())
 }
 
 /// One run, start to end, as one JSON answer (`--json`'s shape) — for the
@@ -276,7 +324,7 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
 /// agent the api names rather than as this process.
 pub(crate) async fn run_collected(ask: Ask) -> Value {
     let mut said = Collected::default();
-    let ended = match read_key(&key_path()) {
+    let ended = match read_key(ask.lent, &ask.lent.key_path()) {
         Ok(key) => talk_to(&key, &ask, &mut said).await,
         Err(e) => Err(e),
     };
@@ -314,6 +362,7 @@ pub(crate) fn whole_paths(files: &[String]) -> Result<Vec<String>> {
 
 /// One run, as asked for.
 pub struct Ask {
+    pub lent: Lent,
     pub agent: String,
     pub program: String,
     pub profile: String,
@@ -353,11 +402,11 @@ impl Hear for Printed {
         match state {
             "needs-you" => {
                 self.paused = true;
-                eprintln!("⏸ waiting for the person: {} — the program goes on once they hand the tab back", why.filter(|w| !w.is_empty()).unwrap_or("a step only they do"));
+                eprintln!("⏸ waiting for the person: {} — the program goes on once they hand it back", why.filter(|w| !w.is_empty()).unwrap_or("a step only they do"));
             }
             "yours" => {
                 self.paused = true;
-                eprintln!("⏸ the person took the tabs over — the program goes on once they hand them back");
+                eprintln!("⏸ the person took over — the program goes on once they hand it back");
             }
             "working" if self.paused => {
                 self.paused = false;
@@ -430,7 +479,7 @@ pub fn failure_text(error: &str, message: Option<&str>) -> String {
         "denied" => "your owner said no in the app's dialog".to_string(),
         "timeout" => "the program took longer than --timeout".to_string(),
         "stopped" => "stopped: the person pressed Stop, or this command ended".to_string(),
-        "closed" => "the app stopped lending its browser (closed, or signed out)".to_string(),
+        "closed" => "the app stopped lending this (closed, or signed out)".to_string(),
         "program" => "the program threw".to_string(),
         "crashed" => "the program's page crashed".to_string(),
         other => other.to_string(),
@@ -442,17 +491,17 @@ pub fn failure_text(error: &str, message: Option<&str>) -> String {
 }
 
 /// Knock: the app's version, or why not.
-async fn hello(key: &DoorKey, agent: &str) -> Result<String> {
+async fn hello(lent: Lent, key: &DoorKey, agent: &str) -> Result<String> {
     #[cfg(unix)]
     {
-        let s = tokio::net::UnixStream::connect(&key.socket).await.map_err(|_| anyhow!("{NO_APP}"))?;
+        let s = tokio::net::UnixStream::connect(&key.socket).await.map_err(|_| anyhow!("{}", lent.closed()))?;
         let (r, mut w) = tokio::io::split(s);
         let mut lines = BufReader::new(r).lines();
         say_hello(&mut lines, &mut w, key, agent).await
     }
     #[cfg(windows)]
     {
-        let s = tokio::net::windows::named_pipe::ClientOptions::new().open(&key.socket).map_err(|_| anyhow!("{NO_APP}"))?;
+        let s = tokio::net::windows::named_pipe::ClientOptions::new().open(&key.socket).map_err(|_| anyhow!("{}", lent.closed()))?;
         let (r, mut w) = tokio::io::split(s);
         let mut lines = BufReader::new(r).lines();
         say_hello(&mut lines, &mut w, key, agent).await
@@ -461,9 +510,9 @@ async fn hello(key: &DoorKey, agent: &str) -> Result<String> {
 
 async fn talk_to(key: &DoorKey, ask: &Ask, hear: &mut dyn Hear) -> Result<Ended> {
     #[cfg(unix)]
-    let s = tokio::net::UnixStream::connect(&key.socket).await.map_err(|_| anyhow!("{NO_APP}"))?;
+    let s = tokio::net::UnixStream::connect(&key.socket).await.map_err(|_| anyhow!("{}", ask.lent.closed()))?;
     #[cfg(windows)]
-    let s = tokio::net::windows::named_pipe::ClientOptions::new().open(&key.socket).map_err(|_| anyhow!("{NO_APP}"))?;
+    let s = tokio::net::windows::named_pipe::ClientOptions::new().open(&key.socket).map_err(|_| anyhow!("{}", ask.lent.closed()))?;
     talk(s, key, ask, hear).await
 }
 
@@ -473,7 +522,7 @@ where
     W: AsyncWrite + Unpin,
 {
     send(w, &json!({ "op": "hello", "v": DOOR_VERSION, "token": key.token, "agent": agent })).await?;
-    let Some(line) = lines.next_line().await? else { bail!("{NO_APP}") };
+    let Some(line) = lines.next_line().await? else { bail!("the desktop app closed the door: it may have just quit, try again") };
     let ev: Value = serde_json::from_str(&line).context("the app said something else")?;
     match ev["ev"].as_str() {
         Some("hello") => Ok(ev["app"].as_str().unwrap_or(&key.app).to_string()),
@@ -550,7 +599,7 @@ where
                 let dir = match &out {
                     Some(d) => d.clone(),
                     None => {
-                        let d = ask.out.clone().unwrap_or_else(|| std::env::temp_dir().join("mafold-browser").join(run.get(..8).unwrap_or(&run)));
+                        let d = ask.out.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("mafold-{}", ask.lent.name())).join(run.get(..8).unwrap_or(&run)));
                         std::fs::create_dir_all(&d).with_context(|| format!("making {}", d.display()))?;
                         out = Some(d.clone());
                         d
@@ -574,7 +623,7 @@ where
             _ => {}
         }
     }
-    bail!("the app went before the program ended (it quit, or stopped lending its browser)")
+    bail!("the app went before the program ended (it quit, or its owner signed out)")
 }
 
 /// A picture's file name: its name as the program gave it (the app keeps it
@@ -634,8 +683,10 @@ mod tests {
     #[test]
     fn a_missing_key_says_the_app_isnt_lending() {
         let dir = std::env::temp_dir().join(format!("mafold-door-test-{}", std::process::id()));
-        let err = read_key(&dir.join(DOOR_FILE)).unwrap_err();
-        assert!(format!("{err:#}").contains("isn't lending its browser"), "{err:#}");
+        for (lent, says) in [(Lent::Browser, "isn't lending its browser"), (Lent::Computer, "isn't lending the apps")] {
+            let err = read_key(lent, &dir.join(lent.file())).unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{err:#}");
+        }
     }
 
     #[test]
@@ -691,7 +742,7 @@ mod tests {
             }
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token, app: String::new() };
-        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], timeout_ms: 5000, out: Some(dir.join("out")) };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], timeout_ms: 5000, out: Some(dir.join("out")) };
         let mut said = Collected::default();
         let ended = talk_to(&key, &ask, &mut said).await.unwrap();
         app.await.unwrap();
@@ -723,7 +774,7 @@ mod tests {
             w.write_all(b"{\"ev\":\"error\",\"error\":\"busy\",\"id\":\"cli\"}\n").await.unwrap();
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token: "b".repeat(64), app: String::new() };
-        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
         let err = talk_to(&key, &ask, &mut Collected::default()).await.unwrap_err();
         app.await.unwrap();
         assert!(format!("{err:#}").contains("try again when one ends"), "{err:#}");
@@ -747,7 +798,7 @@ mod tests {
         ];
         w.write_all(format!("{}\n", lines.join("\n")).as_bytes()).await.unwrap();
         let key = DoorKey { v: 1, socket: String::new(), token: "c".repeat(64), app: String::new() };
-        let ask = Ask { agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
         let mut said = Collected::default();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), talk(cli, &key, &ask, &mut said)).await.expect("it waited for good");
         let err = format!("{:#}", ended.unwrap_err());
