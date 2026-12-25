@@ -356,18 +356,30 @@ async function loadPlugin(entry, ctx) {
   if (typeof spec !== "string") throw new Error("a plugin is definePlugin({…}), a package name, or [name, options]");
   const key = JSON.stringify([spec, options ?? null]);
   if (fromNpm.has(key)) return fromNpm.get(key);
+  let pkgPath = packageAt(spec, [process.cwd(), ctx.turn.plugins_dir]);
+  if (!pkgPath) {
+    if (!ctx.services.includes("plugins.install")) throw new Error(`it isn't installed in ${process.cwd()} (npm i ${spec})`);
+    const r = await request("plugins.install", { spec });
+    pkgPath = join(r.dir, "node_modules", splitSpec(spec)[0], "package.json");
+  }
+  const loaded = await openPackage(pkgPath, options);
+  fromNpm.set(key, loaded);
+  return loaded;
+}
+
+/** The `package.json` of the package `spec` names, in the first of `dirs` that has one that fits. */
+function packageAt(spec, dirs) {
   const [name, wanted] = splitSpec(spec);
   if (!NPM_NAME.test(name)) throw new Error(`"${spec}" isn't an npm package name`);
   // A range is checked; a tag (`latest`, `next`) takes what is there.
   const fits = (p) => !wanted || !/^[\d^~<>=*]/.test(wanted) || satisfies(JSON.parse(readFileSync(p, "utf8")).version ?? "0", wanted);
-  const there = [process.cwd(), ctx.turn.plugins_dir].filter(Boolean).map((d) => findPackage(name, d));
-  let pkgPath = there.find((p) => p && fits(p));
-  if (!pkgPath) {
-    if (!ctx.services.includes("plugins.install")) throw new Error(`it isn't installed in ${process.cwd()} (npm i ${spec})`);
-    const r = await request("plugins.install", { spec });
-    pkgPath = join(r.dir, "node_modules", name, "package.json");
-  }
+  return dirs.filter(Boolean).map((d) => findPackage(name, d)).find((p) => p && fits(p));
+}
+
+/** A package on disk as the plugin it exports, if this SDK can run it. */
+async function openPackage(pkgPath, options) {
   const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  const name = pkg.name ?? pkgPath;
   const range = pkg.peerDependencies?.["@mafold/harness"];
   if (range && !satisfies(VERSION, range)) throw new Error(`${name}@${pkg.version} needs @mafold/harness ${range}, and this mafold carries ${VERSION}`);
   if ((pkg.mafold?.protocol ?? 0) > PROTOCOL) throw new Error(`${name}@${pkg.version} speaks protocol ${pkg.mafold.protocol}; update mafold for it`);
@@ -375,9 +387,22 @@ async function loadPlugin(entry, ctx) {
   let plugin = mod.default ?? mod.plugin;
   if (typeof plugin === "function" && typeof plugin.setup !== "function") plugin = await plugin(options ?? {});
   if (!plugin?.id || typeof plugin.setup !== "function") throw new Error(`${name} exports no plugin (definePlugin({ id, setup }))`);
-  const loaded = { plugin, from: `${name}@${pkg.version ?? "?"}`, about: pkg.description };
-  fromNpm.set(key, loaded);
-  return loaded;
+  return { plugin, from: `${name}@${pkg.version ?? "?"}`, about: pkg.description };
+}
+
+/**
+ * For `mafold plugins add`: what a turn would load for `spec` from `dirs`,
+ * without setting it up. `{ missing: true }` when none of them has it.
+ */
+export async function _probe(spec, dirs) {
+  try {
+    const at = packageAt(spec, dirs);
+    if (!at) return { missing: true };
+    const { plugin, from } = await openPackage(at);
+    return { id: plugin.id, from };
+  } catch (e) {
+    return { error: e?.message ?? String(e) };
+  }
 }
 
 function nameOf(entry) {
@@ -608,11 +633,31 @@ async function buildCtx(params, stop) {
     },
     tool(spec, run) {
       if (!spec?.name || typeof run !== "function") throw new Error("api.tool needs ({ name, description, parameters }, run)");
-      local.set(spec.name, { spec, run });
+      const had = local.get(spec.name);
+      if (had && had.by !== by) host.log(`Plugins ${had.by} and ${by} both have a tool named ${spec.name}: ${by}'s is the one used`);
+      local.set(spec.name, { spec, run, by });
     },
     on: ctx.on,
   };
-  return { ctx, api };
+  /**
+   * One plugin's `setup`. What it had put in place when it threw comes out
+   * again, so the turn runs as if the plugin weren't listed.
+   */
+  let by = "";
+  const mount = async (plugin) => {
+    by = plugin.id;
+    const kept = { sections: sections.length, local: new Map(local), hooks: Object.fromEntries(Object.entries(hooks).map(([k, v]) => [k, v.length])) };
+    try {
+      await plugin.setup(api);
+    } catch (e) {
+      sections.length = kept.sections;
+      local.clear();
+      for (const [k, v] of kept.local) local.set(k, v);
+      for (const k of Object.keys(hooks)) hooks[k].length = kept.hooks[k] ?? 0;
+      throw e;
+    }
+  };
+  return { ctx, mount };
 }
 
 function c0(call) {
@@ -729,8 +774,8 @@ export function harness(config = {}) {
   const plugins = config.plugins ?? [];
   const loop = config.loop ?? defaultLoop;
   for (const [name, hosts] of Object.entries(config.fetch ?? {})) fetchHosts[name] = [...hosts];
-  /** Every plugin of this file and of the agent's settings, loaded and set up. */
-  const setUp = async ({ ctx, api }, say) => {
+  /** Every plugin of this file and of the agent's settings, loaded and set up. Returns why any didn't start. */
+  const setUp = async ({ ctx, mount }, say) => {
     const rows = [];
     for (const entry of plugins) {
       try {
@@ -758,7 +803,29 @@ export function harness(config = {}) {
         r.failed ? { id: r.failed, failed: true } : { id: r.plugin.id, from: r.from, about: r.plugin.about ?? r.about, npm: r.npm },
       ),
     );
-    for (const r of rows) if (r.plugin && on[r.plugin.id] !== false) await r.plugin.setup(api);
+    const broke = [];
+    for (const r of rows) {
+      if (!r.plugin || on[r.plugin.id] === false) continue;
+      try {
+        await mount(r.plugin);
+      } catch (e) {
+        if (e instanceof HostError && e.stopped) throw e;
+        const why = `Plugin ${r.plugin.id} didn't start, so this ran without it: ${e?.message ?? e}`;
+        say(why);
+        broke.push(why);
+      }
+    }
+    return broke;
+  };
+  /**
+   * How many `hook`s there are, asked between turns. None because a plugin
+   * didn't start isn't "none": the daemon remembers that answer until a file
+   * changes, and the plugin may well start the next time.
+   */
+  const hooksOf = (built, hook, broke) => {
+    const n = built.ctx._hooks[hook].length;
+    if (!n && broke.length) throw new Error(broke[0]);
+    return n;
   };
   // Before any turn: an inbox (`mafold agent --inbox`) asking whether to wake.
   // The plugins are set up as for a turn, but there is none: no model step, no
@@ -766,8 +833,8 @@ export function harness(config = {}) {
   onWake = async (id, params) => {
     try {
       const built = await buildCtx(params, new AbortController());
-      await setUp(built, host.log);
-      const hooks = built.ctx._hooks["inbox/wake"].length;
+      const broke = await setUp(built, host.log);
+      const hooks = hooksOf(built, "inbox/wake", broke);
       send({ id, result: { hooks, wakes: hooks ? await wakes(built.ctx, params.asks ?? []) : [] } });
     } catch (e) {
       send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
@@ -779,8 +846,8 @@ export function harness(config = {}) {
   onAsk = async (id, params) => {
     try {
       const built = await buildCtx(params, new AbortController());
-      await setUp(built, host.log);
-      const hooks = built.ctx._hooks["turn/admit"].length;
+      const broke = await setUp(built, host.log);
+      const hooks = hooksOf(built, "turn/admit", broke);
       let admit = null;
       try {
         if (hooks) admit = await admitted(built.ctx);
@@ -798,16 +865,16 @@ export function harness(config = {}) {
   onLoopStart = async (id, params) => {
     try {
       const built = await buildCtx(params, new AbortController());
-      await setUp(built, host.log);
-      const hooks = built.ctx._hooks["loop/start"];
-      for (const h of hooks) {
+      const broke = await setUp(built, host.log);
+      const hooks = hooksOf(built, "loop/start", broke);
+      for (const h of built.ctx._hooks["loop/start"]) {
         try {
           await h(built.ctx);
         } catch (e) {
           host.log(`loop/start: ${e?.message ?? e}`);
         }
       }
-      send({ id, result: { hooks: hooks.length } });
+      send({ id, result: { hooks } });
     } catch (e) {
       send({ id, error: { code: -32000, message: e?.message ?? String(e) } });
     }

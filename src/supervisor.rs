@@ -455,6 +455,12 @@ pub fn daemon_token(name: &str) -> Option<String> {
     load().daemons.iter().find(|d| d.name == name).map(|d| d.token.clone())
 }
 
+/// What the daemon configured for `agent` runs on and in: its harness (when
+/// the row says) and folder.
+pub fn runs_as(agent: &str) -> Option<(Option<String>, String)> {
+    load().daemons.into_iter().find(|d| d.name.eq_ignore_ascii_case(agent)).map(|d| (d.harness, d.workdir))
+}
+
 /// Called by a daemon child right before it exits because its bot no longer
 /// exists. The supervisor owns daemons.json, so the child only leaves this
 /// marker; the next tick removes the daemon from the config.

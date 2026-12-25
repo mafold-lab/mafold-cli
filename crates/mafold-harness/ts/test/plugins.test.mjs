@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { satisfies } from "../src/index.mjs";
+import { _probe, satisfies } from "../src/index.mjs";
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const ALL = ["model.step", "tools.run", "steer.take", "steer.waiting", "emit", "log", "reply.rewrite", "plugins.install", "plugins.report"];
@@ -181,4 +181,74 @@ test("satisfies reads the ranges npm writes", () => {
   assert.ok(satisfies("2.1.0", "1.x || 2.x"));
   assert.ok(satisfies("0.2.0", "*"));
   assert.ok(!satisfies("0.0.4", "^0.0.3"));
+});
+
+/** What the reply was told, and the model's system prompt and tools, for a turn of `dir`. */
+async function turnOf(dir) {
+  let step;
+  const { answer: a, seen } = await host(join(dir, "mafold.harness.ts"), (m) => {
+    if (m.method === "steer.take") return { result: { messages: [] } };
+    if (m.method === "steer.waiting") return { result: { waiting: false } };
+    if (m.method === "plugins.report") return { result: { on: {} } };
+    if (m.method === "model.step") {
+      step = m.params;
+      return answer("ok");
+    }
+    return undefined;
+  }, { cwd: dir });
+  return { a, step, notices: seen.filter((m) => m.method === "emit" && m.params.type === "notice").map((m) => m.params.text), logs: seen.filter((m) => m.method === "log").map((m) => m.params.text) };
+}
+
+test("a plugin that throws as it starts is left out whole, and the reply goes on", async () => {
+  const bad = `export default { id: "bad", async setup(api) {
+    api.prompt("BAD")
+    api.tool({ name: "bad_tool", description: "x" }, () => "x")
+    api.tool({ name: "good_tool", description: "BAD's" }, () => "x")
+    api.on("model/before", () => { throw new Error("still here") })
+    api.on("turn/admit", () => false)
+    throw new Error("needs API_KEY")
+  } }`;
+  const good = `export default { id: "good", setup(api) { api.prompt("GOOD"); api.tool({ name: "good_tool", description: "mine" }, () => "x") } }`;
+  const dir = folder(
+    { "mafold-plugin-good": { pkg: { version: "1.0.0" }, code: good }, "mafold-plugin-bad": { pkg: { version: "1.0.0" }, code: bad } },
+    `import { harness } from "@mafold/harness"
+export default harness({ plugins: ["mafold-plugin-good", "mafold-plugin-bad"] })`,
+  );
+  const { a, step, notices } = await turnOf(dir);
+  assert.equal(a.error, undefined, a.error);
+  assert.equal(a.declined, undefined);
+  assert.match(step.messages[0].content, /GOOD/);
+  assert.doesNotMatch(step.messages[0].content, /BAD/);
+  assert.deepEqual(step.tools.map((t) => [t.function.name, t.function.description]), [["good_tool", "mine"]]);
+  assert.deepEqual(notices, ["Plugin bad didn't start, so this ran without it: needs API_KEY"]);
+});
+
+test("a package in TypeScript loads, and two plugins with one tool name are logged", async () => {
+  const tool = (id) => `export default { id: "${id}", setup(api) { api.tool({ name: "now", description: "${id}" }, () => "x") } }`;
+  const dir = folder(
+    { "mafold-plugin-ts": { pkg: { version: "1.0.0", exports: "./index.ts" }, code: "" }, "mafold-plugin-js": { pkg: { version: "1.0.0" }, code: tool("js") } },
+    `import { harness } from "@mafold/harness"
+export default harness({ plugins: ["mafold-plugin-ts", "mafold-plugin-js"] })`,
+  );
+  writeFileSync(join(dir, "node_modules", "mafold-plugin-ts", "index.ts"), `import { definePlugin, type Plugin } from "@mafold/harness"
+const id: string = "ts"
+export default definePlugin({ id, setup(api) { api.prompt("TYPED"); api.tool({ name: "now", description: id }, () => "x") } }) satisfies Plugin`);
+  const { a, step, notices, logs } = await turnOf(dir);
+  assert.equal(a.error, undefined, a.error);
+  assert.deepEqual(notices, []);
+  assert.match(step.messages[0].content, /TYPED/);
+  assert.deepEqual(step.tools.map((t) => t.function.description), ["js"]);
+  assert.ok(logs.some((l) => /ts and js both have a tool named now: js's is the one used/.test(l)), logs.join());
+});
+
+test("_probe says what a package would load as, without setting it up", async () => {
+  const dir = folder({
+    "mafold-plugin-near": { pkg: { version: "1.0.0" }, code: `export default { id: "near", setup() { throw new Error("not now") } }` },
+    "mafold-plugin-new": { pkg: { version: "1.0.0", peerDependencies: { "@mafold/harness": "^9" } }, code: plugin("new", "NEW") },
+    "not-a-plugin": { pkg: { version: "1.0.0" }, code: "export default 4" },
+  }, "");
+  assert.deepEqual(await _probe("mafold-plugin-near@^1", [dir]), { id: "near", from: "mafold-plugin-near@1.0.0" });
+  assert.deepEqual(await _probe("mafold-plugin-near@^2", [dir]), { missing: true });
+  assert.match((await _probe("mafold-plugin-new", [dir])).error, /needs @mafold\/harness \^9/);
+  assert.match((await _probe("not-a-plugin", [dir])).error, /exports no plugin/);
 });

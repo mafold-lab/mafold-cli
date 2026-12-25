@@ -55,6 +55,13 @@ test("a file with no such hook says so", async () => {
   assert.deepEqual(seen.at(-1).result, { hooks: 0 });
 });
 
+test("asked between turns, a plugin that didn't start is an error, not a file without the hook", async () => {
+  for (const method of ["wake.ask", "turn.ask", "loop.start"]) {
+    const seen = await run(here("./fixtures/broken-setup.ts"), method, {}, () => ({ result: {} }), (s) => s.some((m) => m.id === 0 && !m.method));
+    assert.match(seen.at(-1).error?.message ?? "", /offline didn't start.*no network yet/, method);
+  }
+});
+
 test("in a turn, wake is this conversation's unless it names another; an older daemon says to update", async () => {
   const seen = await run(
     here("./fixtures/wake-turn.ts"),

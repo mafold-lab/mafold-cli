@@ -277,9 +277,7 @@ impl TsHost {
         let _one = ONE.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
         let dir = plugins_dir(&self.agent);
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
-        if !dir.join("package.json").is_file() {
-            let _ = std::fs::write(dir.join("package.json"), "{ \"private\": true, \"description\": \"Plugins mafold fetched for this agent's mafold.harness.ts\" }\n");
-        }
+        plugins_folder(&dir).map_err(|e| format!("couldn't set up {}: {e}", dir.display()))?;
         let mut cmd = shell_command(&npm, &self.env);
         cmd.args(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--save", spec])
             .current_dir(&dir)
@@ -297,6 +295,77 @@ impl TsHost {
             return Err(format!("npm couldn't fetch {spec}: {}", if why.is_empty() { err.trim().chars().take(400).collect() } else { why.join(" ") }));
         }
         Ok(json!({ "dir": dir }))
+    }
+}
+
+/// The SDK's name on npm, where it isn't published: a loop's
+/// `import "@mafold/harness"` is answered by the copy in this binary (`SDK_HOOKS`).
+const SDK_NAME: &str = "@mafold/harness";
+/// The folder standing in for it beside the fetched plugins.
+const SDK_STAND_IN: &str = "mafold-harness";
+
+/// `dir` ready for `npm install`: a `package.json` that answers `@mafold/harness`
+/// with an empty package beside it. npm fetches what a package names in
+/// `peerDependencies`, so a plugin that names the SDK, as it should, was a 404.
+/// Whether the versions fit is the SDK's to say (`openPackage`), in words.
+fn plugins_folder(dir: &Path) -> std::io::Result<()> {
+    let stand_in = dir.join(SDK_STAND_IN);
+    std::fs::create_dir_all(&stand_in)?;
+    std::fs::write(stand_in.join("package.json"), json!({ "name": SDK_NAME, "version": "0.0.0", "private": true }).to_string())?;
+    let file = dir.join("package.json");
+    let had = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut pkg = match serde_json::from_str::<Value>(&had) {
+        Ok(v) if v.is_object() => v,
+        _ => json!({ "private": true, "description": "Plugins mafold fetched for this agent's mafold.harness.ts" }),
+    };
+    if !pkg["overrides"].is_object() {
+        pkg["overrides"] = json!({});
+    }
+    pkg["overrides"][SDK_NAME] = json!(format!("file:./{SDK_STAND_IN}"));
+    let next = format!("{pkg:#}\n");
+    if next != had {
+        std::fs::write(&file, next)?;
+    }
+    Ok(())
+}
+
+/// What a check of one plugin prints its answer after: a plugin may log as it loads.
+const PROBE_MARK: &str = "mafold-plugin:";
+
+/// Does `spec` load for this agent? Fetched if it isn't here yet, then
+/// opened as a turn opens it, but not set up: its id, or why it doesn't
+/// load (`mafold plugins add`).
+pub async fn check_plugin(agent: &str, workdir: &str, spec: &str) -> Result<String, String> {
+    let node = super::resolve("node").ok_or("Node.js 22.18 or newer isn't installed on this computer, and plugins run on it")?;
+    let sdk = sdk_dir().map_err(|e| format!("couldn't write the harness SDK: {e}"))?;
+    let dir = plugins_dir(agent);
+    let probe = || async {
+        let code = format!(
+            "import {{ _probe }} from \"{SDK_NAME}\"\nconst [spec, ...dirs] = process.argv.slice(1)\nconst r = await _probe(spec, dirs)\nprocess.stdout.write(\"\\n{PROBE_MARK}\" + JSON.stringify(r) + \"\\n\", () => process.exit(0))"
+        );
+        let mut cmd = shell_command(&node, &[]);
+        cmd.arg("--import").arg(file_url(&sdk.join("hooks.mjs"))).args(["--input-type=module", "-e", &code, "--", spec, workdir]).arg(&dir);
+        cmd.current_dir(workdir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| "it was still loading after 30s".to_string())?
+            .map_err(|e| format!("couldn't run node: {e}"))?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        said.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.strip_prefix(PROBE_MARK)?).ok()).ok_or_else(|| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let why = err.lines().map(str::trim).find(|l| l.contains("Error")).unwrap_or("node stopped without an answer");
+            why.chars().take(400).collect::<String>()
+        })
+    };
+    let mut said = probe().await?;
+    if said["missing"] == json!(true) {
+        TsHost { agent: agent.to_string(), client: None, env: Vec::new() }.install(spec).await?;
+        said = probe().await?;
+    }
+    match (said["id"].as_str(), said["error"].as_str()) {
+        (Some(id), _) => Ok(id.to_string()),
+        (None, Some(e)) => Err(e.to_string()),
+        (None, None) => Err(format!("npm fetched {spec}, but it isn't in {}", dir.display())),
     }
 }
 
@@ -1361,6 +1430,24 @@ mod tests {
         std::fs::write(&f, "22").unwrap();
         assert_ne!(stamp(std::slice::from_ref(&f)), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `npm install` in the folder answers a plugin's peer `@mafold/harness`
+    /// from beside it, and keeps what an earlier install wrote.
+    #[test]
+    fn the_plugins_folder_answers_the_sdk_itself() {
+        let tmp = std::env::temp_dir().join(format!("mafold-plugins-folder-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(tmp.join("package.json")).unwrap()).unwrap();
+        plugins_folder(&tmp).unwrap();
+        assert_eq!(read()["overrides"][SDK_NAME], json!("file:./mafold-harness"));
+        assert!(tmp.join("mafold-harness/package.json").is_file());
+        // One an older mafold made, with a plugin already in it.
+        std::fs::write(tmp.join("package.json"), r#"{ "private": true, "dependencies": { "mafold-plugin-x": "^1.0.0" } }"#).unwrap();
+        plugins_folder(&tmp).unwrap();
+        assert_eq!(read()["dependencies"]["mafold-plugin-x"], json!("^1.0.0"));
+        assert_eq!(read()["overrides"][SDK_NAME], json!("file:./mafold-harness"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

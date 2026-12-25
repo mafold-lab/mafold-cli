@@ -10,15 +10,16 @@
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 
-use crate::harness::ts_loop::{npm_spec_ok, plugin_on, plugins_table, settings_file, with_plugins};
+use crate::harness::ts_loop::{self, npm_spec_ok, plugin_on, plugins_table, settings_file, with_plugins};
 
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum PluginsCmd {
     /// What is listed, on or off, and where each came from (the default).
     List,
     /// An npm plugin the loop loads beside its file's own, from the next
-    /// reply on: `mafold plugins add mafold-plugin-x@^1`. Fetched with
-    /// `npm install --ignore-scripts`.
+    /// reply on: `mafold plugins add mafold-plugin-x@^1`. Fetched now with
+    /// `npm install --ignore-scripts` and opened once to see that it loads;
+    /// one that doesn't isn't added.
     Add { spec: String },
     /// Take out one `add` put there. A plugin the harness file names is
     /// switched off instead (or taken out of the file).
@@ -29,20 +30,73 @@ pub enum PluginsCmd {
     Off { id: String },
 }
 
-pub fn run(cmd: PluginsCmd, agent: &str) -> Result<()> {
+/// `harness`: what the server says this agent runs on, when it was asked.
+pub async fn run(cmd: PluginsCmd, agent: &str, harness: Option<String>) -> Result<()> {
     let (_, path) = settings_file(agent, None).map_err(anyhow::Error::msg)?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let place = place_of(&text, harness, crate::supervisor::runs_as(agent));
     if cmd == PluginsCmd::List {
         print!("{}", list(&text).map_err(anyhow::Error::msg)?);
+        if let Err(why) = place.loop_folder(agent) {
+            println!("· none of them load: {why}");
+        }
         return Ok(());
     }
-    let (next, said) = edit(&text, &cmd)?;
+    let (next, mut said) = edit(&text, &cmd)?;
+    if let PluginsCmd::Add { spec } = &cmd {
+        let spec = spec.trim();
+        let folder = place.loop_folder(agent).map_err(|why| anyhow::anyhow!("not added: {why}"))?;
+        let id = ts_loop::check_plugin(agent, &folder, spec).await.map_err(|why| anyhow::anyhow!("not added, {spec} doesn't load: {why}"))?;
+        said.push_str(&format!(" (plugin `{id}`)"));
+    }
     if next != text {
         std::fs::write(&path, next).with_context(|| format!("couldn't write {}", path.display()))?;
     }
     println!("{said}");
     println!("· {} — goes up with @{agent}'s next turn", path.display());
     Ok(())
+}
+
+/// What an agent runs on and in which folder, as far as this computer knows.
+#[derive(Debug, Default, PartialEq)]
+struct Place {
+    harness: Option<String>,
+    folder: Option<String>,
+}
+
+/// The server's word on the harness first, then the file's, then the
+/// daemon's row; the folder is the file's `cwd`, else the daemon's own.
+fn place_of(text: &str, harness: Option<String>, daemon: Option<(Option<String>, String)>) -> Place {
+    let doc = text.parse::<toml::Value>().ok();
+    let run = |k: &str| doc.as_ref()?.get("run")?.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let (row_harness, row_folder) = daemon.map_or((None, None), |(h, w)| (h, Some(w)));
+    Place {
+        harness: harness.filter(|h| !h.is_empty()).or_else(|| run("harness")).or(row_harness),
+        folder: run("cwd").map(|c| crate::harness::expand_home(&c)).or(row_folder),
+    }
+}
+
+impl Place {
+    /// The folder whose `mafold.harness.ts` loads this agent's plugins, or
+    /// why nothing does.
+    fn loop_folder(&self, agent: &str) -> Result<String, String> {
+        if let Some(h) = &self.harness {
+            let h = crate::harness::select(h);
+            if h.id() != crate::harness::MAFOLD_HARNESS {
+                return Err(format!("@{agent} runs on {}, and these plugins are Mafold Harness's", h.id()));
+            }
+        }
+        let Some(folder) = &self.folder else {
+            return Err(format!("this computer doesn't know which folder @{agent} works in — set [run] cwd in its {}", crate::settings::TOML));
+        };
+        if ts_loop::entry(folder).is_none() {
+            return Err(format!(
+                "there is no {file} in {folder}, and that file is what loads plugins — the smallest one:\n  import {{ harness }} from \"@mafold/harness\"\n  export default harness()",
+                file = ts_loop::ENTRIES[0]
+            ));
+        }
+        Ok(folder.clone())
+    }
 }
 
 /// Whose settings: `--agent`, else this login's own handle, if this
@@ -141,14 +195,14 @@ fn edit(text: &str, cmd: &PluginsCmd) -> Result<(String, String)> {
                     let row = table.get_mut(&k).and_then(toml::Value::as_table_mut).expect("an added row is a table");
                     row.insert("npm".into(), toml::Value::String(spec.to_string()));
                     row.insert("on".into(), toml::Value::Boolean(true));
-                    format!("✓ {k} is now {spec}, on — loaded from the next reply on")
+                    format!("✓ {k} is now {spec}, on — it loads, from the next reply on")
                 }
                 None => {
                     let mut row = toml::value::Table::new();
                     row.insert("on".into(), toml::Value::Boolean(true));
                     row.insert("npm".into(), toml::Value::String(spec.to_string()));
                     table.insert(package(spec).to_string(), toml::Value::Table(row));
-                    format!("✓ added {spec} — fetched and loaded from the next reply on")
+                    format!("✓ added {spec} — it loads, from the next reply on")
                 }
             }
         }
@@ -237,6 +291,26 @@ mod tests {
         // The last one gone: the line goes, the section stays.
         let none = ed("[run]\nplugins = { y = { on = true, npm = \"y\" } }\nmodel = \"x\"\n", PluginsCmd::Remove { id: "y".into() });
         assert_eq!(none, "[run]\nmodel = \"x\"\n");
+    }
+
+    #[test]
+    fn an_agent_whose_loop_loads_no_plugins_is_told_why() {
+        let tmp = std::env::temp_dir().join(format!("mafold-plugins-place-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let here = tmp.to_string_lossy().into_owned();
+        let row = |h: &str| Some((Some(h.to_string()), here.clone()));
+        let said = |p: Place| p.loop_folder("ada:kit");
+
+        assert!(said(place_of("", None, row("claude-code"))).unwrap_err().contains("runs on claude-code"));
+        assert!(said(place_of("", None, row("mafold-harness"))).unwrap_err().contains("there is no mafold.harness.ts"));
+        std::fs::write(tmp.join("mafold.harness.ts"), "").unwrap();
+        assert_eq!(said(place_of("", None, row("mafold-harness"))), Ok(here.clone()));
+        // The server's word on the harness beats the daemon's row, and the file's folder its folder.
+        assert_eq!(said(place_of("", Some("mafold-harness".into()), row("claude-code"))), Ok(here.clone()));
+        let elsewhere = "[run]\ncwd = \"/nowhere/at/all\"\n";
+        assert!(said(place_of(elsewhere, None, row("mafold-harness"))).unwrap_err().contains("/nowhere/at/all"));
+        assert!(said(place_of("", None, None)).unwrap_err().contains("which folder"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -33,6 +33,10 @@ pub enum ComputerCmd {
     /// the top of their screen shows you at work, with Take over and Stop.
     /// Ctrl-C stops the program. One program at a time.
     ///
+    /// The first time, your owner turns on two macOS settings, and macOS may
+    /// restart Mafold for them: wait, the program starts again from the top
+    /// by itself once Mafold is back (it had touched no app yet).
+    ///
     /// The program is the body of an async function, given:
     ///
     ///   computer.open(name)      an app, by name or bundle id, opened behind what your owner has in front

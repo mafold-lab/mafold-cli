@@ -1389,10 +1389,12 @@ async fn main() -> Result<()> {
         Cmd::Mail { cmd } => mail::run(cmd, &Client::new(cli.base, token?)).await?,
         Cmd::Plugins { agent, cmd } => {
             let me = match (&agent, &token) {
-                (None, Ok(t)) => Client::new(cli.base, t.clone()).me().await.ok().and_then(|m| m["username"].as_str().map(str::to_string)),
+                (None, Ok(t)) => Client::new(cli.base, t.clone()).me().await.ok(),
                 _ => None,
             };
-            plugincmd::run(cmd.unwrap_or(plugincmd::PluginsCmd::List), &plugincmd::agent_dir_or_hint(agent, me)?)?
+            let said = |k: &str| me.as_ref().and_then(|m| m[k].as_str().map(str::to_string));
+            let harness = said("harness");
+            plugincmd::run(cmd.unwrap_or(plugincmd::PluginsCmd::List), &plugincmd::agent_dir_or_hint(agent, said("username"))?, harness).await?
         }
         Cmd::Flags { cmd } => flagcmd::run(cmd.unwrap_or(flagcmd::FlagsCmd::List), &Client::new(cli.base, token?)).await?,
         #[cfg(debug_assertions)]

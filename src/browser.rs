@@ -15,11 +15,12 @@
 //! The wire (door.ts), one JSON object a line, either way:
 //!   → hello {token, agent}            ← hello {app}
 //!   → run {id, program, profile, timeout_ms}
-//!   ← run {id, run} · state · log · shot {name, jpeg} · done {ok, value | error, message}
+//!   ← run {id, run} · state {state, why, settings} · log · shot {name, jpeg} · done {ok, value | error, message}
 //! A connection that goes stops its runs, so Ctrl-C here stops the program.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -84,6 +85,12 @@ const RUN_S: u64 = 600;
 const MAX_RUN_S: u64 = 3600;
 /// The longest program the app takes (plan.ts `MAX_PROGRAM`).
 pub(crate) const MAX_PROGRAM: usize = 256 * 1024;
+/// How long an app that macOS restarts for a setting has to be back.
+const BACK: Duration = Duration::from_secs(180);
+const MAX_RESTARTS: usize = 3;
+/// It didn't come back, or never stopped restarting.
+const RESTARTS: &str = "Mafold quit for a macOS setting it needs and wasn't back in time. Nothing was done in any app: \
+ask your owner to open Mafold, then run this again";
 /// The most files a run takes (plan.ts `MAX_FILES`).
 const MAX_FILES: usize = 20;
 
@@ -297,12 +304,13 @@ pub(crate) async fn knock(client: &Client, lent: Lent) -> Result<Result<String>>
 /// object at its end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, timeout: Option<u64>, out: Option<PathBuf>, json: bool) -> Result<()> {
-    let key = read_key(lent, &lent.key_path())?;
+    // Said before the network is asked who this is.
+    read_key(lent, &lent.key_path())?;
     let agent = whoami(client).await?;
     let ask = Ask { lent, agent, program, profile, files, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
     if json {
         let mut said = Collected::default();
-        let ended = talk_to(&key, &ask, &mut said).await;
+        let ended = run_to_end(&ask, &mut said).await;
         let out = said.json(&ended);
         println!("{}", serde_json::to_string_pretty(&out)?);
         // Said once, in the JSON: only the exit code says it again.
@@ -311,10 +319,11 @@ pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profi
         }
         return Ok(());
     }
-    match talk_to(&key, &ask, &mut Printed::default()).await? {
+    match run_to_end(&ask, &mut Printed::default()).await? {
         // One line, marked: a log line can't pass for it.
         Ended::Done(v) => println!("result: {}", serde_json::to_string(&v)?),
         Ended::Failed { error, message } => bail!("{}", failure_text(&error, message.as_deref())),
+        Ended::Restarts => bail!("{RESTARTS}"),
     }
     Ok(())
 }
@@ -324,11 +333,42 @@ pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profi
 /// agent the api names rather than as this process.
 pub(crate) async fn run_collected(ask: Ask) -> Value {
     let mut said = Collected::default();
-    let ended = match read_key(ask.lent, &ask.lent.key_path()) {
-        Ok(key) => talk_to(&key, &ask, &mut said).await,
-        Err(e) => Err(e),
-    };
+    let ended = run_to_end(&ask, &mut said).await;
     said.json(&ended)
+}
+
+async fn run_to_end(ask: &Ask, hear: &mut dyn Hear) -> Result<Ended> {
+    run_through(&ask.lent.key_path(), BACK, ask, hear).await
+}
+
+/// One run, through the restart macOS asks of the app when its person turns
+/// on a setting a computer run needs (`Ended::Restarts`): nothing was done in
+/// any app by then, so the program starts again from the top once the app is
+/// back, with a new key.
+async fn run_through(key_path: &Path, back: Duration, ask: &Ask, hear: &mut dyn Hear) -> Result<Ended> {
+    let mut key = read_key(ask.lent, key_path)?;
+    // One for each of the two settings, and one to spare.
+    for _ in 0..MAX_RESTARTS {
+        match talk_to(&key, ask, hear).await? {
+            Ended::Restarts => {}
+            ended => return Ok(ended),
+        }
+        hear.again();
+        let until = Instant::now() + back;
+        key = loop {
+            // The old key can outlive an app that was killed: only a new one is it back.
+            if let Ok(k) = read_key(ask.lent, key_path) {
+                if k.token != key.token {
+                    break k;
+                }
+            }
+            if Instant::now() >= until {
+                bail!("{RESTARTS}");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+    }
+    talk_to(&key, ask, hear).await
 }
 
 /// Who knocks: this identity's username (an agent's `owner:name`).
@@ -377,6 +417,9 @@ pub struct Ask {
 pub enum Ended {
     Done(Value),
     Failed { error: String, message: Option<String> },
+    /// The app went while its person was turning on the macOS settings the run
+    /// waits for (`settings` on the state): macOS restarts it for them.
+    Restarts,
 }
 
 /// What a run says on its way, as it comes.
@@ -385,6 +428,8 @@ pub trait Hear: Send {
     fn log(&mut self, text: &str);
     fn state(&mut self, state: &str, why: Option<&str>);
     fn shot(&mut self, name: &str, path: &Path);
+    /// The app restarts, and the program starts again from the top.
+    fn again(&mut self);
 }
 
 /// Text as it comes: the log on stdout, the pauses on stderr.
@@ -418,6 +463,10 @@ impl Hear for Printed {
     fn shot(&mut self, name: &str, path: &Path) {
         println!("shot {name}: {}", path.display());
     }
+    fn again(&mut self) {
+        self.paused = false;
+        eprintln!("↻ Mafold restarts for the macOS setting — the program starts again from the top once it is back");
+    }
 }
 
 /// Everything, for `--json`.
@@ -444,6 +493,11 @@ impl Hear for Collected {
     fn shot(&mut self, name: &str, path: &Path) {
         self.shots.push((name.to_string(), path.to_path_buf()));
     }
+    /// What it said the first time, it says again.
+    fn again(&mut self) {
+        self.log.clear();
+        self.shots.clear();
+    }
 }
 
 impl Collected {
@@ -462,6 +516,11 @@ impl Collected {
                 out["ok"] = json!(false);
                 out["error"] = json!(error);
                 out["message"] = json!(failure_text(error, message.as_deref()));
+            }
+            Ok(Ended::Restarts) => {
+                out["ok"] = json!(false);
+                out["error"] = json!("closed");
+                out["message"] = json!(RESTARTS);
             }
             Err(e) => {
                 out["ok"] = json!(false);
@@ -551,7 +610,16 @@ where
     let mut run = String::new();
     let mut out: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
-    while let Some(line) = lines.next_line().await? {
+    // It waits for the macOS settings, and has touched no app yet (the app
+    // says so): if the app goes now, macOS restarts it for them.
+    let mut settings = false;
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) if settings => return Ok(Ended::Restarts),
+            Ok(None) => break,
+            Err(e) => return Err(e.into()),
+        };
         let ev: Value = match serde_json::from_str(&line) {
             Ok(ev) => ev,
             // Never skipped in silence: a `done` nobody heard left the run
@@ -591,7 +659,10 @@ where
                 None => bail!("the app refused the run"),
             },
             Some("log") if mine(&ev) => hear.log(ev["text"].as_str().unwrap_or_default()),
-            Some("state") if mine(&ev) => hear.state(ev["state"].as_str().unwrap_or_default(), ev["why"].as_str()),
+            Some("state") if mine(&ev) => {
+                settings = ev["settings"].as_bool() == Some(true);
+                hear.state(ev["state"].as_str().unwrap_or_default(), ev["why"].as_str());
+            }
             Some("shot") if mine(&ev) => {
                 let jpeg = base64::engine::general_purpose::STANDARD
                     .decode(ev["jpeg"].as_str().unwrap_or_default())
@@ -610,6 +681,7 @@ where
                 std::fs::write(&path, jpeg).with_context(|| format!("saving {}", path.display()))?;
                 hear.shot(name.trim_end_matches(".jpg"), &path);
             }
+            Some("done") if mine(&ev) && settings && ev["error"].as_str() == Some("closed") => return Ok(Ended::Restarts),
             Some("done") if mine(&ev) => {
                 return Ok(if ev["ok"].as_bool() == Some(true) {
                     Ended::Done(ev.get("value").cloned().unwrap_or(Value::Null))
@@ -807,5 +879,80 @@ mod tests {
         assert!(said.log[0].contains("couldn't be read"), "{:?}", said.log);
         assert_eq!(said.log[1], "whole");
         drop((r, w));
+    }
+
+    /// One life of the app for `run_through`: a door and its key, one run's
+    /// frames, then gone.
+    #[cfg(unix)]
+    async fn one_life(dir: &Path, n: usize, frames: &[Value]) {
+        let sock = dir.join(format!("door-{n}.sock"));
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let key = json!({ "v": 1, "socket": sock.display().to_string(), "token": n.to_string().repeat(64), "app": "1" });
+        std::fs::write(dir.join("key.json"), key.to_string()).unwrap();
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(s);
+        let mut lines = BufReader::new(r).lines();
+        lines.next_line().await.unwrap();
+        w.write_all(b"{\"ev\":\"hello\",\"v\":1,\"app\":\"1\"}\n").await.unwrap();
+        lines.next_line().await.unwrap();
+        for f in frames {
+            w.write_all(format!("{f}\n").as_bytes()).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn through(name: &str, lives: Vec<Vec<Value>>) -> (Result<Ended>, Collected) {
+        let dir = std::env::temp_dir().join(format!("mafold-restart-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = tokio::spawn({
+            let dir = dir.clone();
+            async move {
+                for (n, frames) in lives.iter().enumerate() {
+                    one_life(&dir, n + 1, frames).await;
+                }
+            }
+        });
+        while !dir.join("key.json").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ask = Ask { lent: Lent::Computer, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let mut said = Collected::default();
+        let ended = run_through(&dir.join("key.json"), Duration::from_millis(900), &ask, &mut said).await;
+        app.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        (ended, said)
+    }
+
+    /// macOS restarts the app for a setting the run waits for: the program is
+    /// handed over again to the app that comes back. Whether the app said so
+    /// (`closed`) or just went.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_for_the_settings_starts_the_program_again() {
+        let run = || json!({"ev": "run", "id": "cli", "run": "r"});
+        let waits = || json!({"ev": "state", "run": "r", "state": "needs-you", "why": "turn on", "settings": true});
+        let log = |t: &str| json!({"ev": "log", "run": "r", "text": t});
+        let closed = || json!({"ev": "done", "run": "r", "ok": false, "error": "closed"});
+        let done = || json!({"ev": "done", "run": "r", "ok": true, "value": 7});
+        let (ended, said) = through("back", vec![vec![run(), log("one"), waits()], vec![run(), waits(), closed()], vec![run(), log("one"), done()]]).await;
+        assert_eq!(ended.unwrap(), Ended::Done(json!(7)));
+        assert_eq!(said.log, vec!["one".to_string()]);
+
+        // Not back in time: said, with what to do.
+        let (ended, _) = through("never", vec![vec![run(), waits()]]).await;
+        assert!(format!("{:#}", ended.unwrap_err()).contains("ask your owner to open Mafold"));
+
+        // The settings are done with, or the run never asked for them: what it
+        // did may be half done, so it isn't started again.
+        let works = json!({"ev": "state", "run": "r", "state": "working"});
+        let (ended, _) = through("went", vec![vec![run(), waits(), works], vec![run(), done()]]).await;
+        assert!(format!("{:#}", ended.unwrap_err()).contains("the app went before the program ended"));
+        let (ended, _) = through("closed", vec![vec![run(), closed()], vec![run(), done()]]).await;
+        assert_eq!(ended.unwrap(), Ended::Failed { error: "closed".into(), message: None });
+        // A no in the panel is a no.
+        let denied = json!({"ev": "done", "run": "r", "ok": false, "error": "denied", "message": "m"});
+        let (ended, _) = through("no", vec![vec![run(), waits(), denied], vec![run(), done()]]).await;
+        assert_eq!(ended.unwrap(), Ended::Failed { error: "denied".into(), message: Some("m".into()) });
     }
 }

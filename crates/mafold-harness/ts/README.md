@@ -67,17 +67,20 @@ export default harness({
 })
 ```
 
-- A package name is looked for in the agent's folder (`node_modules`, as `npm i` puts it). If it isn't there, the daemon fetches it into `~/.mafold/harness-ts/plugins/<agent>` with `npm install --ignore-scripts`, so nothing in it runs until your file loads it.
+- A package name is looked for in the agent's folder (`node_modules`, as `npm i` puts it). If it isn't there, the daemon fetches it into `~/.mafold/harness-ts/plugins/<agent>` with `npm install --ignore-scripts`, so nothing in it runs until your file loads it. It may ship JavaScript or TypeScript.
 - Its default export is a plugin, or `(options) => plugin` for the `[name, options]` form.
-- A package that names `@mafold/harness` in `peerDependencies` must accept this SDK's `VERSION`; one that doesn't load is skipped, and the reply says why.
+- A package that names `@mafold/harness` in `peerDependencies` must accept this SDK's `VERSION`; one that doesn't load is skipped, and the reply says why. The daemon answers `@mafold/harness` itself when it fetches a plugin, so naming it there needs nothing on npm.
+- A plugin whose `setup` throws is left out of that turn, with whatever it had put in place, and the reply says why. That goes for one that guards the agent too (a `turn/admit` hook): without it the agent answers. Two plugins with a tool of the same name: the later one's is used, and the daemon's log says so.
 - Every plugin the file loads is listed in the agent's `mafold.toml` as `[run] plugins`, with where it came from. That line is where plugins are managed (ops 12-19 «plugin 等等的管理 第一性是通过cli或配置文件来修改»): edit it, or use `mafold plugins` on the agent's computer:
 
   ```sh
   mafold plugins                       # what is listed, on or off, and where each came from
-  mafold plugins add mafold-plugin-x@^1  # loaded from the next reply on, beside the file's own
+  mafold plugins add mafold-plugin-x@^1  # fetched and opened now; loaded from the next reply on, beside the file's own
   mafold plugins off <id>              # not set up from the next reply on; `on` turns it back
   mafold plugins remove <id>           # one `add` put there (a file's own plugin is switched off instead)
   ```
+
+  `add` refuses a package that doesn't load, an agent that doesn't run on Mafold Harness, and a folder with no `mafold.harness.ts`, and says which.
 
   `--agent <handle>` picks the agent when this login isn't it. A plugin's `about` is the line shown under its name.
 
