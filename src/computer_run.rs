@@ -72,6 +72,9 @@ pub enum ComputerCmd {
     /// An app that draws its own window names little in a look (`note` says
     /// so): take a shot, open the picture, and use {x, y} of it in your next
     /// program.
+    /// An app that is a web page inside (Orca, Slack, VS Code) names its things
+    /// but takes no `type` from behind: write a field with
+    /// app.fill(ref, text), all of what it should hold.
     ///
     /// Never a password field: typing there throws (`password`). A press that
     /// sends, pays or deletes is shown to your owner first, and so is Return
