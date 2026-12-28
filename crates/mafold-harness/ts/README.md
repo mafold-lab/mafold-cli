@@ -35,7 +35,7 @@ export default harness({ plugins: [clock], loop: defaultLoop })
 - `ctx.steer.take()` returns what people said while the turn was working. `ctx.steer.waiting()` tells you whether anyone is still typing.
 - `ctx.say(text)`, `ctx.notice(text)` and `ctx.emit(event)` draw onto the reply. `ctx.card("mafold/fold", attrs, body)` puts any card in it. `ctx.log(...)` writes to the daemon's log.
 - `ctx.turn` says who sent the message (`sender`), where (`conv`, `channel`) and which agent this is (`agent`).
-- `ctx.turn.guest` is true when the message came from someone outside the owner's circle, whom an open `[access]` lets in (`allow = ["*"]`, `others = "paid"`), or was passed on for one. They meet this same loop, but the daemon gives the turn none of the computer's tools and no web search. Your plugins' tools are still offered, and your own code runs as it always does, so check `guest` before doing anything only your people should be able to ask for.
+- `ctx.turn.guest` is true when the message came from someone outside the owner's circle, whom an open `[access]` lets in (`allow = ["*"]`, `others = "paid"`), or was passed on for one. They meet this same loop, but the daemon gives the turn none of the computer's tools; it still searches the web, on whatever runs the agent. Your plugins' tools are still offered, and your own code runs as it always does, so check `guest` before doing anything only your people should be able to ask for.
 - `ctx.stopped` and `ctx.signal` report Stop.
 
 ## Hooks

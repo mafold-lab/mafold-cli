@@ -14,6 +14,15 @@ pub fn ip_is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// 198.18/15, the range Clash, Mihomo, Surge and sing-box hand out in Fake-IP
+/// mode: a made-up address per name, turned back into the name when the
+/// connection reaches the proxy on this machine. Not public
+/// ([`ip_is_public`] says no); only a caller that can prove who answered —
+/// TLS for the name it asked for — may still connect to one.
+pub fn ip_is_proxy_stand_in(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+}
+
 /// A URL's host as written: an IP literal by [`ip_is_public`], a name unless
 /// it is one of the names that mean "this machine / this network". A name
 /// that RESOLVES inside is caught where the connection is made.
@@ -87,6 +96,17 @@ mod tests {
         }
         for h in ["board.mafold.app", "8.8.8.8", "[2606:4700::1111]"] {
             assert!(host_is_public(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_proxys_stand_in_is_198_18_and_19_only_and_never_public() {
+        for ip in ["198.18.0.167", "198.19.255.254"] {
+            let ip = ip.parse().unwrap();
+            assert!(ip_is_proxy_stand_in(ip) && !ip_is_public(ip), "{ip}");
+        }
+        for ip in ["198.17.255.255", "198.20.0.1", "192.168.1.1", "127.0.0.1", "::ffff:198.18.0.1", "fc00::1"] {
+            assert!(!ip_is_proxy_stand_in(ip.parse().unwrap()), "{ip}");
         }
     }
 }

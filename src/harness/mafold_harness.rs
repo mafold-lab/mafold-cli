@@ -26,9 +26,11 @@
 //! - **Corrected mid-turn.** What someone says while it works is read from the
 //!   turn's steer mailbox at the next tool boundary; the daemon has already
 //!   drawn the seam.
-//! - **Its folder, for the owner's circle** ([`super::computer`]), and the
-//!   server's search and page reading on the owner's wallet
-//!   ([`super::server_tools`]); a guest's turn gets no tools at all.
+//! - **Its folder, for the owner's circle** ([`super::computer`]) — and, for
+//!   everyone the agent answers, searching the web: on the login or key that
+//!   runs the turn, else the server's search on the owner's wallet
+//!   ([`super::server_tools`]). A guest's turn gets what runs elsewhere and
+//!   nothing that reaches this computer (ops 12-27 「放开搜索, 其他的同理」).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -438,7 +440,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // What the turn runs on: the owner's Claude Code login here, or their
     // Codex login, when the daemon says so; else the wallet's key, the owner's
     // Go key or their own.
-    let key_searches = !mount.guest && Fuel::from_env(&env).is_some_and(|f| f.key_searches())
+    let key_searches = Fuel::from_env(&env).is_some_and(|f| f.key_searches())
         && !crate::fuel::claude_in(&env)
         && !crate::fuel::codex_in(&env);
     let engine = if crate::fuel::claude_in(&env) {
@@ -547,28 +549,34 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // speaking: it is the agent, so someone let in by `[access]` meets the
     // same one (ops 12-23 «所有人都能聊»). A guest's turn is said to be one
     // (`turn.guest`) and is given none of the computer's tools below.
+    let guest = mount.guest;
     let ts_entry = crate::flags::enabled(ts_loop::FLAG).then(|| ts_loop::entry(&workdir)).flatten();
-    if !mount.guest {
+    if !guest {
         plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), shell_env.clone(), proc.clone())));
-        // …and what the server adds: searching the web and reading a page, on
-        // the owner's wallet (`server_tools`) — but on a plan that searches
-        // of its own (Codex's web search, Claude Code's WebSearch), the
-        // plan's search, which nobody's wallet pays for (ops 12-05).
-        // The owner's own key does too, on the API it came from.
-        let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_)) || key_searches;
-        if key_searches {
-            plugins.push(Arc::new(PersonaPlugin::new(KEY_SEARCH)));
-        }
-        if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
-            if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, copies.to_path_buf()).await {
+    }
+    // …and, whoever is speaking, what the server adds: searching the web and
+    // reading a page, on the owner's wallet (`server_tools`) — but on a plan
+    // that searches of its own (Codex's web search, Claude Code's WebSearch),
+    // the plan's search, which nobody's wallet pays for (ops 12-05). The
+    // owner's own key does too, on the API it came from. A guest's turn asks
+    // for search alone, not for memory.
+    let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_)) || key_searches;
+    if key_searches {
+        plugins.push(Arc::new(PersonaPlugin::new(KEY_SEARCH)));
+    }
+    if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
+        if !(guest && own_search) {
+            if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, !guest, copies.to_path_buf()).await {
                 plugins.push(Arc::new(server));
             }
-            // …and on a Codex plan, pictures drawn on it, as a Cloud agent on
-            // a Codex connection draws them (flag `harnessImagegen`).
-            if let Engine::Codex(login, _) = &engine {
-                if crate::flags::enabled(codex_images::FLAG) {
-                    plugins.push(Arc::new(codex_images::CodexImages::new(login.clone(), client.clone(), draft.clone(), PathBuf::from(&workdir))));
-                }
+        }
+        // …and on a Codex plan, pictures drawn on it, as a Cloud agent on
+        // a Codex connection draws them (flag `harnessImagegen`). A guest's
+        // aren't kept in the owner's folder.
+        if let Engine::Codex(login, _) = &engine {
+            if crate::flags::enabled(codex_images::FLAG) {
+                let folder = (!guest).then(|| PathBuf::from(&workdir));
+                plugins.push(Arc::new(codex_images::CodexImages::new(login.clone(), client.clone(), draft.clone(), folder)));
             }
         }
     }
@@ -605,7 +613,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         Engine::Codex(login, model) => Arc::new(
             mafold_harness::CodexResponsesRuntime::new(login, model, session.clone())
                 .with_reasoning_effort(effort.clone())
-                .with_web_search(!mount.guest),
+                .with_web_search(true),
         ),
         Engine::Claude(model) => {
             let engine = Arc::new(ClaudeEngine::new(claude_fuel::Spawn {
@@ -617,7 +625,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
                 history: kept,
                 words: messages.last().cloned().unwrap_or_default(),
                 exe: claude_fuel::bridge_exe(&env),
-                web: !mount.guest,
+                guest,
             }));
             on_claude = Some(engine.clone());
             engine
@@ -1834,21 +1842,33 @@ export default harness({
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "Learns on the phone.");
     }
 
-    /// A guest's turn never asks the server (nobody else spends the owner's
-    /// wallet); a call the server can't run is a failed step in words, and
-    /// the turn goes on.
+    /// A guest's turn searches on the server like anyone's — and asks for
+    /// nothing else: no memory, and none of the computer's tools.
     #[tokio::test]
-    async fn a_guest_never_asks_the_server_and_a_refused_call_is_a_failed_step() {
+    async fn a_guest_searches_and_reaches_nothing_on_the_computer() {
         let work = folder("search-guest");
-        let (api, calls) = server(true).await;
-        let (base, _) = model(vec![says("Hi.")]).await;
-        let mut t = turn(&work, &surface("search-guest"), None, "hi", wallet(&base));
-        t.client = Some(Client::new(api.clone(), "mb_probe".into()));
+        let (api, calls) = server(false).await;
+        let (base, bodies) = model(vec![runs("c1", "web_search", json!({ "query": "mafold" })), says("Found it.")]).await;
+        let mut t = turn(&work, &surface("search-guest"), None, "look it up", wallet(&base));
+        t.client = Some(Client::new(api, "mb_probe".into()));
         t.mount.guest = true;
+        let draft = t.draft.clone();
         let (out, _) = drive(t).await;
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert!(calls.lock().unwrap().is_empty(), "a guest's turn asked the server");
+        let bodies = bodies.lock().unwrap();
+        let offered: Vec<&str> = bodies[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert_eq!(offered, ["web_search"]);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].1, json!({ "draft": draft, "memory": false, "search": true }));
+        assert_eq!((calls[1].0.as_str(), &calls[1].1["name"]), ("turnToolCall", &json!("web_search")));
+    }
 
+    /// A call the server can't run is a failed step in words, and the turn
+    /// goes on.
+    #[tokio::test]
+    async fn a_refused_call_is_a_failed_step() {
+        let (api, _) = server(true).await;
+        let work = folder("search-refused");
         let (base, bodies) = model(vec![runs("c1", "web_search", json!({ "query": "x" })), says("Couldn't search.")]).await;
         let mut t = turn(&work, &surface("search-refused"), None, "look it up", wallet(&base));
         t.client = Some(Client::new(api, "mb_probe".into()));

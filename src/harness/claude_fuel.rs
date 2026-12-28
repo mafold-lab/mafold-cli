@@ -59,6 +59,11 @@ const TOKEN_ENV: &str = "MAFOLD_BRIDGE_TOKEN";
 /// inside the step; the reply draws them as they go ([`ChatEvent::Ran`]).
 const OWN_TOOLS: &str = "WebSearch,WebFetch";
 
+/// What a guest's turn keeps of them (ops 12-27 「放开搜索, 其他的同理」):
+/// Anthropic runs the search, but `WebFetch` opens the page from this
+/// computer, with whatever its network reaches.
+const GUEST_TOOLS: &str = "WebSearch";
+
 /// How long Claude Code waits on one of the kernel's tools, in ms. Its own
 /// default would end a long build; a person's Stop ends the turn instead.
 const TOOL_TIMEOUT_MS: &str = "86400000";
@@ -98,10 +103,9 @@ pub struct Spawn {
     pub words: Value,
     /// This program, which `claude` starts as the bridge.
     pub exe: PathBuf,
-    /// Claude Code's own web search and fetch ([`OWN_TOOLS`]) — for the
-    /// owner's circle only, as the computer is: a guest's turn fetches
-    /// nothing from this computer's network.
-    pub web: bool,
+    /// A guest's turn: of Claude Code's own tools it searches and no more
+    /// ([`GUEST_TOOLS`]).
+    pub guest: bool,
 }
 
 /// The turn's model, as `claude --model` takes it: a Claude id or one of its
@@ -760,6 +764,7 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         }
         None => super::claude(),
     };
+    let own = if spawn.guest { GUEST_TOOLS } else { OWN_TOOLS };
     cmd.arg("-p")
         .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         // The harness's prompt is the whole system prompt. A session is
@@ -771,7 +776,7 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         // None of Claude Code's own tools, skills or settings but its web
         // search and fetch: what else it can do is what the kernel offers,
         // as on every other fuel.
-        .args(["--tools", if spawn.web { OWN_TOOLS } else { "" }])
+        .args(["--tools", own])
         .arg("--disable-slash-commands")
         .args(["--setting-sources", ""])
         .arg("--strict-mcp-config");
@@ -780,12 +785,8 @@ fn command(spawn: &Spawn, system_file: &Path, mcp_file: Option<&Path>, resume: O
         cmd.arg("--mcp-config").arg(f);
         allowed.push(format!("mcp__{SERVER}"));
     }
-    if spawn.web {
-        allowed.push(OWN_TOOLS.into());
-    }
-    if !allowed.is_empty() {
-        cmd.arg("--allowedTools").arg(allowed.join(","));
-    }
+    allowed.push(own.into());
+    cmd.arg("--allowedTools").arg(allowed.join(","));
     if let Some(m) = &spawn.model {
         cmd.arg("--model").arg(m);
     }
@@ -1207,7 +1208,7 @@ mod tests {
             history: 2..6,
             words: words.clone(),
             exe: PathBuf::from("mafold"),
-            web: false,
+            guest: true,
         };
         let head = [json!({ "role": "system", "content": "persona" }), json!({ "role": "user", "content": "data" })];
         let said = |s: &str| json!({ "role": "user", "content": s });
@@ -1364,11 +1365,11 @@ mod tests {
         assert_eq!(shown, ["call:toolu_ws:WebSearch:\"nvda close\"", "result:toolu_ws:Web search results", "text:138.81"]);
     }
 
-    /// The owner's circle gets Claude Code's search and fetch beside the
-    /// kernel's tools; a guest's turn gets none of Claude Code's own.
+    /// Everyone's turn searches beside the kernel's tools; a guest's never
+    /// fetches a page from this computer.
     #[test]
-    fn web_tools_only_for_the_owners_circle() {
-        let args = |web: bool| -> Vec<String> {
+    fn a_guest_searches_and_fetches_nothing_from_here() {
+        let args = |guest: bool| -> Vec<String> {
             let spawn = Spawn {
                 workdir: PathBuf::from("."),
                 env: Vec::new(),
@@ -1378,18 +1379,18 @@ mod tests {
                 history: 0..0,
                 words: Value::Null,
                 exe: PathBuf::from("mafold"),
-                web,
+                guest,
             };
             let cmd = command(&spawn, Path::new("p"), Some(Path::new("m.json")), None);
             cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let after = |a: &[String], flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].clone());
-        let on = args(true);
+        let on = args(false);
         assert_eq!(after(&on, "--tools").as_deref(), Some("WebSearch,WebFetch"));
         assert_eq!(after(&on, "--allowedTools").as_deref(), Some("mcp__mafold,WebSearch,WebFetch"));
-        let off = args(false);
-        assert_eq!(after(&off, "--tools").as_deref(), Some(""));
-        assert_eq!(after(&off, "--allowedTools").as_deref(), Some("mcp__mafold"));
+        let guests = args(true);
+        assert_eq!(after(&guests, "--tools").as_deref(), Some("WebSearch"));
+        assert_eq!(after(&guests, "--allowedTools").as_deref(), Some("mcp__mafold,WebSearch"));
     }
 
     /// A refused turn says which window refused it, so the seat can move on.

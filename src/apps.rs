@@ -742,8 +742,10 @@ async fn cmd_call(
 /// the host as written, then every address it resolves to (refused, not
 /// filtered — a public and a private answer at once is a rebinding setup),
 /// and the connection pinned to the addresses just checked, no redirects.
+/// One thing is different here: a person's machine may sit behind a proxy in
+/// Fake-IP mode — see [`callable_addrs`].
 async fn public_only_client(target: &reqwest::Url) -> Result<reqwest::Client> {
-    use mafold_core::mafold_types::net::{host_is_public, ip_is_public};
+    use mafold_core::mafold_types::net::host_is_public;
     if !matches!(target.scheme(), "http" | "https") {
         anyhow::bail!("only http(s) addresses are called");
     }
@@ -760,15 +762,33 @@ async fn public_only_client(target: &reqwest::Url) -> Result<reqwest::Client> {
             .await
             .with_context(|| format!("{name} does not resolve"))?
             .collect();
-        if let Some(inside) = addrs.iter().find(|a| !ip_is_public(a.ip())) {
-            anyhow::bail!("{name} resolves to {}, which is not on the public internet — refusing to call it", inside.ip());
-        }
-        if addrs.is_empty() {
-            anyhow::bail!("{name} has no addresses");
-        }
-        builder = builder.resolve_to_addrs(name, &addrs);
+        builder = builder.resolve_to_addrs(name, &callable_addrs(name, target.scheme(), addrs)?);
     }
     Ok(builder.build()?)
+}
+
+/// Which of the addresses `name` resolved to the call may connect to.
+///
+/// With Clash and its kin in Fake-IP mode EVERY name resolves into 198.18/15,
+/// and the proxy swaps the real address in once the connection is made — so
+/// refusing that range refused every app on such a machine (Harry, 12-28).
+/// Over https it is let through: wherever the proxy ends up connecting, it
+/// must hold a certificate for `name` before the token or anything else is
+/// sent, and a router or a NAS doesn't. Over http nothing vouches for the far
+/// end, so there it stays refused. Only the stand-ins are used then: any other
+/// address in the same answer is not connected to.
+fn callable_addrs(name: &str, scheme: &str, addrs: Vec<std::net::SocketAddr>) -> Result<Vec<std::net::SocketAddr>> {
+    use mafold_core::mafold_types::net::{ip_is_proxy_stand_in, ip_is_public};
+    if scheme == "https" && addrs.iter().any(|a| ip_is_proxy_stand_in(a.ip())) {
+        return Ok(addrs.into_iter().filter(|a| ip_is_proxy_stand_in(a.ip())).collect());
+    }
+    if let Some(inside) = addrs.iter().find(|a| !ip_is_public(a.ip())) {
+        anyhow::bail!("{name} resolves to {}, which is not on the public internet — refusing to call it", inside.ip());
+    }
+    if addrs.is_empty() {
+        anyhow::bail!("{name} has no addresses");
+    }
+    Ok(addrs)
 }
 
 async fn cmd_list(base: String, token: Option<String>) -> Result<()> {
@@ -1045,6 +1065,8 @@ mod call_tests {
             "http://169.254.169.254/latest/meta-data",
             "http://router.local/x",
             "http://[::ffff:10.0.0.1]/x",
+            // A stand-in is let through for a NAME only (`callable_addrs`).
+            "https://198.18.0.167/x",
         ] {
             let url = reqwest::Url::parse(at).unwrap();
             let err = public_only_client(&url).await.expect_err(at);
@@ -1054,5 +1076,27 @@ mod call_tests {
         assert!(public_only_client(&ftp).await.is_err(), "only http(s)");
         // A public literal is fine (no lookup needed to build the client).
         assert!(public_only_client(&reqwest::Url::parse("https://8.8.8.8/x").unwrap()).await.is_ok());
+    }
+
+    /// Behind a proxy in Fake-IP mode every app resolves into 198.18/15. An
+    /// https app is called through it; an http one, and any other inside
+    /// address, is refused as before.
+    #[test]
+    fn a_fake_ip_proxys_stand_in_is_called_over_https_only() {
+        let at = |ips: &[&str]| -> Vec<std::net::SocketAddr> {
+            ips.iter().map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), 443)).collect()
+        };
+        let ask = |scheme: &str, ips: &[&str]| callable_addrs("flow.mafold.app", scheme, at(ips));
+
+        assert_eq!(ask("https", &["198.18.0.167"]).unwrap(), at(&["198.18.0.167"]));
+        // Whatever else is in the answer is not connected to.
+        assert_eq!(ask("https", &["fc00::7", "198.18.0.167", "192.168.1.1"]).unwrap(), at(&["198.18.0.167"]));
+        assert!(ask("http", &["198.18.0.167"]).is_err());
+
+        assert_eq!(ask("https", &["172.64.80.1"]).unwrap(), at(&["172.64.80.1"]));
+        assert!(ask("https", &["172.64.80.1", "192.168.1.1"]).is_err(), "public and private at once");
+        assert!(ask("https", &["127.0.0.1"]).is_err());
+        assert!(ask("https", &["fc00::7"]).is_err());
+        assert!(ask("https", &[]).is_err());
     }
 }

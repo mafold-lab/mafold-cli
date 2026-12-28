@@ -57,6 +57,13 @@ pub fn run_text(v: &Value) -> String {
              wrote are gone (inputs were copied in again).\n",
         );
     }
+    let there: Vec<&str> = v["in_dir"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !there.is_empty() {
+        out.push_str("Files here:\n");
+        for name in there {
+            out.push_str(&format!("/mnt/data/in/{name}\n"));
+        }
+    }
     for (name, key) in [("stdout", "stdout"), ("stderr", "stderr")] {
         let text = v[key].as_str().unwrap_or("");
         if text.trim().is_empty() {

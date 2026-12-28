@@ -10,9 +10,9 @@
 //! - **Never in the way.** A server that can't say (an older one, no search
 //!   set up there, the network) adds nothing to the turn, which goes on as it
 //!   would have.
-//! - **The owner's circle only**, as the shell is ([`super::computer`]): a
-//!   guest's turn is never handed this, so nobody else spends the owner's
-//!   wallet ([`super::mafold_harness`]).
+//! - **Whoever the agent answers** (ops 12-27 「放开搜索, 其他的同理」): its owner
+//!   pays, as a Cloud agent's does, inside the cap on its grant when the wallet
+//!   fuels it. Its memory stays the circle's: a guest's turn doesn't ask for it.
 //! - **Its memory, kept on Mafold** (flag `harnessMemory`, for the person
 //!   whose memory it is; `.docs/harness-memory-v1.md`): the server hands the
 //!   memory plugin a hosted turn mounts, with its rules, index and summary as
@@ -52,9 +52,10 @@ impl ServerTools {
     /// What the server adds to the turn writing `draft`, asked over the
     /// agent's own token. `None` when it adds nothing, or can't say.
     /// `search`: whether the turn wants the server's search — not when its
-    /// model searches on its owner's plan.
-    pub async fn ask(client: &Client, draft: &str, search: bool, copies: PathBuf) -> Option<Self> {
-        let offered = match client.call("turnTools", json!({ "draft": draft, "memory": true, "search": search })).await {
+    /// model searches on its owner's plan. `memory`: whether it wants the
+    /// memory plugin — not on a guest's turn.
+    pub async fn ask(client: &Client, draft: &str, search: bool, memory: bool, copies: PathBuf) -> Option<Self> {
+        let offered = match client.call("turnTools", json!({ "draft": draft, "memory": memory, "search": search })).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("server tools: none for reply {draft} — {}", crate::logfile::one_line(&format!("{e:#}")));

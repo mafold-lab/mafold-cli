@@ -126,7 +126,7 @@ pub enum BrowserCmd {
     ///
     /// and for each tab:
     ///
-    ///   tab.goto(url)            → {url, title}
+    ///   tab.goto(url)            → {url, title}; a site's address, or a mafold:// one (below)
     ///   tab.look()               → {url, title, w, h, text, items: [{ref, role, name, x, y, w, h}]}
     ///   tab.click(target)        target: a ref from the last look ("e12") or the words on the thing
     ///   tab.fill(target, text)   write over what a field holds
@@ -142,11 +142,24 @@ pub enum BrowserCmd {
     ///   tab.cdp(method, params)  Accessibility.*, Page.getLayoutMetrics and Input.* only
     ///   tab.close()
     ///
+    /// browser.open and tab.goto also take a `mafold://` address, or its
+    /// https://mafold.com/open/… link: a file or a mini-app, alone in the tab,
+    /// as your owner sees it. Then look, click, read and shot work as on a site:
+    ///
+    ///   mafold://file/<chat id>/<message id>/<n>   the nth attachment of a message, from 1
+    ///   mafold://space/<group id or @name>/<path>  a file in a Space
+    ///   mafold://app/<owner>/<app>[?in=<chat id>]  a mini-app your owner has added
+    ///
+    /// Chats, channels and Settings don't open: `mafold read` and `mafold send`
+    /// are for chats. In a mini-app nothing you press spends from your owner's
+    /// wallet or writes in a chat as them. A PDF is drawn as pictures: use
+    /// `shot`, or read the file itself.
+    ///
     /// Never a password field: typing there, or filling one, throws. A call
     /// the app refused throws an Error with a `code`: password, mafold (a
     /// mafold.com page signed in as the person), refused (an address or
-    /// command not allowed), missing (nothing called that, or no
-    /// such file given), closed (the tab went), tabs (8 at most), ended. The program itself has no network, no
+    /// command not allowed), missing (nothing called that, no
+    /// such file given, or a mafold:// address with nothing there), closed (the tab went), tabs (8 at most), ended. The program itself has no network, no
     /// Node and no windows: only its tabs.
     ///
     /// How to work there:
