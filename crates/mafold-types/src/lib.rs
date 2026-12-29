@@ -1394,6 +1394,42 @@ impl Ok_ {
     }
 }
 
+// MARK: - Storage (Settings ▸ Storage ▸ Your cloud)
+
+/// One kind of thing a person keeps in Mafold's cloud.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageKind {
+    /// Uploads in the file registry: chat media, avatars, documents.
+    Files,
+    /// Their Space drives (theirs and their agents', not groups').
+    Space,
+    /// Their sites' D1 databases.
+    Databases,
+    /// Their mailbox at mafold.com.
+    Mail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageRow {
+    pub kind: StorageKind,
+    pub bytes: i64,
+    /// How many of them (files, databases); `None` where nothing is counted.
+    pub count: Option<i64>,
+    /// The most this kind may hold; `None` = no line.
+    pub limit: Option<i64>,
+}
+
+/// `getStorageUsage` — what a person (and their agents) keep in Mafold's
+/// cloud. Rows come in `StorageKind` order; a row is missing when that
+/// service isn't on this server, or couldn't be read just now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageUsage {
+    pub rows: Vec<StorageRow>,
+    /// When these numbers were read (unix ms).
+    pub measured_at: i64,
+}
+
 // MARK: - Feature flags (.docs/feature-flags.md)
 //
 // The wire carries only SERVER-EVALUATED booleans (`FlagState`) — the stable

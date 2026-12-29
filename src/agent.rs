@@ -9986,8 +9986,8 @@ fn apps_advice(guest: bool) -> &'static str {
 
 const APPS_BRIEF: &str = "\n• `mafold computer run job.js` — the apps on this Mac: one JavaScript program that \
 looks, clicks, types and takes pictures in your owner's own apps, in the background while they go on in theirs (the \
-API: `mafold computer run --help`). For the web, use the browser. The Mafold app asks your owner once for each app, and \
-a bar at the top of their screen shows you at work; it asks them again before each press that sends, pays or deletes, \
+API: `mafold computer run --help`). For the web, use the browser. The Mafold app asks your owner once for each app. \
+You work on a hidden screen of your own, so theirs stays as it is; it asks them again before each press that sends, pays or deletes, \
 and a no (`declined`) is final. Never a password: `computer.ask(why)` hands them the app for that step. Never send, pay \
 or delete anything they didn't ask you to. Never script the screen another way (AppleScript, \
 `cliclick`, `screencapture`).";
@@ -11685,13 +11685,14 @@ async fn handle(
     };
     let said: String = resumed.as_ref().map(|r| r.prefix.clone()).unwrap_or_default();
     // (A held bubble has no draft to say it in — and nothing to say yet.)
+    let runs_on = mafold_transcript::render::RunsOn { harness: Some(harness.id().to_string()), model: model.clone() };
     if !quiet {
         let _ = client
             .edit_draft(
                 &msg_id,
                 &mafold_transcript::render::with_generating(
                     &said,
-                    &mafold_transcript::render::generating_tag(turn_started_ms, 0, turn_started_ms, 0, 0),
+                    &runs_on.on(mafold_transcript::render::generating_tag(turn_started_ms, 0, turn_started_ms, 0, 0)),
                     crate::flags::enabled(brain::FLAG),
                 ),
             )
@@ -12031,7 +12032,7 @@ async fn handle(
         let channel_owned = channel_id.map(str::to_string);
         let live_draft = live_draft.clone();
         let proc = turn_proc.clone();
-        tokio::spawn(render_loop(ev_rx, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone()))
+        tokio::spawn(render_loop(ev_rx, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone(), runs_on.clone()))
     };
 
     // A spare sender keeps the renderer alive across a seat failover (below):
@@ -12437,7 +12438,7 @@ async fn handle(
                 let channel_owned = channel_id.map(str::to_string);
                 let live_draft = live_draft.clone();
                 let proc = turn_proc.clone();
-                tokio::spawn(render_loop(ev_rx2, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone()))
+                tokio::spawn(render_loop(ev_rx2, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone(), runs_on.clone()))
             };
             let retry = Turn {
                 // Re-carry the user's message VERBATIM: the first attempt's
@@ -12529,7 +12530,7 @@ async fn handle(
             let channel_owned = channel_id.map(str::to_string);
             let live_draft = live_draft.clone();
             let proc = turn_proc.clone();
-            tokio::spawn(render_loop(ev_rx3, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone()))
+            tokio::spawn(render_loop(ev_rx3, client, msg_id, thread_root_owned, channel_owned, live_draft, chat_states, chat_id, surface, ask_file, bg_shells, final_md, turn_started_ms, proc, said.clone(), context_seen.clone(), private.clone(), quiet_for(), wallet_draft.clone(), runs_on.clone()))
         };
         let fresh = Turn {
             prompt: full_prompt.clone(),
@@ -14850,6 +14851,10 @@ async fn render_loop(
     // steer moves the reply. Its total is read from the ledger before the
     // result card is stamped (`fuel::settled`). None off the wallet.
     wallet: Option<String>,
+    // The runtime and model the turn is on, for the generating card's look.
+    // The model is what the turn was asked to run until the harness says what
+    // it really runs (`RunStats::model`).
+    mut runs_on: mafold_transcript::render::RunsOn,
 ) {
     // Telegram `sendMessageDraft` model: keep the running FULL markdoc content
     // locally and push the whole snapshot (throttled ~300ms) via editDraft, with
@@ -14935,7 +14940,7 @@ async fn render_loop(
         () => {
             // Built by the shared renderer, so the api's server-side brains
             // emit a byte-identical indicator.
-            mafold_transcript::render::generating_tag_doing(
+            runs_on.on(mafold_transcript::render::generating_tag_doing(
                 started_ms,
                 hb.beat,
                 hb.at_ms,
@@ -14943,7 +14948,7 @@ async fn render_loop(
                 shells,
                 awaiting.as_deref(),
                 if quiet_turns { crate::doing::read(&doing_draft) } else { None }.as_deref(),
-            )
+            ))
         };
     }
 
@@ -15142,6 +15147,7 @@ async fn render_loop(
                     }
                     if let Some(m) = &s.model {
                         crate::panel::saw_model(m);
+                        runs_on.model = Some(m.clone());
                     }
                 }
                 // What a held bubble waits on: the agent's own words (the
@@ -22313,6 +22319,7 @@ mod bgtask_watch_tests {
                 journal: None,
             }),
             None,
+            Default::default(),
         ));
         for (pause, ev) in events {
             tokio::time::sleep(Duration::from_millis(pause)).await;
@@ -22351,6 +22358,7 @@ mod bgtask_watch_tests {
             rx, client, draft.clone(), None, None, live, Default::default(), conv,
             "live-surface".into(), "/nonexistent-ask".into(), Default::default(), Default::default(),
             crate::bgtasks::now_ms(), Default::default(), String::new(), Default::default(), private.clone(), None, None,
+            Default::default(),
         ));
         let compacted = AgentEvent::Compacted {
             pre_tokens: Some(180_000),
@@ -22392,7 +22400,7 @@ mod bgtask_watch_tests {
             rx, client, draft.clone(), None, None, Arc::new(std::sync::Mutex::new(draft.clone())), Default::default(),
             uuid::Uuid::new_v4().to_string(), "wallet-surface".into(), "/nonexistent-ask".into(), Default::default(),
             final_md.clone(), crate::bgtasks::now_ms(), Default::default(), String::new(), Default::default(),
-            Default::default(), None, wallet.then(|| draft.clone()),
+            Default::default(), None, wallet.then(|| draft.clone()), Default::default(),
         ));
         for ev in events {
             tx.send(ev).unwrap();
@@ -22771,6 +22779,7 @@ mod bgtask_watch_tests {
             rx, client, draft.clone(), None, None, live.clone(), states.clone(), conv.clone(),
             "sent-surface".into(), "/nonexistent-ask".into(), Default::default(), final_md.clone(),
             crate::bgtasks::now_ms(), Default::default(), String::new(), Default::default(), Default::default(), None, None,
+            Default::default(),
         ));
         for ev in [tool(), AgentEvent::Sent("found it".into()), AgentEvent::Text("Fixed.".into()), done()] {
             tx.send(ev).unwrap();

@@ -2256,6 +2256,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[],
         server: ClosedWithoutRecord,
     },
+    // ops 12-29 (「真的忘记密码了咋办」 → 「做，连修改密码一起」). Server-read: the
+    // signed-out door takes the verdict for no account, so "Forgot password?"
+    // shows only with a rollout of On for everyone; Settings ▸ Privacy and
+    // Security ▸ Password takes the person's own.
+    FlagMeta {
+        key: "passwordReset",
+        default: false,
+        dev_default: false,
+        label: "Forgot password, and changing it in Settings",
+        description: "The sign-in page offers Forgot password?: a six-digit code goes to the email \
+                      linked to the account (for at least a day), and a new password signs out \
+                      every other device. Settings ▸ Privacy and Security gets a Password row: \
+                      change it with the current password or a passkey. The sign-in page needs it \
+                      on for everyone; Settings shows it to whoever has it.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
     // Staged attachments sync across your devices (ops 11-16: 「如果有
     // attachments 比如有图片的时候 草稿无法多端同步」, "Build it, 25 MB cap").
     // Client only: a picked file uploads as it is staged and saveDraft lists it
@@ -3006,6 +3025,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-16 「我需要增加storage页面, 这样可以看到Mafold的存储占用」, picked
+    // «C · Device + Cloud» in «Settings ▸ Storage» on the demo. The web first (ops
+    // 12-28); the phone's page needs a native module and comes with app@1.1.30.
+    FlagMeta {
+        key: "storagePage",
+        default: false,
+        dev_default: false,
+        label: "Settings: Storage",
+        description: "Settings gets a Storage page: what Mafold keeps on this device (messages, \
+                      pictures and files, the app and its cards, draft attachments, docs, the \
+                      rest), with Clear cache, and what you keep in Mafold's cloud (files sent in \
+                      chats, your Space, your sites' databases, your mailbox) against each \
+                      allowance. The storage line moves from About to it. Off = no such page.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
         server: NotRead,
     },
     // ops 12-10 「profile的打開…我不要還有外邊框和間隔的 醜」, picked «Build it» on

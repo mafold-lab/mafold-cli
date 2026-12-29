@@ -29,8 +29,11 @@ pub enum ComputerCmd {
     /// Write the whole job as one program and hand it over once: what it logs
     /// is printed as it comes, each `shot` is saved as a .jpg (the path is
     /// printed), and what it returns is printed last, as `result: <JSON>`. The
-    /// app asks your owner once for each app, in its own dialog, and a bar at
-    /// the top of their screen shows you at work, with Take over and Stop.
+    /// app asks your owner once for each app, in its own dialog. The apps you
+    /// open are moved to a hidden screen of your own while you work and put back
+    /// when you end, so your owner's screen stays theirs; Mafold's icon in the
+    /// menu bar says you are at work, with Take over and Stop. An app your owner
+    /// is in when you open it stays where it is.
     /// Ctrl-C stops the program. One program at a time.
     ///
     /// The first time, your owner turns on two macOS settings, and macOS may
@@ -43,6 +46,8 @@ pub enum ComputerCmd {
     ///   computer.apps()          the apps here: [{id, name, running, use}]; `use` is "yes" (once your owner
     ///                            says so), "look" (terminals: seen, not touched) or "no" (password managers,
     ///                            System Settings, Mafold itself)
+    ///   computer.screen(where)   before the first open, only if your owner asked for it: 2 or 3 works on that
+    ///                            monitor of theirs, "here" leaves each window where it is
     ///   computer.ask(why)        hand the app to your owner for a step only they do (a password, a code) and
     ///                            wait until they hand it back
     ///   console.log(...)         printed here

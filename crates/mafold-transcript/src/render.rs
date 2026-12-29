@@ -232,6 +232,34 @@ pub fn generating_tag_plain(started_ms: u64, beat: u64, beat_at_ms: u64) -> Stri
     format!("\n{{% mafold/generating started={started_ms} beat={beat} beatAt={beat_at_ms} plain=true /%}}\n")
 }
 
+/// What a turn runs on, as far as its driver knows: the runtime
+/// (`claude-code`, `codex`, `mafold-harness`, …) and the model. The card picks
+/// its look by the model, and by the runtime only until the model is known
+/// (`cards/generating/src/look.ts`); which look goes with what is the card's
+/// call, so a new one needs no release here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunsOn {
+    pub harness: Option<String>,
+    pub model: Option<String>,
+}
+
+impl RunsOn {
+    /// `tag` (any [`generating_tag`]) with what the turn runs on written on
+    /// it. Nothing known: the tag as it was, and the card's first look.
+    pub fn on(&self, tag: String) -> String {
+        const END: &str = " /%}\n";
+        let Some(head) = tag.strip_suffix(END) else { return tag };
+        let mut out = head.to_string();
+        for (k, v) in [("harness", &self.harness), ("model", &self.model)] {
+            if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                out.push_str(&format!(" {k}=\"{}\"", attr_esc(v)));
+            }
+        }
+        out.push_str(END);
+        out
+    }
+}
+
 /// A running snapshot without its live [`generating_tag`] — what the reply
 /// actually SAYS so far, e.g. to carry it into the process that picks a
 /// killed turn back up.
@@ -2274,7 +2302,7 @@ mod run_groups_tests {
 #[cfg(test)]
 mod generating_tests {
     use super::{
-        brain_card, generating_tag, generating_tag_awaiting, generating_tag_doing, generating_tag_plain, strip_trailing_generating, trailing_generating,
+        brain_card, RunsOn, generating_tag, generating_tag_awaiting, generating_tag_doing, generating_tag_plain, strip_trailing_generating, trailing_generating,
         with_generating,
     };
 
@@ -2356,6 +2384,18 @@ mod generating_tests {
         let tag = generating_tag_doing(1, 2, 3, 4, 0, None, Some("在合并 \"#2102\""));
         assert!(tag.contains(" doing=\"在合并 '#2102'\" "), "{tag}");
         assert_eq!(generating_tag_doing(1, 2, 3, 4, 0, None, Some("  ")), generating_tag(1, 2, 3, 4, 0));
+    }
+
+    /// What the turn runs on rides any tag, and the tag still strips.
+    #[test]
+    fn what_the_turn_runs_on_rides_the_tag() {
+        let runs = RunsOn { harness: Some("mafold-harness".into()), model: Some("deepseek-v4 \"pro\"".into()) };
+        let tag = runs.on(generating_tag(1, 2, 3, 4, 0));
+        assert!(tag.ends_with(" shells=0 harness=\"mafold-harness\" model=\"deepseek-v4 'pro'\" /%}\n"), "{tag}");
+        assert_eq!(strip_trailing_generating(&format!("so far{tag}")), "so far");
+        let bare = generating_tag(1, 2, 3, 4, 0);
+        assert_eq!(RunsOn::default().on(bare.clone()), bare);
+        assert_eq!(RunsOn { harness: None, model: Some(" ".into()) }.on(bare.clone()), bare);
     }
 
     /// The props are the card's only evidence. A tag missing `beat` makes the
