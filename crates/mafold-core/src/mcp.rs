@@ -251,7 +251,7 @@ impl McpClient {
 /// Tolerant by design: `title`, `description` and `annotations` are all
 /// optional in the spec, and a server that omits them should yield a usable
 /// method rather than a parse failure that hides the whole catalog.
-fn tool_from_wire(t: &Value) -> MethodSpec {
+pub(crate) fn tool_from_wire(t: &Value) -> MethodSpec {
     let name = t.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
     MethodSpec {
         title: t

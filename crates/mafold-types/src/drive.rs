@@ -35,7 +35,8 @@ pub const AREA_PROJECTS: &str = "projects";
 /// drive, and the one area the agent itself may write.
 pub const AREA_MEMORY: &str = "memory";
 pub const AREAS: &[&str] = &[AREA_SKILLS, AREA_ME, AREA_PROJECTS, AREA_MEMORY];
-/// The areas a person writes in from the Space tab.
+/// The areas a person writes in from the Space tab. `docs/` is theirs too
+/// (private pages, ops 12-28), written from Docs: the Space tab doesn't show it.
 pub const PERSON_AREAS: &[&str] = &[AREA_ME, AREA_PROJECTS];
 /// A group's Space (ops 12-03 「我需要一个群space 然后替换Scheduled和Connections」,
 /// flag `groupSpace`): its routines, one `.toml` each, and whatever files the
@@ -49,8 +50,9 @@ pub const AREA_DOCS: &str = "docs";
 /// message @-s several agents, each reads it to decide who leads
 /// (`.docs/agent-team-v1.md`). Anyone in the group writes it, people and agents.
 pub const GROUP_AREAS: &[&str] = &[AREA_SCHEDULED, AREA_DOCS, AREA_MEMORY];
-/// The group areas no account's drive has (`memory/` is an agent's too).
-pub const GROUP_ONLY_AREAS: &[&str] = &[AREA_SCHEDULED, AREA_DOCS];
+/// The group area no account's drive has (`memory/` is an agent's too, and
+/// `docs/` a person's: their private pages).
+pub const GROUP_ONLY_AREAS: &[&str] = &[AREA_SCHEDULED];
 /// How a group's team works, in its own words (`memory/team.md`).
 pub const TEAM_FILE: &str = "memory/team.md";
 /// An empty file that keeps an otherwise empty folder in a drive, which
@@ -457,11 +459,34 @@ pub struct DocPage {
     pub id: String,
     /// The drive it's in (`group:<conversation id>`).
     pub account: String,
-    /// The group it belongs to, and its name as the reader sees it.
+    /// The group it belongs to (empty: a private page, in the reader's own
+    /// drive), and its name as the reader sees it.
     pub conversation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_title: Option<String>,
     pub file: DriveFile,
+}
+
+/// `listDriveTrash`'s answer: a drive's deleted docs, the last deleted first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriveTrash {
+    pub entries: Vec<DriveTrashed>,
+}
+
+/// A doc deleted from a drive and still kept: committing `sha` back at `path`
+/// puts it where it was.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriveTrashed {
+    pub path: String,
+    pub sha: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// The commit that deleted it: a page and the pages under it share one.
+    pub deleted_rev: i64,
+    /// Username, and unix seconds.
+    pub deleted_by: String,
+    pub deleted_at: i64,
 }
 
 /// Payload of `events.driveChanged`: fetch `listDrive { since_rev }` to catch up.

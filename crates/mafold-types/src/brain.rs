@@ -10,11 +10,11 @@
 //! of agent, like [`crate::a2a::advice`].
 
 /// The flag's key: read by the daemon as the bot (its owner's record covers
-/// it).
+/// it), and by the api for an agent it runs.
 pub const FLAG: &str = "brainCard";
 
 /// The flag that trades step-by-step messages for a line on the working card
-/// (ops 12-04, «3 条 40 字»): read by the daemon as the bot, like [`FLAG`].
+/// (ops 12-04, «3 条 40 字»): read as the bot, like [`FLAG`].
 pub const QUIET_FLAG: &str = "quietTurns";
 
 /// How many messages a turn may send to the chat it answers ([`QUIET_FLAG`]).
@@ -40,7 +40,7 @@ pub fn advice(shell: bool, quiet: bool) -> String {
         format!(
             "{} When something worth an interruption comes up — the plan changed, you found \
              something that matters, a question that can't wait — {send}.",
-            doing_advice()
+            doing_advice(shell)
         )
     } else {
         format!(
@@ -63,15 +63,19 @@ pub fn advice(shell: bool, quiet: bool) -> String {
 }
 
 /// The [`QUIET_FLAG`] rules: the working card's line, and the cap on messages.
-/// Said on its own where the brain card is off.
-pub fn doing_advice() -> String {
+/// Said on its own where the brain card is off. `shell` as in [`advice`].
+pub fn doing_advice(shell: bool) -> String {
+    let (doing, send) = if shell {
+        ("`mafold doing \"在合并 #2102\"`", "`mafold send`")
+    } else {
+        ("the `doing` tool, e.g. 在合并 #2102", "`send_message`")
+    };
     format!(
-        "Say what you are doing on the working card's line, not in messages: `mafold doing \
-         \"在合并 #2102\"` — at most {} Chinese characters ({} letters); each one replaces the one \
+        "Say what you are doing on the working card's line, not in messages: {doing} — at most {} Chinese characters ({} letters); each one replaces the one \
          before, and the line goes when your turn ends. Update it when the step changes, not on \
          every command. Messages in the middle of a turn to the chat you are answering: at most \
          {QUIET_SENDS}, each at most {} Chinese characters ({} letters), about two lines on a \
-         phone. `mafold send` refuses the rest; everything else goes in your reply.",
+         phone. {send} refuses the rest; everything else goes in your reply.",
         DOING_WIDTH / 2,
         DOING_WIDTH,
         QUIET_SEND_WIDTH / 2,
@@ -139,6 +143,10 @@ mod tests {
         assert!(!q.contains("that you've started on a longer job"), "{q}");
         assert!(q.contains("What you write last is your reply"), "{q}");
         assert!(!advice(true, false).contains("mafold doing"));
+        // An agent with no shell is told of its tools, never of a command.
+        let hosted = advice(false, true);
+        assert!(hosted.contains("the `doing` tool") && hosted.contains("`send_message` refuses"), "{hosted}");
+        assert!(!hosted.contains("mafold doing") && !hosted.contains("mafold send"), "{hosted}");
     }
 
     #[test]

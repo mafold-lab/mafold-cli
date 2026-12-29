@@ -28,6 +28,7 @@ pub mod ark;
 pub mod computer;
 pub mod google;
 pub mod mcp;
+pub mod mcp_local;
 pub mod methods;
 pub mod vault;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1356,6 +1356,13 @@ async fn add(
     if is_device_binding(spec) {
         return bind_machine(client, sess, name, spec, label).await;
     }
+    if is_local_mcp(spec) {
+        let server = local_server(name, "")?;
+        let (umk, key_id, _) = unlock(client, sess).await?;
+        let bound = bind_local_server(client, sess, &umk, &key_id, &server).await?;
+        println!("✓ {bound} → {} ({})", spec.display, sess.device_name);
+        return Ok(());
+    }
     // A server the USER names: the address goes into the sealed payload, and
     // what to collect is decided by asking the server, not by this table.
     if spec.delegates_endpoint() {
@@ -1466,7 +1473,13 @@ async fn relay(client: &Client, bot: Option<(&Client, &str)>, name: &str, method
 /// here would not, and would be the §9 shape the whole registry exists to
 /// avoid.
 fn is_device_binding(spec: &ProviderInfo) -> bool {
-    spec.fields.is_empty() && spec.device_link && spec.oauth_fixed.is_none()
+    spec.fields.is_empty() && spec.device_link && spec.oauth_fixed.is_none() && !is_local_mcp(spec)
+}
+
+/// Is it a server this computer already runs for Codex or Claude — picked by
+/// name rather than the computer itself?
+fn is_local_mcp(spec: &ProviderInfo) -> bool {
+    spec.native_api.as_deref() == Some(mafold_core::mcp_local::DRIVER)
 }
 
 /// Point a connection at THIS machine.
@@ -1788,6 +1801,7 @@ fn core_runtime(
     let mut rt =
         mafold_core::connections::Runtime::new(&format!("{base}/api"), &sess.token, umk);
     rt.attach_computer(&sess.device_id, crate::computer::executor());
+    rt.attach_local_mcp(&sess.device_id, crate::mcp_stdio::executor(None));
     rt
 }
 
@@ -1880,6 +1894,26 @@ pub async fn handle_link_event(
         }
         client.call("answerConnectionCall", body)
     };
+
+    // The MCP servers this computer has: which ones, or one of them picked. Off
+    // the socket loop, since looking at a server starts it.
+    if p.get("local").is_some_and(Value::is_object) {
+        let (client, sess, umk, key_id) = (client.clone(), sess.clone(), umk.clone(), key_id.to_string());
+        let pick = p["local"].clone();
+        tokio::spawn(async move {
+            let done = local_for_link(&client, &sess, &umk, &key_id, &pick).await;
+            let (result, error) = match done {
+                Ok(v) => (v, None),
+                Err(e) => (Value::Null, Some(format!("{e:#}"))),
+            };
+            let mut body = json!({ "call_id": link_id, "result": result });
+            if let Some(e) = &error {
+                body["error"] = json!(e);
+            }
+            let _ = client.call("answerConnectionCall", body).await;
+        });
+        return true;
+    }
 
     let spec = match descriptor(client, &provider).await.ok() {
         // A server the person NAMED. This machine talks to it and answers with
@@ -2008,6 +2042,108 @@ pub async fn handle_link_event(
         }
     });
     true
+}
+
+/// How long adding a server waits to see it answer. One still downloading then
+/// is taken as it is; one that fails says why instead of becoming a dead row.
+const LOCAL_CHECK: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The server called `name` in `from`'s settings here (`from` empty: any's).
+fn local_server(name: &str, from: &str) -> Result<mafold_core::mcp_local::LocalServer> {
+    crate::mcp_stdio::found()
+        .into_iter()
+        .find(|f| f.server.name.eq_ignore_ascii_case(name) && (from.is_empty() || f.from == from))
+        .map(|f| f.server)
+        .ok_or_else(|| anyhow!("no MCP server called {name} in the Codex, Claude or Cursor settings on this computer"))
+}
+
+/// What another surface asked about this computer's MCP servers: `{}` lists
+/// them, by name; `{server, from}` adds that one. The command that starts it
+/// and its environment go into the sealed row and nowhere else.
+async fn local_for_link(client: &Client, sess: &session::Session, umk: &Key, key_id: &str, pick: &Value) -> Result<Value> {
+    let name = s(pick, "server");
+    if name.is_empty() {
+        let found: Vec<Value> = crate::mcp_stdio::found().iter().map(|f| f.told()).collect();
+        return Ok(json!({ "device": sess.device_name, "found": found }));
+    }
+    let server = local_server(&name, &s(pick, "from"))?;
+    crate::mcp_stdio::ask_within(server.clone(), mafold_core::mcp_local::Ask::Tools, LOCAL_CHECK).await.map_err(|e| anyhow!("{e}"))?;
+    let bound = bind_local_server(client, sess, umk, key_id, &server).await?;
+    println!("· connections: linked {bound} → {} on this machine", server.name);
+    Ok(json!({ "authorize_url": "", "device": sess.device_name, "connection": bound }))
+}
+
+/// This account's `mcp-local` rows that run on this computer, opened.
+fn local_rows(sess: &session::Session, umk: &Key, key_id: &str, rows: &[Value]) -> Vec<(String, mafold_core::mcp_local::LocalServer)> {
+    rows.iter()
+        .filter(|c| s(c, "provider") == mafold_core::mafold_types::connections::MCP_LOCAL)
+        .filter_map(|c| {
+            let p = open_payload(umk, key_id, c).ok()?;
+            let here = p.get("device_id").and_then(Value::as_str) == Some(sess.device_id.as_str());
+            let server = mafold_core::mcp_local::LocalServer::from_payload(&p).ok()?;
+            here.then(|| (s(c, "name"), server))
+        })
+        .collect()
+}
+
+/// Write the row for `server` on this computer: a new one under its own name,
+/// or the row it already has, brought up to its settings as they are now.
+async fn bind_local_server(client: &Client, sess: &session::Session, umk: &Key, key_id: &str, server: &mafold_core::mcp_local::LocalServer) -> Result<String> {
+    let rows = as_array(&client.call("listConnections", json!({})).await?, "items");
+    let mine = local_rows(sess, umk, key_id, &rows).into_iter().find(|(_, s)| s.name == server.name && s.command == server.command);
+    let name = match &mine {
+        Some((name, _)) => name.clone(),
+        None => {
+            let plain: String = server.name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(40).collect();
+            free_name_from(client, if plain.is_empty() { "mcp-local" } else { &plain }).await
+        }
+    };
+    let (blob, wrapped_dek) = seal_payload(umk, &server.to_payload(&sess.device_id, &sess.device_name, now_ms()))?;
+    client
+        .call(
+            "putConnection",
+            json!({
+                "name": name,
+                "provider": mafold_core::mafold_types::connections::MCP_LOCAL,
+                "label": sess.device_name,
+                "blob": blob,
+                "wrapped_dek": wrapped_dek,
+                "key_id": key_id, "create_only": mine.is_none(),
+            }),
+        )
+        .await
+        .context("putConnection failed")?;
+    Ok(name)
+}
+
+/// The MCP servers of its owner's an agent may use on this computer, for a turn
+/// Mafold Harness runs: `(connection, server)` for those the owner allowed this
+/// agent, and the names of those they haven't. Nothing where the owner isn't
+/// signed in here or this computer has no vault key; an unreadable grant is no
+/// grant.
+pub(crate) async fn local_servers_for(bot: &Client) -> Result<(Vec<(String, mafold_core::mcp_local::LocalServer)>, Vec<String>)> {
+    let me = bot.call("getMe", json!({})).await?;
+    let handle = s(&me, "username");
+    let owner = Some(s(&me, "parent_username"))
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| handle.split_once(':').map(|(o, _)| o.to_string()))
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let Some(sess) = session::load_named(&owner).filter(|_| !handle.is_empty()) else {
+        return Ok(Default::default());
+    };
+    let human = Client::new(bot.base.clone(), sess.token.clone());
+    let rows = as_array(&human.call("listConnections", json!({})).await?, "items");
+    if !rows.iter().any(|c| s(c, "provider") == mafold_core::mafold_types::connections::MCP_LOCAL) {
+        return Ok(Default::default());
+    }
+    let Ok((umk, key_id)) = owner_vault(&human, &sess).await else { return Ok(Default::default()) };
+    let grants = use_grants(&human).await?;
+    let (yes, no): (Vec<_>, Vec<_>) = local_rows(&sess, &umk, &key_id, &rows)
+        .into_iter()
+        .partition(|(name, _)| connection_use_denied(Some(&handle), &owner, name, &grants).is_none());
+    Ok((yes, no.into_iter().map(|(name, _)| name).collect()))
 }
 
 /// Bind this machine for a link someone started elsewhere (the web's Connect
@@ -2140,6 +2276,7 @@ async fn listen(base: &str, client: &Client, sess: &session::Session) -> Result<
     // link started from another surface seals its new grant with the same one.
     let (umk, key_id, _) = unlock(client, sess).await?;
     let mut rt = core_runtime(base, sess, umk.clone());
+    rt.attach_local_mcp(&sess.device_id, crate::mcp_stdio::executor(Some(crate::mcp_stdio::RELAYED)));
     println!(
         "✓ listening as @{} on {} — connection calls granted to your bots run here.\n  ctrl-c to stop.",
         sess.username, sess.device_name
@@ -2301,7 +2438,8 @@ async fn quiet_runtime_for_device(
         if persist_cache { vault::cache_umk(&umk, dev, &key_id).ok()?; }
         auto_approve_pending(client, &umk, &key_id).await;
     }
-    let rt = core_runtime(base, sess, umk.clone());
+    let mut rt = core_runtime(base, sess, umk.clone());
+    rt.attach_local_mcp(&sess.device_id, crate::mcp_stdio::executor(Some(crate::mcp_stdio::RELAYED)));
     Some((rt, umk, key_id))
 }
 
@@ -2419,7 +2557,10 @@ async fn call(
     let mut rt = runtime(base, client, sess).await?;
     let bot = turn_bot(base);
     let bot = bot.as_ref().map(|b| (b, sess.username.as_str()));
-    let out = call_native(&mut rt, client, bot, name, method, &args).await?;
+    let out = call_native(&mut rt, client, bot, name, method, &args).await;
+    crate::mcp_stdio::stop_all();
+    let mut out = out?;
+    crate::mcp_stdio::keep_pictures(&mut out);
     if json {
         println!("{out}");
         return Ok(());
@@ -2470,7 +2611,7 @@ pub(crate) async fn call_native(
     method: &str,
     args: &Value,
 ) -> Result<Value> {
-    if rt.can_serve(name, method).await {
+    if rt.can_serve_on(name, method, true).await {
         rt.call_any("cli", name, method, args, false)
             .await
             .map_err(|e| anyhow!("{e}"))
@@ -3702,6 +3843,43 @@ mod tests {
         let answer = api.wait_for("answerConnectionCall").await;
         assert!(answer["error"].as_str().unwrap().contains("nope-oauth"), "{answer}");
         assert!(answer["result"].is_null());
+    }
+
+    /// Adding an MCP server this computer has: the row says which one and how to
+    /// start it, sealed; nothing of that is in what the api is sent. Added
+    /// again it is the same row, and one that isn't here is said, not bound.
+    #[tokio::test]
+    async fn a_local_server_is_sealed_into_one_row() {
+        let server = mafold_core::mcp_local::LocalServer {
+            name: "Rhino MCP".into(),
+            command: "uvx".into(),
+            args: vec!["rhinomcp".into()],
+            env: [("TOKEN".to_string(), "s3cret-value".to_string())].into(),
+            cwd: None,
+        };
+        let umk = Key::random();
+        let api = spawn_api(vec![("listConnections", json!({ "items": [] }))]);
+        let client = Client::new(api.base.clone(), "s_test".into());
+        assert_eq!(bind_local_server(&client, &a_session(), &umk, "k1", &server).await.unwrap(), "rhinomcp");
+        let put = api.wait_for("putConnection").await;
+        assert_eq!((s(&put, "provider"), s(&put, "label"), put["create_only"].clone()), ("mcp-local".into(), "ops-mbp".into(), json!(true)));
+        assert!(!put.to_string().contains("s3cret") && !put.to_string().contains("uvx"), "{put}");
+        assert_eq!(local_rows(&a_session(), &umk, "k1", &[put.clone()]), vec![("rhinomcp".to_string(), server.clone())]);
+        let elsewhere = session::Session { device_id: "d-2".into(), ..a_session() };
+        assert!(local_rows(&elsewhere, &umk, "k1", &[put.clone()]).is_empty(), "another computer's");
+
+        let api = spawn_api(vec![("listConnections", json!({ "items": [put] })), ("claimConnectionCall", json!({ "claimed": true }))]);
+        let client = Client::new(api.base.clone(), "s_test".into());
+        assert_eq!(bind_local_server(&client, &a_session(), &umk, "k1", &server).await.unwrap(), "rhinomcp");
+        assert_eq!(api.wait_for("putConnection").await["create_only"], false);
+
+        let frame = json!({ "method": "events.connectionLink", "params": {
+            "link_id": "11111111-1111-4111-8111-111111111111", "provider": "mcp-local:ask", "local": { "server": "no-such-server", "from": "Codex" },
+        } });
+        assert!(handle_link_event(&client, &a_session(), &umk, "k1", &frame.to_string()).await);
+        let answer = api.wait_for("answerConnectionCall").await;
+        assert!(answer["error"].as_str().unwrap().contains("no MCP server called no-such-server"), "{answer}");
+        assert_eq!(api.calls("putConnection").len(), 1);
     }
 
     /// A provider linked by paste or import is not a bug either — it is a

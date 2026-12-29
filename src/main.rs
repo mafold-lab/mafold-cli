@@ -52,6 +52,7 @@ mod logfile;
 mod machine;
 mod mail;
 mod mcp_link;
+mod mcp_stdio;
 mod msgops;
 mod pair;
 mod pending;

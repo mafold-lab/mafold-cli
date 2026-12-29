@@ -66,7 +66,7 @@ struct InAttachment {
 
 /// The wire `FileRef` (mafold-types) — what every asset field carries.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-struct InFileRef {
+pub(crate) struct InFileRef {
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -83,7 +83,14 @@ struct InFileRef {
     w: Option<u32>,
     #[serde(default)]
     h: Option<u32>,
+    /// The untouched original of a picture its sender sent as one: the file
+    /// itself is then the copy a bubble shows.
+    #[serde(default)]
+    orig: Option<Box<InFileRef>>,
 }
+
+/// The largest original an agent is handed; past it, the copy the chat shows.
+const MAX_ORIGINAL_BYTES: u64 = 32 * 1024 * 1024;
 
 impl InFileRef {
     /// The server path the daemon downloads from: `/media/<id>` on the api
@@ -92,6 +99,58 @@ impl InFileRef {
     fn path(&self) -> String {
         format!("/media/{}", self.id)
     }
+
+    /// One off a message read as JSON; `None` when it names no file.
+    pub(crate) fn of(file: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value::<Self>(file.clone()).ok().filter(|f| !f.id.is_empty())
+    }
+
+    /// The id of the original of a picture sent with one an agent can open.
+    pub(crate) fn original(&self) -> Option<&str> {
+        let opens = |m: &str| matches!(m, "image/png" | "image/jpeg" | "image/webp" | "image/gif");
+        self.orig
+            .as_deref()
+            .filter(|o| !o.id.is_empty() && o.mime.as_deref().is_some_and(opens) && o.size_bytes.is_some_and(|n| n <= MAX_ORIGINAL_BYTES))
+            .map(|o| o.id.as_str())
+    }
+
+    /// A picture's [`path`](Self::path), and after a `#` its original's id
+    /// when it has one an agent can open: that is the file to look at (Harry
+    /// 12-28: a 4000×3000 sketch reached the agent as the bubble's 17 KB
+    /// copy), and the copy is what's left when the original doesn't arrive.
+    fn picture_path(&self) -> String {
+        match self.original() {
+            Some(id) => format!("{}#{id}", self.path()),
+            None => self.path(),
+        }
+    }
+}
+
+/// Bring one picture ([`InFileRef::picture_path`]) onto this machine: its
+/// original when it has one, else — or when that didn't arrive — the copy.
+/// One already here from an earlier turn isn't fetched again.
+async fn save_picture(client: &Client, picture: &str) -> Result<PathBuf> {
+    let (copy, original) = match picture.split_once('#') {
+        Some((copy, id)) => (copy, Some(format!("/media/{id}"))),
+        None => (picture, None),
+    };
+    let mut why = None;
+    for src in original.iter().map(String::as_str).chain([copy]) {
+        // The basename is SERVER-supplied → never trust it as a path. Take
+        // only the final path component (drops any `..`/absolute prefix),
+        // then sanitize to `[A-Za-z0-9._-]` so it can't escape the dir.
+        let name = sanitize_attachment_name(src.rsplit('/').next().unwrap_or(""));
+        match crate::chat::save_attachment(client, src, &name).await {
+            Ok(path) => return Ok(path),
+            // `{e:#}` — anyhow's alternate form prints the whole chain, so the
+            // log names the fault instead of just its outermost wrapper.
+            Err(e) => {
+                eprintln!("attachment download failed: {e:#}");
+                why = Some(e);
+            }
+        }
+    }
+    Err(why.unwrap_or_else(|| anyhow::anyhow!("no such picture")))
 }
 
 /// One frozen message inside a forwarded chat record (mirrors the API's
@@ -514,7 +573,7 @@ fn render_record(title: &str, entries: &[InRecordEntry], depth: usize, out: &mut
                 "photo" => {
                     out.push_str(&format!("\n{pad}│   [图片]"));
                     if let Some(f) = &na.file {
-                        photos.push(f.path());
+                        photos.push(f.picture_path());
                     }
                 }
                 "video" => out.push_str(&format!("\n{pad}│   [视频]")),
@@ -527,7 +586,7 @@ fn render_record(title: &str, entries: &[InRecordEntry], depth: usize, out: &mut
                         out.push_str(&format!("\n{pad}│   {tag}"));
                     }
                     if let Some(f) = &na.file {
-                        photos.push(f.path());
+                        photos.push(f.picture_path());
                     }
                 }
                 "file" => out.push_str(&format!(
@@ -9757,7 +9816,7 @@ a button, setting or page.\n\
 fn brain_line(on: bool, quiet: bool) -> String {
     match (on, quiet) {
         (true, _) => format!("\n\n{}", brain::advice(true, quiet)),
-        (false, true) => format!("\n\nWHILE YOU WORK: {}", brain::doing_advice()),
+        (false, true) => format!("\n\nWHILE YOU WORK: {}", brain::doing_advice(true)),
         (false, false) => String::new(),
     }
 }
@@ -10336,8 +10395,8 @@ async fn recent_group_context(
                 // Stickers and gifs ride with photos here: "send the sticker,
                 // then ask about it" is the very shape this lookback exists for.
                 if matches!(a.get("kind").and_then(|k| k.as_str()), Some("photo" | "sticker" | "gif")) {
-                    if let Some(id) = a.get("file").and_then(|f| f.get("id")).and_then(|i| i.as_str()) {
-                        candidates.push((at.to_string(), format!("/media/{id}")));
+                    if let Some(f) = a.get("file").and_then(InFileRef::of) {
+                        candidates.push((at.to_string(), f.picture_path()));
                     }
                 }
             }
@@ -10475,7 +10534,7 @@ async fn attach_context(
             // "附件是空的" about a sticker it had in fact received.
             "photo" | "sticker" | "gif" => {
                 if let Some(f) = &a.file {
-                    photo_urls.push(f.path());
+                    photo_urls.push(f.picture_path());
                 }
                 if let Some(l) = expression_label(&a.kind, a.emoji.as_deref()) {
                     expressions.push(l);
@@ -10571,38 +10630,9 @@ async fn attach_context(
         let own = idx < own_photos;
         let sink = if own { &mut saved } else { &mut nearby };
         let lost = if own { &mut lost_own } else { &mut lost_nearby };
-        // Already on disk from an earlier turn → hand over the path without
-        // re-fetching. Without this, every follow-up question about the same
-        // picture would re-download it.
-        let cached = attachments_dir().join(sanitize_attachment_name(url.rsplit('/').next().unwrap_or("")));
-        if cached.is_file() {
-            sink.push(cached.to_string_lossy().into_owned());
-            continue;
-        }
-        match client.download(url).await {
-            Ok(bytes) => {
-                // The basename is SERVER-supplied → never trust it as a path. Take
-                // only the final path component (drops any `..`/absolute prefix),
-                // then sanitize to `[A-Za-z0-9._-]` so it can't escape the dir.
-                let raw = url.rsplit('/').next().unwrap_or("");
-                let name = sanitize_attachment_name(raw);
-                let dir = attachments_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(&name);
-                match std::fs::write(&path, &bytes) {
-                    Ok(()) => sink.push(path.to_string_lossy().into_owned()),
-                    Err(e) => {
-                        eprintln!("attachment write failed: {e}");
-                        *lost += 1;
-                    }
-                }
-            }
-            // `{e:#}` — anyhow's alternate form prints the whole chain, so the
-            // log names the fault instead of just its outermost wrapper.
-            Err(e) => {
-                eprintln!("attachment download failed: {e:#}");
-                *lost += 1;
-            }
+        match save_picture(client, url).await {
+            Ok(path) => sink.push(path.to_string_lossy().into_owned()),
+            Err(_) => *lost += 1,
         }
     }
     // APPEND (don't overwrite `full_prompt`), so the multi-party group context
@@ -20447,6 +20477,35 @@ mod steer_tests {
     /// without touching DNS or the network the test machine happens to be on.
     fn offline_client() -> Client {
         Client::new("http://127.0.0.1:1".into(), "dev:test".into())
+    }
+
+    /// Harry, 12-28: a sketch sent as the original is looked at as the
+    /// original; one that is too big, that nothing here opens, or that didn't
+    /// arrive leaves the copy the chat shows.
+    #[tokio::test]
+    async fn a_picture_sent_as_the_original_is_the_original() {
+        let sent = |orig: serde_json::Value| InFileRef::of(&serde_json::json!({ "id": "copy.webp", "mime": "image/webp", "orig": orig })).unwrap();
+        assert_eq!(sent(serde_json::json!({ "id": "big.png", "mime": "image/png", "size_bytes": 9_000_000 })).picture_path(), "/media/copy.webp#big.png");
+        for other in [
+            serde_json::json!(null),
+            serde_json::json!({ "id": "big.heic", "mime": "image/heic", "size_bytes": 10 }),
+            serde_json::json!({ "id": "big.png", "mime": "image/png", "size_bytes": 90_000_000 }),
+        ] {
+            assert_eq!(sent(other).picture_path(), "/media/copy.webp");
+        }
+
+        let (big, copy) = (format!("orig-{}.png", std::process::id()), format!("copy-{}.webp", std::process::id()));
+        let dir = attachments_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [&big, &copy] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let client = offline_client();
+        let picture = format!("/media/{copy}#{big}");
+        assert_eq!(save_picture(&client, &picture).await.unwrap(), dir.join(&big));
+        std::fs::remove_file(dir.join(&big)).unwrap();
+        assert_eq!(save_picture(&client, &picture).await.unwrap(), dir.join(&copy), "it didn't arrive: the copy");
+        std::fs::remove_file(dir.join(&copy)).unwrap();
     }
 
     /// The whole point. A picture sent WHILE the bot is working reaches the

@@ -321,7 +321,8 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
     // shows its work in one card that stops at a set height, the agent talks
     // to the room with `mafold send` while it works, and the turn ends on its
     // summary with the steps folded under it. Read by the daemon as the bot,
-    // per person like the two above; off until seen on the real page.
+    // per person like the two above; off until seen on the real page. The api
+    // reads it the same way for the agents it runs (ops 12-28 «Build both»).
     FlagMeta {
         key: "brainCard",
         default: false,
@@ -333,11 +334,12 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       goes, and the card moves below each message it sends, so it stays last. \
                       When the agent finishes, the card gives way to its summary, with the steps \
                       folded under it. Off = the reply grows as the agent works and its trail \
-                      folds into a lid above the answer, as before.",
+                      folds into a lid above the answer, as before. Agents on a computer and \
+                      agents Mafold runs (Cloud, @claude) alike.",
         owner: "ops",
         added: "2026-11",
         clients: &[Daemon],
-        server: NotRead,
+        server: ClosedWithoutRecord,
     },
     // Owner 10-09: the left rail is fine as the wide-screen default, but it
     // goes out behind this flag, off, with its own line on the release card —
@@ -1486,6 +1488,26 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Daemon],
         server: NotRead,
     },
+    // ops 12-28 («先直接用agora先build吧»): voice and video calls in a chat, on
+    // Agora (mafold-api src/calls, mafold-web lib/calls.ts). The api refuses to
+    // start or ring where it is off, so nobody is rung on a screen that can't
+    // answer. A phone without the native call parts has no button either.
+    FlagMeta {
+        key: "calls",
+        default: false,
+        dev_default: true,
+        label: "Voice and video calls",
+        description: "A Call button beside «Search in this chat» in a chat's ☰: voice or video, with \
+                      one person or people picked from a group. The call sits on top of the chat, \
+                      goes full screen, folds to a pill in other chats, and leaves a card in the \
+                      chat. Web, the desktop app, and phones whose app has the call parts \
+                      (app@ with `MafoldCall`), which also ring while the app is closed. \
+                      Both sides need it: the server won't ring someone who has it off.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // ops 11-17 (11-07 design): Settings ▸ Connections ▸ Browsers — your Chrome
     // and Safari profiles' logins brought into the desktop app's browser, one
     // session per profile; the `chrome` / `safari` registry rows. Server-read:
@@ -1504,6 +1526,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       Browsers tab, and the api refuses those rows.",
         owner: "ops",
         added: "2026-11",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // MCP servers that run on one of your computers (ops 12-28 «All three»):
+    // the `mcp-local` registry row. Server-read: putConnection takes that row
+    // only where this is on.
+    FlagMeta {
+        key: "localMcp",
+        default: false,
+        dev_default: true,
+        label: "Connections: MCP servers on your computer",
+        description: "Settings ▸ Connections can add an MCP server that runs on one of your \
+                      computers and that Codex or Claude already has there (Rhino, Blender). \
+                      Agents allowed to use it on Mafold Harness on that computer get its \
+                      actions as tools, pictures included. Off = the tile isn't offered, the \
+                      api refuses the row, and a turn mounts none.",
+        owner: "ops",
+        added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
@@ -2065,6 +2105,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: NotRead,
     },
+    // Bring your stickers over from another app (ops 12-28 「需要一个import选项
+    // 从telegram等其他的im」, 「和 Mac 一起做，自己勾选」): WeChat's, through the
+    // desktop app, which finds them on this computer (its cap `wechat-stickers`;
+    // the page has no row without it). Needs stickerSets (Settings > Stickers).
+    FlagMeta {
+        key: "stickerImport",
+        default: false,
+        dev_default: false,
+        label: "Stickers: import from WeChat",
+        description: "In the desktop app, Settings > Stickers gets an Import from WeChat row. It \
+                      shows the stickers WeChat keeps on that Mac or PC, after asking; you pick, \
+                      and they are added as a set named WeChat, moving ones as GIFs. Only with \
+                      stickerSets on. Off = no such row.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
     // Drag a sticker to a new place in the composer sheet's sticker panel (ops
     // 11-14: 「这个stickers的composer sheet 我要能拖动表情包来调整位置」, demo
     // OK'd "Build it"). Client only: it moves stickers with sticker.move, the
@@ -2082,6 +2140,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-11",
         clients: &[Web, Phone],
         server: NotRead,
+    },
+    // ops 12-28 «为啥表情包在composersheet里面加载 那么慢»: the picker loaded every
+    // sticker's whole file into a tile the size of a thumb.
+    FlagMeta {
+        key: "stickerTiles",
+        default: false,
+        dev_default: false,
+        label: "Stickers: light copies in the picker",
+        description: "The sticker panel and Settings load a light copy of each sticker (at most \
+                      240 px, moving ones still move) instead of the whole file; tapping one \
+                      still sends the sticker itself. The server makes the copies the first time \
+                      someone with this on opens their stickers, and as they add new ones. On the \
+                      web and the computer app those pictures are also kept in a store of their \
+                      own, which chat photos and videos can't push them out of. Off = \
+                      every tile loads the whole file.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: ClosedWithoutRecord,
     },
     // New Folder as rules, Telegram-style (ops 11-19 「优化一下chat folder的新建
     //机制」, demos OK'd "Build both"): chat types in, muted/read and chats by
@@ -2304,6 +2381,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Web],
+        server: NotRead,
+    },
+    // ops 12-28 «demo: 可以，开始做», after twenty rounds of the demo in chat.
+    FlagMeta {
+        key: "onboardingStage",
+        default: false,
+        dev_default: false,
+        label: "Onboarding on New Agent's stage",
+        description: "Where the onboarding modal shows (flag onboardingModal), every app shows \
+                      the one drawn like New Agent: you, how you use AI, fill \
+                      your chat list, a page or two per agent, set this device up, and everyone \
+                      on one sofa. Set up your Mafold @ this device also comes up once after \
+                      every new sign-in, and in the desktop app this computer is linked by \
+                      itself. Over onboardingV2 where both are on. On the phone it is \
+                      an app.js@ away: a bundle without it keeps the six slides.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
         server: NotRead,
     },
     // ops 11-21 「personal agent的接入体验 现在太过粗糙」 + 「知识库可以共享」:
@@ -2635,7 +2730,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
     // ops 12-04 「额外回复的能力对于目前的你来说 过于嘈杂了 … 最长的情况 也是: 3-4条
     // 最多两行(手机宽度)的额外回复 … 结合generating卡片 … 比如: 正在merge当前pr
     // ..... 需要控制字数」, picked «3 条 40 字». Read by the daemon as the bot,
-    // like `brainCard`.
+    // and by the api for the agents it runs, like `brainCard`.
     FlagMeta {
         key: "quietTurns",
         default: false,
@@ -2646,11 +2741,12 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       one before), instead of sending a message for each step. Messages in the \
                       middle of a turn are kept for a changed plan, a finding or a question: at \
                       most 3 a turn to the chat it is answering, each at most 40 characters (two \
-                      lines on a phone); `mafold send` refuses the rest. Off = no line, no limit.",
+                      lines on a phone); `mafold send` refuses the rest. An agent Mafold runs has \
+                      the same two as tools. Off = no line, no limit.",
         owner: "ops",
         added: "2026-12",
         clients: &[Daemon],
-        server: NotRead,
+        server: ClosedWithoutRecord,
     },
     // ops 12-05 #agent team 协作 「先只做一个标准形式 是在mainchat进行交接 … 最后需要
     // 一个最终结语 … create capsule 把中间过程折叠起来」, «Only the lead», 「手机屏幕的
@@ -3046,6 +3142,24 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],
+        server: NotRead,
+    },
+    // ops 12-28 («Pages + Writing», «Hide them»), `.docs/mdocs-pages-v1.md`:
+    // Docs to work in — a page open to write on, and pages made, nested,
+    // moved and thrown away in Docs itself.
+    FlagMeta {
+        key: "mdocsPages",
+        default: false,
+        dev_default: false,
+        label: "mdocs: write on the page, and pages from the sidebar",
+        description: "Docs on the web opens a page ready to type on (no Edit, no Done): Markdown tags are \
+                      hidden, / adds a block, ⋮⋮ moves one, a bar formats selected words. The sidebar \
+                      stays open when there is room and makes, renames, nests, moves, duplicates and \
+                      deletes pages, with Favorites, Recent, Trash and the reader's own private pages. \
+                      Needs mdocs. Off = Docs reads pages, and edits them from ⋯ (mdocsEdit).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
         server: NotRead,
     },
     // ops 12-08 「需要设定 stable 版本 … 增加 featureflag 以可以选择更新管线 stable / nightly」:
@@ -4023,6 +4137,14 @@ mod tests {
         assert_eq!(m.server, ClosedWithoutRecord, "{k}: the api picks the bundle lane on it");
         assert!(!server_default(k), "{k}: stable without a record");
         assert_eq!(server_key(k), k);
+    }
+
+    #[test]
+    fn light_sticker_copies_ship_dark_and_the_web_keeps_them() {
+        let m = meta("stickerTiles").expect("stickerTiles registered");
+        assert!(!m.default && !m.dev_default, "on for someone first");
+        assert_eq!(m.clients, &[Web], "any client draws a copy the api lists; the web also keeps it (stickerStore.ts)");
+        assert_eq!(m.server, ClosedWithoutRecord, "the api makes and lists copies only where it's on");
     }
 
     #[test]

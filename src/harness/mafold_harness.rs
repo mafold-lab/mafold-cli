@@ -42,7 +42,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use mafold_core::mafold_types::steer::{mailbox, Part};
 use mafold_harness::kernel::{self, Keep, Live};
-use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, OpenAiResponsesRuntime, PersonaPlugin, Tools, TurnCtx};
+use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, OpenAiResponsesRuntime, PersonaPlugin, RelayedOpenAiRuntime, Tools, TurnCtx};
 use mafold_transcript::Tap;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
@@ -52,6 +52,7 @@ use super::claude_fuel::{self, ClaudeEngine};
 use super::codex_fuel::{self, CodexFuel};
 use super::codex_images;
 use super::computer::{self, Computer};
+use super::local_mcp;
 use super::server_tools;
 use super::ts_loop;
 use super::{AgentEvent, CapsSource, CommandOutcome, Harness, HarnessProbe, ModelCap, Turn, TurnOutcome};
@@ -580,6 +581,13 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
             }
         }
     }
+    // …and the MCP servers this computer has that the owner linked in
+    // Connections and let this agent use (flag `localMcp`): Rhino's, Blender's.
+    if let Some(client) = client.as_ref().filter(|_| !guest && crate::flags::enabled(local_mcp::FLAG)) {
+        if let Some(servers) = local_mcp::LocalMcp::ask(client).await {
+            plugins.push(Arc::new(servers));
+        }
+    }
     let ctx = TurnCtx {
         bot: agent.clone(),
         conv_id: uuid::Uuid::parse_str(&conv).ok(),
@@ -605,6 +613,17 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // Claude Code session; kept here to say which one after the turn.
     let mut on_claude: Option<Arc<ClaudeEngine>> = None;
     let runtime: Arc<dyn mafold_harness::ModelRuntime> = match engine {
+        // An OpenAI model at somebody else's address: its Responses API when
+        // it has one, where the model keeps its reasoning between steps.
+        Engine::OpenAi(runtime, Fuel::Key { key, base, .. }) => {
+            let responses = OpenAiResponsesRuntime::new(key, base, runtime.model().to_string())
+                .with_reasoning_effort(effort.clone())
+                .with_cache_key(Some(session.clone()));
+            match RelayedOpenAiRuntime::new(responses, runtime) {
+                Ok(relayed) => Arc::new(relayed),
+                Err(chat) => Arc::new(chat),
+            }
+        }
         Engine::OpenAi(runtime, _) => Arc::new(runtime),
         // The conversation's session keys OpenAI's prompt cache, as Codex's.
         Engine::Responses(runtime) => Arc::new(runtime.with_cache_key(Some(session.clone()))),
@@ -667,6 +686,8 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         live,
         // The daemon says a stopped reply was stopped, in its own words.
         stopped_line: String::new(),
+        // The daemon draws the reply from the events, in its own shape.
+        brain: false,
         // The wallet is metered by the router's ledger (`fuel::settle`), and
         // OpenCode Go, Claude Code and Codex are the owner's own plans.
         bill: None,
@@ -826,13 +847,16 @@ fn prompt_print(system: &str) -> String {
 ///   failure) gets a result saying so, or the next request is refused;
 /// - tool output of earlier exchanges cut to [`OLD_RESULT_CHARS`];
 /// - pages Anthropic's own search read in a step taken out
-///   ([`mafold_harness::anthropic::forget_own_blocks`]);
+///   ([`mafold_harness::anthropic::forget_own_blocks`]), and an OpenAI
+///   model's sealed reasoning, which is for its own turn
+///   ([`mafold_harness::codex::forget_step_items`]);
 /// - the oldest exchanges dropped, whole, past [`KEEP_CHARS`].
 fn tidy(messages: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     let mut owed: Vec<String> = Vec::new();
     for mut m in messages {
         mafold_harness::anthropic::forget_own_blocks(&mut m);
+        mafold_harness::codex::forget_step_items(&mut m);
         let role = m["role"].as_str().unwrap_or("").to_string();
         if role == "tool" {
             let id = m["tool_call_id"].as_str().unwrap_or("").to_string();
@@ -956,14 +980,16 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A stand-in OpenAI-compatible model: each request gets the next reply
-    /// (an SSE body), and every request body is kept.
+    /// (an SSE body), and every request body is kept. It has `/chat/completions`
+    /// and nothing else: another path is a 404 that uses no reply up.
     async fn model(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let kept = bodies.clone();
         tokio::spawn(async move {
-            for reply in replies {
+            let mut replies = replies.into_iter().peekable();
+            while replies.peek().is_some() {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
                 let mut req = Vec::new();
                 let mut buf = [0u8; 16 * 1024];
@@ -984,6 +1010,12 @@ mod tests {
                         break head + 4;
                     }
                 };
+                if !req.starts_with(b"POST /v1/chat/completions ") {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                let reply = replies.next().unwrap_or_default();
                 kept.lock().unwrap().push(serde_json::from_slice(&req[at..]).unwrap_or(Value::Null));
                 let _ = sock
                     .write_all(

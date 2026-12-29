@@ -157,6 +157,104 @@ fn text_of(content: &Value) -> String {
     }
 }
 
+/// The `reasoning_details` entry a finished step's own output items ride in,
+/// in the order they came: its reasoning (sealed — `encrypted_content`), its
+/// words, its calls. Sent back whole on the next step of the same turn, they
+/// are the model's train of thought. Until 12-28 they were dropped, and an
+/// OpenAI model worked out every step of a long job from scratch (Harry's
+/// bike: 71 of them).
+const STEP_ITEMS: &str = "openai.items";
+
+/// What a request asks to have handed over sealed: with `store: false` it is
+/// the only way the reasoning can come back.
+const SEALED: &str = "reasoning.encrypted_content";
+
+/// One output item as it goes back up, or `None` for a kind that doesn't.
+/// Without its `id`: nothing is stored (`store: false`), so an id names
+/// nothing there. The words keep their `phase` (said on the way, or the
+/// answer), which OpenAI asks to have back.
+fn kept_item(item: &Value) -> Option<Value> {
+    match item["type"].as_str()? {
+        "reasoning" => {
+            let sealed = item["encrypted_content"].as_str().filter(|s| !s.is_empty())?;
+            let summary = item["summary"].as_array().cloned().unwrap_or_default();
+            Some(json!({ "type": "reasoning", "summary": summary, "encrypted_content": sealed }))
+        }
+        "message" => {
+            let mut m = json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": item_text(item) }] });
+            if let Some(phase) = item["phase"].as_str() {
+                m["phase"] = json!(phase);
+            }
+            Some(m)
+        }
+        "web_search_call" => Some(json!({ "type": "web_search_call", "status": item["status"], "action": item["action"] })),
+        "function_call" => Some(json!({ "type": "function_call", "call_id": item.get("call_id").or_else(|| item.get("id"))? })),
+        _ => None,
+    }
+}
+
+/// A message item's words.
+fn item_text(item: &Value) -> String {
+    item["content"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect()
+}
+
+/// An assistant message's own output items ([`STEP_ITEMS`]) as input again:
+/// `None` when it has none, or no longer says what they say (a host cut its
+/// words, or took a call out) — then it goes up the plain way. A call goes as
+/// the message has it, whose arguments the kernel vouches for.
+fn step_items(m: &Value, calls: &[Value]) -> Option<Vec<Value>> {
+    let items = m["reasoning_details"].as_array()?.iter().find(|d| d["type"] == STEP_ITEMS)?["items"].as_array()?;
+    let said: String = items.iter().filter(|i| i["type"] == "message").map(item_text).collect();
+    if said.trim() != text_of(&m["content"]).trim() {
+        return None;
+    }
+    let mut left: Vec<&Value> = calls.iter().collect();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let at = left.iter().position(|c| c["call_id"] == item["call_id"])?;
+                out.push(left.remove(at).clone());
+            }
+            Some("message") if item_text(item).is_empty() => {}
+            _ => out.push(item.clone()),
+        }
+    }
+    left.is_empty().then_some(out)
+}
+
+/// Take a step's own output items off a message: one a host keeps past its
+/// turn, or one going to a door that doesn't speak them. Sealed reasoning is
+/// long and good for its own login only; the words and the calls stay.
+pub fn forget_step_items(message: &mut Value) {
+    let Some(details) = message.get_mut("reasoning_details").and_then(Value::as_array_mut) else { return };
+    details.retain(|d| d["type"] != STEP_ITEMS);
+    if details.is_empty() {
+        if let Some(m) = message.as_object_mut() {
+            m.remove("reasoning_details");
+        }
+    }
+}
+
+/// A 400 about the sealed reasoning, answered: the reasoning sent back goes
+/// (it opens only for the login that made it, and a relay may answer from
+/// another one), or, with none in the request, the asking for it. `false`:
+/// the refusal is about something else.
+pub(crate) fn unseal(body: &mut Value, refused: &str) -> bool {
+    let said = refused.to_ascii_lowercase();
+    if !(said.contains("encrypted") || said.contains("type 'reasoning'") || said.contains("reasoning item") || said.contains("'include")) {
+        return false;
+    }
+    if let Some(input) = body["input"].as_array_mut() {
+        let before = input.len();
+        input.retain(|i| i["type"] != "reasoning");
+        if input.len() < before {
+            return true;
+        }
+    }
+    body.as_object_mut().is_some_and(|o| o.remove("include").is_some())
+}
+
 /// Build the request from the KERNEL's chat-format transcript (system /
 /// user / assistant(+tool_calls) / tool), so tool rounds ride the same
 /// endpoint contract as plain turns: system → `instructions` (the endpoint
@@ -185,21 +283,32 @@ pub fn build_request_from_chat(model: &str, messages: &[Value], tools: Option<&V
                 }
             }
             "assistant" => {
+                let calls: Vec<Value> = m
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|tc| {
+                        let f = tc.get("function").cloned().unwrap_or(json!({}));
+                        json!({
+                            "type": "function_call",
+                            "call_id": tc.get("id").cloned().unwrap_or(json!("")),
+                            "name": f.get("name").cloned().unwrap_or(json!("")),
+                            "arguments": f.get("arguments").cloned().unwrap_or(json!("{}")),
+                        })
+                    })
+                    .collect();
+                if let Some(items) = step_items(m, &calls) {
+                    input.extend(items);
+                    continue;
+                }
                 let parts = content_parts(raw, "output_text");
                 if !parts.is_empty() {
                     input.push(json!({
                         "type": "message", "role": "assistant", "content": parts,
                     }));
                 }
-                for tc in m.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default() {
-                    let f = tc.get("function").cloned().unwrap_or(json!({}));
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": tc.get("id").cloned().unwrap_or(json!("")),
-                        "name": f.get("name").cloned().unwrap_or(json!("")),
-                        "arguments": f.get("arguments").cloned().unwrap_or(json!("{}")),
-                    }));
-                }
+                input.extend(calls);
             }
             "tool" => {
                 // A tool that handed back a picture (`Read` on a photo) keeps
@@ -232,6 +341,7 @@ pub fn build_request_from_chat(model: &str, messages: &[Value], tools: Option<&V
         "tool_choice": "auto",
         "parallel_tool_calls": false,
         "store": false,
+        "include": [SEALED],
         "stream": true,
     })
 }
@@ -276,9 +386,22 @@ pub struct SseParser {
     /// A frame arrived since [`take_progress`](Self::take_progress) last
     /// asked — see there.
     progressed: bool,
+    /// The step's own output items so far ([`STEP_ITEMS`]).
+    items: Vec<Value>,
 }
 
 impl SseParser {
+    /// What the finished step hands back for its next one
+    /// ([`TurnMsg::reasoning`]). Nothing when it sealed no reasoning: its
+    /// words and calls go back as they always did.
+    pub fn reasoning(&mut self) -> Vec<Value> {
+        let items = std::mem::take(&mut self.items);
+        if !items.iter().any(|i| i["type"] == "reasoning") {
+            return Vec::new();
+        }
+        vec![json!({ "type": STEP_ITEMS, "items": items })]
+    }
+
     pub fn feed(&mut self, chunk: &str) -> Vec<Event> {
         let mut out = Vec::new();
         self.carry.push_str(chunk);
@@ -310,6 +433,7 @@ impl SseParser {
                 }
                 "response.output_item.done" => {
                     if let Some(item) = v.get("item") {
+                        self.items.extend(kept_item(item));
                         if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
                             out.push(Event::Searched(searched(item)));
                         }
@@ -885,6 +1009,10 @@ impl CodexResponsesRuntime {
                 if st == reqwest::StatusCode::BAD_REQUEST && !plain {
                     let t = resp.text().await.unwrap_or_default();
                     let lower = t.to_ascii_lowercase();
+                    if unseal(&mut body, &t) {
+                        tracing::warn!("harness: codex 400 on the sealed reasoning — asking again without it");
+                        continue;
+                    }
                     // Thinking is a nicety, the reply is not: a model or plan
                     // that takes no reasoning settings is asked plainly.
                     if ["reasoning", "effort", "summary"].iter().any(|w| lower.contains(w)) {
@@ -977,6 +1105,7 @@ pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: S
             yield Attempt::Broke(format!("{label} stream ended before the response was complete"));
             return;
         }
+        let reasoning = parser.reasoning();
         let mut stats = parser.stats;
         stats.model = stats.model.or(Some(model));
         yield Attempt::Event(ChatEvent::Done(TurnMsg {
@@ -985,6 +1114,7 @@ pub(crate) fn read_stream(resp: reqwest::Response, label: &'static str, model: S
             tokens: usage.map(|u| u.output_tokens).unwrap_or(0),
             input_tokens: usage.map(|u| u.input_tokens).unwrap_or(0),
             stats,
+            reasoning,
             ..Default::default()
         }));
     })

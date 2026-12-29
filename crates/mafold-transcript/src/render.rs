@@ -592,6 +592,22 @@ fn top_level_cards(md: &str) -> Vec<TopCard<'_>> {
     out
 }
 
+/// Did the agent do nothing but keep its memory in this run group? `body` is
+/// what [`run_card`] was given: every tool in it is a `memory_*` one (alone, or
+/// at the end of an MCP name), and there is at least one; thinking beside them
+/// doesn't count either way.
+pub fn only_memory(body: &str) -> bool {
+    let mut tools = top_level_cards(body).into_iter().filter(|c| c.name != "mafold/thinking").peekable();
+    tools.peek().is_some()
+        && tools.all(|c| {
+            c.name == "mafold/tool"
+                && c.attrs
+                    .strip_prefix("name=\"")
+                    .and_then(|r| r.split_once('"'))
+                    .is_some_and(|(n, _)| n.rsplit("__").next().unwrap_or(n).starts_with("memory_"))
+        })
+}
+
 /// Wrap a finished turn's WORKING TRAIL — every interim sentence and every
 /// `{% mafold/run %}` group that came before the answer — in one collapsible
 /// `{% mafold/trace %}`.
@@ -631,6 +647,14 @@ pub fn trace_card(summary: &str, steps: usize, body: &str) -> String {
 /// literal close of this card is neutralised.
 pub fn brain_card(body: &str) -> String {
     format!("\n{{% {BRAIN} live=true %}}\n{}{{% /{BRAIN} %}}\n", brain_body(body))
+}
+
+/// Does this running snapshot read in the live [`brain_card`]'s shape? Then the
+/// driver's [`generating_tag`] goes over it ([`with_generating`]). For a driver
+/// handed the reply as text (mafold-api's dispatcher), which has no
+/// [`Transcript`](crate::Transcript) to ask.
+pub fn is_live_brain(md: &str) -> bool {
+    md.trim_start().strip_prefix("{% ").and_then(|m| m.strip_prefix(BRAIN)).is_some_and(|m| m.starts_with(" live=true %}"))
 }
 
 /// The brain card at the end of the turn: the same trail, folded where the box
@@ -2269,6 +2293,8 @@ mod generating_tests {
         // The api keeps a snapshot without its leading blank lines: the same reply.
         assert_eq!(trailing_generating(md.trim_start()), Some(live.trim()));
         // The agent quoting the card inside the box is the box's text.
+        assert!(super::is_live_brain(&boxed) && !super::is_live_brain(&super::brain_done_card("Ran 1 tool", 1, "x")));
+        assert!(!super::is_live_brain("the `{% mafold/brain live=true %}` card"));
         let quoting = brain_card("the `{% mafold/generating /%}` card, then more words");
         let md = with_generating(&quoting, &live, true);
         assert_eq!(trailing_generating(&md), Some(live.trim()));

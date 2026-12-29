@@ -374,7 +374,7 @@ impl HarnessPlugin for Computer {
 }
 
 /// The middle of `text` cut out when it is longer than [`OUTPUT_CAP`].
-fn cap(text: String) -> String {
+pub(crate) fn cap(text: String) -> String {
     if text.len() <= OUTPUT_CAP {
         return text;
     }
@@ -661,7 +661,7 @@ fn shown(workdir: &Path, path: &Path) -> String {
 
 /// What a tool hands back: words, or a picture the model is shown — `note`
 /// for the step's card, `parts` (OpenAI content parts) for the model.
-enum Said {
+pub(crate) enum Said {
     Text(String),
     Picture { note: String, parts: Value },
 }
@@ -745,7 +745,7 @@ fn read(workdir: &Path, received: &Path, input: &Value) -> Result<Said, String> 
 /// [`PICTURE_EDGE`] (orientation applied) and re-encoded — PNG stays PNG
 /// when that fits, so a screenshot's text stays sharp. `None` for anything
 /// that isn't a picture this build decodes (HEIC included).
-fn picture(raw: &str, bytes: &[u8]) -> Option<Said> {
+pub(crate) fn picture(raw: &str, bytes: &[u8]) -> Option<Said> {
     use image::ImageFormat;
     let format = image::guess_format(bytes).ok()?;
     let mime = match format {

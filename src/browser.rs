@@ -127,9 +127,12 @@ pub enum BrowserCmd {
     /// and for each tab:
     ///
     ///   tab.goto(url)            → {url, title}; a site's address, or a mafold:// one (below)
-    ///   tab.look()               → {url, title, w, h, text, items: [{ref, role, name, x, y, w, h}]}
+    ///   tab.look()               → {url, title, w, h, text, items: [{ref, role, name, x, y, w, h}]}; a list
+    ///                            (<select>) has its `options` too
     ///   tab.click(target)        target: a ref from the last look ("e12") or the words on the thing
-    ///   tab.fill(target, text)   write over what a field holds
+    ///   tab.fill(target, text)   write over what a field holds; a date is "2026-12-31", a time "18:30"
+    ///   tab.select(target, option)  pick an option of a list (<select>) by its words or value →
+    ///                            {value, label}. A click doesn't open one, nor a date's calendar
     ///   tab.upload(target, file) press the thing that asks for a file (the site's button, or the field) and
     ///                            answer with `file`, the name of one given with --file, or a list of them
     ///   tab.type(text)           type where the keyboard is

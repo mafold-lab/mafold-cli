@@ -100,6 +100,52 @@ fn has_own_card(md: &str) -> bool {
     false
 }
 
+/// The finished reply with a memory save made AFTER the answer moved to just
+/// before it; `None` when there is none to move.
+///
+/// Both folds take what follows the last tool group for the answer. An agent
+/// that answers in full, saves a note and signs off ("see above") had its
+/// answer shut in the fold and the sign-off left alone on show (ops 12-28, his
+/// DM with @opsdu:du). Keeping a note is not work the reply is about, so where
+/// it happened doesn't say what the answer is.
+///
+/// Saving FIRST reads the same way round ("I'll note that." → save → the
+/// answer), so length decides: only when what was said before the save is
+/// longer than what came after it is it the answer. Then both stay in the
+/// open, in the order they were said.
+fn answer_after_memory(full: &str) -> Option<String> {
+    const OPEN: &str = "\n{% mafold/run ";
+    const CLOSE: &str = "{% /mafold/run %}";
+    let last = full.rfind(CLOSE)? + CLOSE.len();
+    let (mut saves, mut said) = (String::new(), String::new());
+    // Back over every group at the end that only kept memory: `end` is where
+    // the group in hand closes, then where the work before them all does.
+    let mut end = last;
+    while end > 0 {
+        let start = full[..end].rfind(OPEN)?;
+        let body = &full[start + OPEN.len()..end - CLOSE.len()];
+        if !render::only_memory(body.split_once("%}").map_or("", |(_, b)| b)) {
+            break;
+        }
+        let before = full[..start].rfind(CLOSE).map_or(0, |k| k + CLOSE.len());
+        saves.insert_str(0, &full[start..end]);
+        said.insert_str(0, &full[before..start]);
+        end = before;
+    }
+    // A notice line among it (a steer, a limit) is tied to its place in time.
+    if saves.is_empty() || said.lines().any(render::is_notice_line) {
+        return None;
+    }
+    let tail = &full[last..];
+    let after = &tail[..stamps_at(tail)];
+    let size = |s: &str| s.trim().chars().count();
+    let answered = !render::strip_cards(&said).trim().is_empty() || has_own_card(&said);
+    if !answered || size(&said) <= size(after) {
+        return None;
+    }
+    Some(format!("{}{saves}\n\n{}\n\n{}", &full[..end], said.trim(), tail.trim_start()))
+}
+
 /// A running reply in the live brain card ([`Transcript::set_brain`]). All of
 /// it goes in the box but an ask nobody has answered: the turn is parked on
 /// that card, and a question at the bottom of a box that scrolls is one nobody
@@ -947,6 +993,9 @@ impl Transcript {
             return self.finish_brain();
         }
         self.seal_last();
+        if let Some(full) = answer_after_memory(&self.full) {
+            self.full = full;
+        }
         // Live shape is the fallback everywhere below, so a turn that shouldn't
         // fold takes exactly the path it always took.
         let plain = |s: &str| render::heal_open_code(s);
@@ -1040,6 +1089,9 @@ impl Transcript {
     /// the answer as it is, not as a fold holding a fold.
     fn finish_brain(&mut self) -> String {
         self.seal_last();
+        if let Some(full) = answer_after_memory(&self.full) {
+            self.full = full;
+        }
         let plain = |s: &str| render::heal_open_code(s);
         if self.groups == 0 {
             return plain(&self.full);
@@ -1637,6 +1689,77 @@ mod fold_tests {
         assert!(md.find("name=\"name_channel\"").unwrap() > answer, "{md}");
         assert!(md[open..close].contains("web_search"), "the research is the lid's:\n{md}");
         assert!(md[open..close].contains("steps=\"2\""), "lid counts its own two steps:\n{md}");
+    }
+
+    /// Research, the whole answer (its rows in a fold card), a memory save, a
+    /// sign-off: ops's Agora question, 12-28 (msg 1c5f851c). The answer and the
+    /// sign-off are both on show; the save is counted with the other steps.
+    #[test]
+    fn a_memory_save_after_the_answer_does_not_bury_it() {
+        for brain in [false, true] {
+            let mut t = Transcript::new();
+            t.set_brain(brain);
+            t.push(&AgentEvent::Text("我先查一下。".into()));
+            t.push(&call("s", "web_search", json!({"query": "声网 创始团队"})));
+            t.push(&result("s", "3014 chars"));
+            t.push(&AgentEvent::Text("声网的创始人是赵斌，团队主要来自 YY 和 WebEx。\n\n{% mafold/fold %}\nrow|上市|2020 年\n纳斯达克，代码 API\n{% /mafold/fold %}\n".into()));
+            t.push(&AgentEvent::Thinking("worth a note".into()));
+            t.push(&call("m", "memory_write", json!({"path": "notes/agora.md"})));
+            t.push(&result("m", "saved"));
+            t.push(&AgentEvent::Text("已整理好（要点见上）。".into()));
+            t.push(&done());
+            let md = t.finish_folded();
+            let lid = if brain { "{% /mafold/brain %}" } else { "{% /mafold/trace %}" };
+            let close = md.find(lid).unwrap_or_else(|| panic!("folded:\n{md}"));
+            let at = |s: &str| md.find(s).unwrap_or_else(|| panic!("{s} lost:\n{md}"));
+            assert!(at("我先查一下") < close && at("web_search") < close && at("memory_write") < close, "{md}");
+            assert!(close < at("声网的创始人") && at("声网的创始人") < at("{% mafold/fold %}"), "{md}");
+            assert!(at("{% /mafold/fold %}") < at("要点见上") && at("要点见上") < at("{% mafold/result"), "{md}");
+            assert!(md[..close].contains("steps=\"3\""), "search, thinking and save:\n{md}");
+            // Settled is settled: finishing again changes nothing.
+            assert_eq!(md, t.finish_folded());
+        }
+    }
+
+    /// Nothing said after the save: what came before it is the reply.
+    #[test]
+    fn a_reply_that_ends_on_a_memory_save_stays_in_the_open() {
+        for brain in [false, true] {
+            let mut t = Transcript::new();
+            t.set_brain(brain);
+            t.push(&AgentEvent::Text("Got it, conclusion first from now on.".into()));
+            t.push(&call("r", "memory_read", json!({"path": "notes/style.md"})));
+            t.push(&result("r", "x"));
+            t.push(&AgentEvent::Text("\n".into()));
+            t.push(&call("m", "mcp__mafold__memory_write", json!({"path": "notes/style.md"})));
+            t.push(&result("m", "saved"));
+            t.push(&done());
+            let md = t.finish_folded();
+            let said = md.find("Got it").expect("reply");
+            assert!(md.rfind("{% /mafold/run %}").unwrap() < said, "{md}");
+            assert!(!md[said..].contains("{% /mafold/trace") && !md[said..].contains("{% /mafold/brain"), "{md}");
+        }
+    }
+
+    /// Saving first, then answering, folds as before; so does any other tool
+    /// after an interim note.
+    #[test]
+    fn a_line_before_a_memory_save_or_other_work_still_folds() {
+        for tool in ["memory_write", "web_search"] {
+            let mut t = Transcript::new();
+            t.push(&call("s", "web_search", json!({"query": "x"})));
+            t.push(&result("s", "y"));
+            let interim = if tool == "memory_write" { "I'll note that first." } else { "Found the first half; now looking for the second half of it." };
+            t.push(&AgentEvent::Text(interim.into()));
+            t.push(&call("m", tool, json!({"path": "notes/x.md"})));
+            t.push(&result("m", "ok"));
+            t.push(&AgentEvent::Text("The launch is on 14 March, so book the venue now.".into()));
+            t.push(&done());
+            let md = t.finish_folded();
+            let close = md.find("{% /mafold/trace %}").expect("folded");
+            assert!(md.find(interim).unwrap() < close, "{md}");
+            assert!(md.find("The launch is on").unwrap() > close, "{md}");
+        }
     }
 
     /// A reply that answers in a CARD (`{% mafold/html %}`) has an answer just

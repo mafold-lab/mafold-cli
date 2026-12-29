@@ -634,6 +634,28 @@ const COMPUTER_BINDING: &[SecretField] = &[
     },
 ];
 
+/// What an `mcp-local` connection holds: one MCP server that runs as a program
+/// on one of your computers (Rhino's, Blender's), as that computer's own
+/// settings for Codex or Claude start it. Sealed like `COMPUTER_BINDING`, and
+/// for the same reason: which computer it runs on, and the command it runs, are
+/// facts the server can neither read nor choose. The computer writes every
+/// field; a person only ever picks a server by the name it already has there.
+const MCP_LOCAL_BINDING: &[SecretField] = &[
+    SecretField { key: "device_id", label: "Device id", required: true, issued: true, plain: false },
+    SecretField { key: "machine", label: "Machine name", required: false, issued: true, plain: false },
+    SecretField { key: "server", label: "Server", required: true, issued: true, plain: false },
+    SecretField { key: "command", label: "Command", required: true, issued: true, plain: false },
+    // A JSON array and a JSON object, each as one string: a sealed payload
+    // keeps strings (`filter_payload`).
+    SecretField { key: "args", label: "Arguments", required: false, issued: true, plain: false },
+    SecretField { key: "env", label: "Environment", required: false, issued: true, plain: false },
+    SecretField { key: "cwd", label: "Folder", required: false, issued: true, plain: false },
+    SecretField { key: "bound_at", label: "Bound at", required: false, issued: true, plain: false },
+];
+
+/// The provider id of an MCP server that runs on one of your computers.
+pub const MCP_LOCAL: &str = "mcp-local";
+
 /// A browser profile brought into Mafold's browser (`chrome`, `safari`): which
 /// profile, on which computer. The logins themselves never come here — they
 /// stay in that computer's desktop app, in a session of the profile's own
@@ -1471,6 +1493,30 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         flag: None,
         oauth_client: None,
     },
+    // An MCP server that is a program on one of your computers (ops 12-28, for
+    // Harry's Rhino). The server above is an address; this one is a command,
+    // so only the computer that has it can run it: `device_bound`, and a
+    // driver of its own (`mcp-stdio`). Its settings are the ones Codex or
+    // Claude already has there, found by name — nothing is typed, and no
+    // command ever arrives over the wire.
+    ProviderSpec {
+        id: MCP_LOCAL,
+        display: "MCP servers on your computer",
+        blurb: "Servers Codex or Claude already runs there, such as Rhino or Blender",
+        badge: "mcp",
+        kind: ProviderKind::ApiKey,
+        fields: MCP_LOCAL_BINDING,
+        import_path: None,
+        env_var: None,
+        auth: BEARER,
+        oauth_capable: false,
+        help_url: None,
+        mcp_url: None,
+        native_api: Some("mcp-stdio"),
+        device_bound: true,
+        flag: Some("localMcp"),
+        oauth_client: None,
+    },
     // Secure input (`.docs/secure-input-v1.md`): a value only the person knows
     // — a site password, their own project's env var — handed to a bot through
     // a `mafold/connection-create provider="secret"` card. NOT a paste door for
@@ -2121,6 +2167,7 @@ mod tests {
                 "opencode-go",
                 "safari",
                 "mcp",
+                "mcp-local",
                 "secret",
             ]
         );

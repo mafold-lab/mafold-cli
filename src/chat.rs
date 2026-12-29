@@ -355,15 +355,22 @@ async fn fetch_media(client: &Client, page: &Value) -> std::collections::HashMap
             // The id leads, the sender's name follows: unique on disk, and the
             // agent still reads `…-budget-q3.csv` rather than a bare token —
             // which is also what restores the TYPE for whatever opens it.
-            let name = match f["filename"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let named = |id: &str| match f["filename"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(n) => format!("{id}-{}", crate::agent::sanitize_attachment_name(n)),
                 None => crate::agent::sanitize_attachment_name(id),
             };
-            match save_attachment(client, &format!("/media/{id}"), &name).await {
-                Ok(path) => {
-                    out.insert(id.to_string(), path.to_string_lossy().into_owned());
+            // A picture sent with its original is that; the copy is what's
+            // left when the original doesn't arrive.
+            let row = crate::agent::InFileRef::of(f);
+            for id_of in row.as_ref().and_then(|r| r.original()).into_iter().chain([id]) {
+                let name = named(id_of);
+                match save_attachment(client, &format!("/media/{id_of}"), &name).await {
+                    Ok(path) => {
+                        out.insert(id.to_string(), path.to_string_lossy().into_owned());
+                        break;
+                    }
+                    Err(e) => eprintln!("· 取不到附件 {name}: {e}"),
                 }
-                Err(e) => eprintln!("· 取不到附件 {name}: {e}"),
             }
         }
     }

@@ -20,8 +20,8 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
-use crate::codex::{build_request_from_chat, read_stream};
-use crate::runtime::{effort_for, quota_signal, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime, NO_OWN_SEARCH};
+use crate::codex::{build_request_from_chat, forget_step_items, read_stream, unseal};
+use crate::runtime::{effort_for, quota_signal, retrying, send_once_more, transport_error, Attempt, ChatEvent, ModelRuntime, NO_OWN_SEARCH, OpenAiCompatRuntime};
 
 /// Whether `base_url` is OpenAI's own API — the endpoint that speaks the
 /// Responses API, as opposed to the many that only copy `/chat/completions`.
@@ -217,6 +217,10 @@ impl OpenAiResponsesRuntime {
                 }
                 let st = resp.status();
                 let t = resp.text().await.unwrap_or_default();
+                if unseal(&mut body, &t) {
+                    tracing::warn!("harness: openai 400 on the sealed reasoning — asking again without it");
+                    continue;
+                }
                 match optional_to_drop(&body, &t) {
                     Some("summary") => {
                         tracing::warn!("harness: openai 400 on the thinking summary — asking again without it");
@@ -253,6 +257,120 @@ impl OpenAiResponsesRuntime {
     }
 }
 
+/// Whether `model` is one of OpenAI's own thinking models by its id
+/// (`gpt-5` on, `o3`…) — the ones that lose their train of thought on
+/// `/chat/completions`. Someone else's name for one (`openai/gpt-6.3`) is
+/// left where it was.
+fn thinks_at_openai(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let number = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
+    match m.strip_prefix("gpt-") {
+        Some(rest) => number(rest).is_some_and(|n| n >= 5),
+        None => m.strip_prefix('o').and_then(number).is_some(),
+    }
+}
+
+/// How long what was learned of an address holds.
+const DOOR_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+type Doors = std::sync::Mutex<std::collections::HashMap<(String, String), (bool, std::time::Instant)>>;
+
+/// Whether an address answers `/responses` for a model, once tried.
+static DOORS: std::sync::LazyLock<Doors> = std::sync::LazyLock::new(Default::default);
+
+/// An OpenAI model behind an address that isn't OpenAI's (a relay that sells
+/// it): `/responses` when the address has it, where the model keeps its
+/// reasoning between a turn's steps, else `/chat/completions` as before. Asked
+/// once and remembered ([`DOOR_FOR`]): until `/responses` has answered there,
+/// any failure but a spent quota is put to `/chat/completions`, whose answer
+/// stands.
+pub struct RelayedOpenAiRuntime {
+    responses: OpenAiResponsesRuntime,
+    chat: std::sync::Arc<OpenAiCompatRuntime>,
+}
+
+impl RelayedOpenAiRuntime {
+    /// `Err` gives `chat` back for a model that isn't OpenAI's own: there
+    /// `/chat/completions` is right.
+    pub fn new(responses: OpenAiResponsesRuntime, chat: OpenAiCompatRuntime) -> Result<Self, OpenAiCompatRuntime> {
+        if thinks_at_openai(&responses.model) {
+            Ok(Self { responses, chat: std::sync::Arc::new(chat) })
+        } else {
+            Err(chat)
+        }
+    }
+}
+
+#[async_trait]
+impl ModelRuntime for RelayedOpenAiRuntime {
+    fn label(&self) -> &'static str {
+        self.chat.label()
+    }
+
+    fn configured_model(&self) -> Option<&str> {
+        self.chat.configured_model()
+    }
+
+    fn turn_model(&self, model_override: Option<&str>) -> Option<String> {
+        self.chat.turn_model(model_override)
+    }
+
+    fn step(&self, messages: Vec<Value>, tools: Option<Value>, want_usage: bool, model: Option<String>) -> BoxStream<'static, ChatEvent> {
+        let (responses, chat) = (self.responses.clone(), self.chat.clone());
+        let asked = model.clone().unwrap_or_else(|| responses.model.clone());
+        let door = (responses.base_url.clone(), asked.clone());
+        let known = DOORS.lock().unwrap().get(&door).filter(|(_, at)| at.elapsed() < DOOR_FOR).map(|(open, _)| *open);
+        let known = if thinks_at_openai(&asked) { known } else { Some(false) };
+        Box::pin(async_stream::stream! {
+            if known != Some(false) {
+                let mut step = responses.step(messages.clone(), tools.clone(), want_usage, model.clone());
+                let (mut shown, mut turned_away) = (false, false);
+                while let Some(ev) = step.next().await {
+                    match ev {
+                        ChatEvent::Failed(why) if known.is_none() => {
+                            tracing::warn!("harness: no /responses at this address ({why}) — asking /chat/completions");
+                            turned_away = true;
+                            break;
+                        }
+                        // It answered with nothing at all: not a door to stay at.
+                        ChatEvent::Done(m) if known.is_none() && m.content.trim().is_empty() && m.calls.is_empty() => {
+                            turned_away = true;
+                            break;
+                        }
+                        ChatEvent::Done(m) => {
+                            DOORS.lock().unwrap().insert(door.clone(), (true, std::time::Instant::now()));
+                            yield ChatEvent::Done(m);
+                        }
+                        ChatEvent::Restart => {
+                            shown = false;
+                            yield ChatEvent::Restart;
+                        }
+                        ev => {
+                            shown |= !matches!(ev, ChatEvent::Pulse);
+                            yield ev;
+                        }
+                    }
+                }
+                if !turned_away {
+                    return;
+                }
+                if shown {
+                    yield ChatEvent::Restart;
+                }
+            }
+            let mut messages = messages;
+            messages.iter_mut().for_each(forget_step_items);
+            let mut step = chat.step(messages, tools, want_usage, model);
+            while let Some(ev) = step.next().await {
+                if known.is_none() && matches!(ev, ChatEvent::Done(_)) {
+                    DOORS.lock().unwrap().insert(door.clone(), (false, std::time::Instant::now()));
+                }
+                yield ev;
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +389,16 @@ mod tests {
     /// says what it replies — `(status, body)`. Every request must carry the
     /// key as a bearer.
     async fn upstream(answer: impl Fn(&Value) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let (base, seen) = relay(move |path, body| {
+            assert_eq!(path, "/v1/responses");
+            answer(body)
+        })
+        .await;
+        (base, seen)
+    }
+
+    /// [`upstream`], told which door each request came to.
+    async fn relay(answer: impl Fn(&str, &Value) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -298,10 +426,10 @@ mod tests {
                         }
                     }
                 };
-                assert!(head.starts_with("POST /v1/responses "), "{head}");
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
                 assert!(head.to_ascii_lowercase().contains("authorization: bearer sk-test"), "{head}");
                 let body: Value = serde_json::from_str(&body).unwrap();
-                let (st, text) = answer(&body);
+                let (st, text) = answer(&path, &body);
                 kept.lock().unwrap().push(body);
                 let kind = if st == 200 { "text/event-stream" } else { "application/json" };
                 let reply = format!("HTTP/1.1 {st} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());
@@ -457,5 +585,160 @@ mod tests {
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "no tools, no tool_choice");
         assert_eq!(rt.base_url, "https://api.openai.com/v1");
+    }
+
+    /// A step that thought, said a word on the way, and called a tool, as
+    /// OpenAI streams it with `store: false`.
+    fn a_thinking_step() -> String {
+        sse(&[
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Trace the nose first"}],"encrypted_content":"SEALED-1"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"On it."}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"On it.","annotations":[]}]}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"Bash","arguments":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        ])
+    }
+
+    /// The conversation after `events`' step ran its tool.
+    fn after(events: &[ChatEvent]) -> Vec<Value> {
+        let m = events.iter().find_map(|e| match e { ChatEvent::Done(m) => Some(m), _ => None }).expect("a finished step");
+        vec![
+            json!({ "role": "user", "content": "draw it" }),
+            crate::kernel::assistant_value(m),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "a.py" }),
+        ]
+    }
+
+    async fn step(rt: &impl ModelRuntime, messages: Vec<Value>) -> Vec<ChatEvent> {
+        rt.step(messages, Some(tools()), true, None).collect().await
+    }
+
+    /// Harry's bike, 12-28: what the model reasoned in one step goes back to
+    /// it with the next, sealed, in the order it came.
+    #[tokio::test]
+    async fn the_next_step_gets_the_reasoning_of_the_last() {
+        let (base, seen) = upstream(|_| (200, a_thinking_step())).await;
+        let rt = OpenAiResponsesRuntime::new("sk-test".into(), base, "gpt-6.3-astra".into());
+        let first = step(&rt, vec![json!({ "role": "user", "content": "draw it" })]).await;
+        let mut messages = after(&first);
+        step(&rt, messages.clone()).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!((&bodies[0]["include"], &bodies[0]["store"]), (&json!(["reasoning.encrypted_content"]), &json!(false)));
+        assert_eq!(bodies[1]["input"].as_array().unwrap()[1..], [
+            json!({ "type": "reasoning", "summary": [{ "type": "summary_text", "text": "Trace the nose first" }], "encrypted_content": "SEALED-1" }),
+            json!({ "type": "message", "role": "assistant", "phase": "commentary", "content": [{ "type": "output_text", "text": "On it." }] }),
+            json!({ "type": "function_call", "call_id": "call_1", "name": "Bash", "arguments": "{\"cmd\":\"ls\"}" }),
+            json!({ "type": "function_call_output", "call_id": "call_1", "output": "a.py" }),
+        ]);
+
+        // Words a host changed since go up as they are now, the plain way.
+        messages[1]["content"] = json!("(shortened)");
+        let up = build_request_from_chat("m", &messages, None);
+        assert!(!up.to_string().contains("SEALED") && up["input"][1]["content"][0]["text"] == "(shortened)");
+
+        // Past its turn, only the words and the call stay.
+        let mut kept = after(&first).remove(1);
+        forget_step_items(&mut kept);
+        assert!(kept.get("reasoning_details").is_none());
+        assert_eq!((kept["content"].as_str(), kept["tool_calls"][0]["id"].as_str()), (Some("On it."), Some("call_1")));
+    }
+
+    /// Reasoning another login sealed can't be opened: the step is asked
+    /// again without it, still thinking. And a model that seals none is asked
+    /// without the asking.
+    #[tokio::test]
+    async fn refused_reasoning_never_costs_the_reply() {
+        let (base, seen) = upstream(|b| {
+            if b["input"].as_array().unwrap().iter().any(|i| i["type"] == "reasoning") {
+                (400, r#"{"error":{"message":"The encrypted content gAAA could not be verified.","type":"invalid_request_error","param":null,"code":"invalid_encrypted_content"}}"#.into())
+            } else if b["model"] == "gpt-4.1" && b.get("include").is_some() {
+                (400, r#"{"error":{"message":"Encrypted content is not supported with this model.","type":"invalid_request_error","param":"include","code":null}}"#.into())
+            } else {
+                (200, a_thinking_step())
+            }
+        })
+        .await;
+        let rt = OpenAiResponsesRuntime::new("sk-test".into(), base.clone(), "gpt-6.3-astra".into()).with_reasoning_effort(Some("high".into()));
+        let first = step(&rt, vec![json!({ "role": "user", "content": "draw it" })]).await;
+        let second = step(&rt, after(&first)).await;
+        assert!(second.iter().any(|e| matches!(e, ChatEvent::Done(_))));
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!((bodies[2]["input"].as_array().unwrap().len(), &bodies[2]["reasoning"]["effort"]), (4, &json!("high")));
+        assert!(bodies[2].get("include").is_some(), "the next step's can still come back");
+
+        let old = OpenAiResponsesRuntime::new("sk-test".into(), base, "gpt-4.1".into());
+        assert!(step(&old, vec![json!({ "role": "user", "content": "hi" })]).await.iter().any(|e| matches!(e, ChatEvent::Done(_))));
+    }
+
+    fn relayed(base: &str, model: &str) -> RelayedOpenAiRuntime {
+        let chat = OpenAiCompatRuntime::new("sk-test".into(), base.into(), model.into(), None, "your own key");
+        RelayedOpenAiRuntime::new(OpenAiResponsesRuntime::new("sk-test".into(), base.into(), model.into()), chat).ok().expect("OpenAI's model")
+    }
+
+    fn a_chat_reply() -> String {
+        sse(&[r#"{"choices":[{"index":0,"delta":{"content":"from chat"},"finish_reason":"stop"}]}"#, "[DONE]"])
+    }
+
+    /// Harry's relay: it has `/responses`, so Astra keeps its reasoning there.
+    #[tokio::test]
+    async fn a_relay_with_responses_is_asked_there() {
+        let (base, seen) = relay(|path, _| if path == "/v1/responses" { (200, a_thinking_step()) } else { (200, a_chat_reply()) }).await;
+        let rt = relayed(&base, "gpt-6.3-astra");
+        let first = step(&rt, vec![json!({ "role": "user", "content": "draw it" })]).await;
+        step(&rt, after(&first)).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "never asked twice");
+        assert!(bodies[1].to_string().contains("SEALED-1"));
+    }
+
+    /// A relay without it answers where it always did — tried once, then
+    /// remembered — whether it says 404, breaks, or answers with nothing.
+    #[tokio::test]
+    async fn a_relay_without_responses_answers_on_chat_completions() {
+        let nothing = sse(&[r#"{"type":"response.completed","response":{"model":"m","usage":{"input_tokens":1,"output_tokens":0}}}"#]);
+        for (status, body) in [(404, "no such page".to_string()), (500, r#"{"error":{"message":"not implemented"}}"#.to_string()), (200, nothing)] {
+            let answer = body.clone();
+            let (base, seen) = relay(move |path, _| if path == "/v1/responses" { (status, answer.clone()) } else { (200, a_chat_reply()) }).await;
+            let rt = relayed(&base, "gpt-6.3-astra");
+            for _ in 0..2 {
+                let events = step(&rt, vec![json!({ "role": "user", "content": "hi" })]).await;
+                assert!(events.iter().any(|e| matches!(e, ChatEvent::Done(m) if m.content == "from chat")), "{status}");
+                assert!(!events.iter().any(|e| matches!(e, ChatEvent::Failed(_))), "{status}");
+            }
+            let bodies = seen.lock().unwrap().clone();
+            assert_eq!(bodies.iter().filter(|b| b.get("input").is_some()).count(), 1, "{status}: /responses is tried once");
+        }
+    }
+
+    #[test]
+    fn only_openai_s_own_thinking_models_try_the_other_door() {
+        for m in ["gpt-6.3-astra", "GPT-5", "gpt-5.6-sol", "o3", "o4-mini"] {
+            assert!(thinks_at_openai(m), "{m}");
+        }
+        for m in ["gpt-4.1", "gpt-4o", "openai/gpt-6.3", "claude-opus-5-5", "deepseek-v4", "olmo-3", "gpt-oss-120b", "kimi-k2"] {
+            assert!(!thinks_at_openai(m), "{m}");
+        }
+    }
+
+    /// On a real key, by hand: `MAFOLD_TEST_KEY`, `_BASE`, `_MODEL`. The number
+    /// lives only in the first step's reasoning; asked twice after the tool,
+    /// the model says the same one.
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_model_remembers_between_steps() {
+        let get = |k: &str| std::env::var(format!("MAFOLD_TEST_{k}")).unwrap();
+        let (key, base, model) = (get("KEY"), get("BASE"), get("MODEL"));
+        let chat = OpenAiCompatRuntime::new(key.clone(), base.clone(), model.clone(), None, "your own key");
+        let rt = RelayedOpenAiRuntime::new(OpenAiResponsesRuntime::new(key, base.clone(), model.clone()).with_reasoning_effort(Some("high".into())), chat).ok().unwrap();
+        let ask = json!({ "role": "user", "content": "Think hard: multiply 7919 by 6841 in your head, then pick a random secret 6-digit number that shares its last digit. Write neither anywhere. Then call Bash with {\"cmd\":\"true\"} once. When it answers, reply with exactly your secret number and nothing else." });
+        let first = step(&rt, vec![ask.clone()]).await;
+        let done = first.iter().find_map(|e| match e { ChatEvent::Done(m) => Some(m), ChatEvent::Failed(w) => panic!("{w}"), _ => None }).unwrap();
+        eprintln!("door open: {:?} · sealed: {}", DOORS.lock().unwrap().values().map(|d| d.0).collect::<Vec<_>>(), !done.reasoning.is_empty());
+        let messages = vec![ask, crate::kernel::assistant_value(done), json!({ "role": "tool", "tool_call_id": done.calls[0].id, "content": "(no output)" })];
+        let (a, b) = futures::join!(step(&rt, messages.clone()), step(&rt, messages));
+        let said = |evs: &[ChatEvent]| evs.iter().find_map(|e| match e { ChatEvent::Done(m) => Some(m.content.trim().to_string()), _ => None });
+        eprintln!("{:?} {:?}", said(&a), said(&b));
+        assert!(said(&a).is_some() && said(&a) == said(&b));
     }
 }

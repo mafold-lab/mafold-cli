@@ -23,6 +23,7 @@ mod codex_stats;
 pub mod codex_app_server;
 pub mod computer;
 pub mod kimi_code;
+mod local_mcp;
 pub mod mafold_harness;
 pub mod server_tools;
 pub mod ts_loop;
@@ -1455,6 +1456,12 @@ fn root_sandbox() -> Option<(&'static str, &'static str)> {
     // The refusal is a root/sudo check: Windows has none, elevated or not.
     (cfg!(unix) && crate::platform::elevated() && std::env::var_os("IS_SANDBOX").is_none())
         .then_some(("IS_SANDBOX", "1"))
+}
+
+/// Whether an environment variable is what a turn is paid with, a key or a
+/// login ([`computer::SCRUB`]): not for a program the turn starts.
+pub(crate) fn is_fuel(name: &str) -> bool {
+    computer::SCRUB.iter().any(|p| name.starts_with(p))
 }
 
 /// First `$PATH` entry for `bin` that we could actually execute.

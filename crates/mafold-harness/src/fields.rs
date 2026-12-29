@@ -22,6 +22,10 @@ pub struct FieldOption {
     /// options, ignored by a client without the notion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// What a person's first agent starts on (Mafold Flash), marked in the
+    /// template's `featured`; clients read it as `starterFeatured`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starter: bool,
 }
 
 /// One field in a template's form. `kind`: string | number | bool | secret |
@@ -90,4 +94,21 @@ fn yes() -> bool {
 }
 fn default_kind() -> String {
     "string".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mark this struct doesn't know is dropped on the way to the clients,
+    /// without a word.
+    #[test]
+    fn a_starter_mark_survives_the_trip_and_is_said_only_where_set() {
+        let given = serde_json::json!([
+            { "label": "Smartest", "value": "opus" },
+            { "label": "Everyday chat", "value": "mafold-flash", "starter": true },
+        ]);
+        let read: Vec<FieldOption> = serde_json::from_value(given.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), given);
+    }
 }

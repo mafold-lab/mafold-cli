@@ -93,6 +93,13 @@ pub type Executor = std::sync::Arc<
         + Sync,
 >;
 
+/// Asks an MCP server that runs on this computer ([`Runtime::attach_local_mcp`]).
+pub type LocalMcp = std::sync::Arc<
+    dyn Fn(crate::mcp_local::LocalServer, crate::mcp_local::Ask) -> futures::future::BoxFuture<'static, Result<Value>>
+        + Send
+        + Sync,
+>;
+
 /// What key material this runtime holds, which is the same question as **how
 /// much of the account it can open**.
 ///
@@ -130,6 +137,8 @@ pub struct Runtime {
     catalogs: HashMap<String, Cached>,
     /// Set only on a host that can actually run a shell — see [`ComputerHost`].
     computer: Option<ComputerHost>,
+    /// Set only on a host that can start a program, with this device's id.
+    local_mcp: Option<(String, LocalMcp)>,
 }
 
 impl Runtime {
@@ -140,6 +149,7 @@ impl Runtime {
             keys: Keyring::Vault(umk),
             catalogs: HashMap::new(),
             computer: None,
+            local_mcp: None,
         }
     }
 
@@ -160,6 +170,7 @@ impl Runtime {
             },
             catalogs: HashMap::new(),
             computer: None,
+            local_mcp: None,
         }
     }
 
@@ -175,6 +186,28 @@ impl Runtime {
             device_id: device_id.into(),
             run,
         });
+    }
+
+    /// Declare that this process can run the MCP servers its computer has —
+    /// opt-in, like [`Self::attach_computer`].
+    pub fn attach_local_mcp(&mut self, device_id: impl Into<String>, run: LocalMcp) {
+        self.local_mcp = Some((device_id.into(), run));
+    }
+
+    /// Ask the server an `mcp-local` row names — if this process is on the
+    /// computer it runs on. The binding is sealed, as `computer`'s is.
+    async fn ask_local(&self, name: &str, conn: &Value, ask: crate::mcp_local::Ask) -> Result<Value> {
+        let payload = self.open(conn)?;
+        let text = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or_default();
+        let machine = Some(text("machine")).filter(|m| !m.is_empty()).unwrap_or("another computer");
+        let (here, run) = self
+            .local_mcp
+            .as_ref()
+            .ok_or_else(|| format!("`{name}` runs on {machine}; this surface can't start it"))?;
+        if here != text("device_id") {
+            return Err(format!("`{name}` runs on {machine}, and this isn't it — it answers when Mafold is open there"));
+        }
+        run(crate::mcp_local::LocalServer::from_payload(&payload)?, ask).await
     }
 
     pub(crate) async fn rpc(&self, method: &str, body: Value) -> Result<Value> {
@@ -383,6 +416,11 @@ impl Runtime {
         if spec.native_api.as_deref() == Some(crate::computer::DRIVER) {
             return Ok(crate::computer::method_specs());
         }
+        // A server on a computer is asked there, and answers fresh: what it
+        // offers can change with the app behind it.
+        if spec.native_api.as_deref() == Some(crate::mcp_local::DRIVER) {
+            return Ok(crate::mcp_local::method_specs(&self.ask_local(name, &conn, crate::mcp_local::Ask::Tools).await?));
+        }
         // Same for Google: the tools are this build's, and asking for them
         // must not spend a token.
         if spec.native_api.as_deref() == Some(crate::google::DRIVER) {
@@ -465,7 +503,7 @@ impl Runtime {
             // model inside a turn. A computer's shell verbs, by contrast, are
             // exactly tools, and an agent granted a machine has to be able to
             // discover them the same way it discovers Notion's.
-            if let Some(driver) = spec.native_api.as_deref() {
+            if let Some(driver) = spec.native_api.as_deref().filter(|d| *d != crate::mcp_local::DRIVER) {
                 return Ok(if driver == crate::computer::DRIVER {
                     crate::computer::catalog()
                 } else if driver == crate::google::DRIVER {
@@ -521,6 +559,10 @@ impl Runtime {
             },
             Some(d) if d == crate::computer::DRIVER => {
                 self.run_computer(name, &conn, method, params).await
+            }
+            Some(d) if d == crate::mcp_local::DRIVER => {
+                let ask = crate::mcp_local::Ask::Call { tool: method.to_string(), arguments: params.clone() };
+                self.ask_local(name, &conn, ask).await
             }
             Some(d) if d == crate::google::DRIVER => {
                 crate::google::run(self, name, &conn, &spec, method, params).await
@@ -609,12 +651,19 @@ impl Runtime {
     /// `mafold connection call` asks it to decide between running the thing
     /// here and asking the server to carry the request to the machine that can.
     pub async fn can_serve(&mut self, name: &str, method: &str) -> bool {
+        self.can_serve_on(name, method, false).await
+    }
+
+    /// [`Self::can_serve`], told whether the connection may run on one
+    /// computer only (`bound`): an MCP server there answers to names of its
+    /// own, so its methods don't give it away as a computer's do.
+    pub async fn can_serve_on(&mut self, name: &str, method: &str, bound: bool) -> bool {
         // Resolving costs a round trip, and paying it before every claim would
         // slow the path that three online devices are already racing on. A
         // device that can run processes only needs to look when the method is
         // one a MACHINE answers; the browser looks always, because for it the
         // question is about the transport rather than the machine.
-        if !cfg!(target_arch = "wasm32") && !crate::computer::owns_method(method) {
+        if !cfg!(target_arch = "wasm32") && !bound && !crate::computer::owns_method(method) {
             return true;
         }
         let resolved = match self.get(name).await {
@@ -644,6 +693,9 @@ impl Runtime {
                         .as_ref()
                         .is_some_and(|host| host.device_id == bound)
             }
+            Some(d) if d == crate::mcp_local::DRIVER => self.local_mcp.as_ref().is_some_and(|(here, _)| {
+                self.open(&conn).is_ok_and(|p| p.get("device_id").and_then(Value::as_str) == Some(here.as_str()))
+            }),
             Some(_) => !cfg!(target_arch = "wasm32"),
             None => true,
         }
@@ -945,7 +997,8 @@ pub async fn handle_event(rt: &mut Runtime, envelope: &str) -> bool {
     // see `Runtime::can_serve`, which is where the two ways to be unable (a
     // browser facing CORS, a machine that isn't the one named) are spelled out.
     // A device that cannot PROVE it can run the call must not promise to.
-    if !rt.can_serve(&name, &method).await {
+    let bound = p.get("device_bound").and_then(Value::as_bool).unwrap_or(false);
+    if !rt.can_serve_on(&name, &method, bound).await {
         return true;
     }
 

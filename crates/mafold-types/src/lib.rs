@@ -18,6 +18,8 @@ pub mod a2a;
 /// The brain card: an agent's turn shown as one working card, and the prompt
 /// paragraph that tells the agent to talk in messages of its own (`brain.rs`).
 pub mod brain;
+/// Voice and video calls.
+pub mod calls;
 pub mod connections;
 /// A person's computers and their agents at work on them: the machine report,
 /// the computers list, presence (`computers.rs`).

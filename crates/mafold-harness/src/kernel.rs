@@ -46,7 +46,9 @@ pub struct Frame {
     /// is the seam, `↩︎ …`). Their message is now the newest thing on the
     /// surface and the reply still being written sits ABOVE it, so the host
     /// moves the reply below it — the daemon does the same on
-    /// `AgentEvent::Steered`.
+    /// `AgentEvent::Steered`. Or the agent itself just sent the room a message
+    /// mid-turn ([`AgentEvent::Sent`], from the tool that sent it): the reply
+    /// goes below that one the same way.
     pub steered: bool,
     /// Parts of the reply's cards only some readers may read (a failure's
     /// raw error and amounts), handed over once the reply is final.
@@ -289,6 +291,10 @@ pub struct Turn {
     /// The line a Stop leaves at the end of the reply, in the reader's
     /// language.
     pub stopped_line: String,
+    /// Read the running reply as the brain card does (`Transcript::set_brain`,
+    /// flag `brainCard`): the trail in one live box, folded over the answer at
+    /// the end. Only the tool loop has a trail, and never a quiet reply.
+    pub brain: bool,
     /// `None` = nobody is charged for this turn.
     pub bill: Option<Bill>,
     /// A host that draws the reply from the events themselves (mafold-cli's
@@ -636,7 +642,7 @@ fn plain(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
 /// The tool loop: the model's step, the tools it called, again — until it
 /// answers without calling one, or someone presses Stop.
 fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
-    let Turn { ctx, runtime, plugins, tools, messages, model: model_override, fallback, live, stopped_line, bill, tap, keep } = turn;
+    let Turn { ctx, runtime, plugins, tools, messages, model: model_override, fallback, live, stopped_line, brain, bill, tap, keep } = turn;
     let quiet = plugins.iter().any(|p| p.quiet(&ctx));
     let mut messages = messages;
     let mut keep = keep;
@@ -654,6 +660,7 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         // `sent` is what the dispatcher holds; [`catch_up`] says the
         // difference.
         let mut tx = if quiet { Transcript::new().quiet() } else { Transcript::new() };
+        tx.set_brain(brain && !quiet);
         // What a tool writes while it runs, heard as it writes it. `tx` is
         // the tool's until it returns, so without this its call card would
         // reach the person together with its result — a minute late, for a
@@ -922,6 +929,9 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                     tx.push(&AgentEvent::ToolResult { id: call.id.clone(), text: why.clone() });
                     tx.push(&AgentEvent::ToolStatus { id: call.id.clone(), failed: true });
                 }
+                // The tool sent the room a message of the agent's own: the
+                // reply moves below it.
+                let mut went_out = false;
                 let reply = match (refusal, route.get(&call.name)) {
                     (Some(why), _) => why,
                     (None, Some(&idx)) => {
@@ -946,8 +956,12 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                                     // call or its result), like the daemon's
                                     // push; anything else may wait for the
                                     // host's next tick.
+                                    let sent_one = matches!(&ev, AgentEvent::Sent(t) if !t.trim().is_empty());
                                     let now = following.push(&ev) == Advance::Immediate;
-                                    if let Some(d) = catch_up(&mut sent, following.snapshot()) {
+                                    let d = catch_up(&mut sent, following.snapshot());
+                                    if sent_one {
+                                        yield Ok(Frame { steered: true, ..d.unwrap_or_default() });
+                                    } else if let Some(d) = d {
                                         yield Ok(Frame { immediate: now, ..d });
                                     }
                                 }
@@ -956,7 +970,9 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         };
                         // `tx` has all of it now, whatever the copy missed.
                         listening.store(false, Ordering::Relaxed);
-                        while hearing.try_recv().is_ok() {}
+                        while let Ok(ev) = hearing.try_recv() {
+                            went_out |= matches!(&ev, AgentEvent::Sent(t) if !t.trim().is_empty());
+                        }
                         reply
                     }
                     (None, None) => format!("unknown tool: {}", call.name),
@@ -985,7 +1001,10 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                 // rounds until the model says something. Sealing it here,
                 // every round, is what put "Ran 1 tool" × 9 in a row where
                 // the daemon shows one card.
-                if let Some(d) = catch_up(&mut sent, tx.snapshot()) { yield Ok(Frame { immediate: true, ..d }); }
+                // Even with nothing new to draw: a tool can change what the host
+                // shows around the reply (the line on its working card).
+                let d = catch_up(&mut sent, tx.snapshot()).unwrap_or_default();
+                yield Ok(Frame { immediate: true, steered: went_out, ..d });
             }
 
             // New tool results are new ground: a silence after them may be
@@ -1184,6 +1203,7 @@ mod tap_tests {
             fallback: None,
             live: Arc::new(Unattended),
             stopped_line: String::new(),
+            brain: false,
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: Some(Box::new(move |m: Vec<Value>| *kept_into.lock().unwrap() = Some(m))),
@@ -1254,6 +1274,7 @@ mod tap_tests {
             fallback: None,
             live: Arc::new(SpokeMeanwhile(Mutex::new(0))),
             stopped_line: String::new(),
+            brain: false,
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: Some(Box::new(move |m: Vec<Value>| *kept_into.lock().unwrap() = Some(m))),
@@ -1477,6 +1498,7 @@ mod tap_tests {
             fallback: None,
             live: Arc::new(Unattended),
             stopped_line: String::new(),
+            brain: false,
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: None,
@@ -1521,6 +1543,76 @@ mod tap_tests {
         assert_eq!((calls, results), (1, 1), "{heard:?}");
     }
 
+    /// A tool that sends the room a message of the agent's own says so
+    /// ([`AgentEvent::Sent`]): one frame moves the reply below it, and in the
+    /// brain card's shape the trail stays in the live box until the end folds
+    /// it over the answer.
+    #[tokio::test]
+    async fn a_message_the_agent_sent_moves_its_reply_once_and_the_brain_box_folds() {
+        struct Sends;
+        #[async_trait]
+        impl HarnessPlugin for Sends {
+            fn id(&self) -> &'static str {
+                "sends"
+            }
+            async fn tools(&self, _: &TurnCtx) -> Vec<ToolSpec> {
+                vec![ToolSpec { name: "send".into(), description: String::new(), parameters: json!({ "type": "object" }), read_only: false }]
+            }
+            async fn execute(&self, _: &TurnCtx, _: &mut (dyn std::any::Any + Send), tx: &mut Transcript, call: &ToolCall) -> String {
+                tx.push(&AgentEvent::ToolCall { id: call.id.clone(), name: "send".into(), input: json!({}) });
+                if call.id == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                tx.push(&AgentEvent::ToolResult { id: call.id.clone(), text: "sent".into() });
+                tx.push(&AgentEvent::Sent("found it".into()));
+                if call.id == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                "sent".into()
+            }
+        }
+        // Heard while the tool still runs, or only once it has returned.
+        for id in ["slow", "quick"] {
+            let call = ToolCall { id: id.into(), name: "send".into(), arguments: "{}".into(), ..Default::default() };
+            let script = vec![
+                vec![ChatEvent::Text("Looking.".into()), done("Looking.", vec![call])],
+                vec![ChatEvent::Text("Fixed.".into()), done("Fixed.", vec![])],
+            ];
+            let plugins: Vec<Arc<dyn HarnessPlugin>> = vec![Arc::new(Sends)];
+            let ctx = TurnCtx { bot: "probe".into(), ..Default::default() };
+            let tools = Tools::of(&plugins, &ctx, "probe").await;
+            let turn = Turn {
+                ctx,
+                runtime: Arc::new(Scripted(Mutex::new(script))),
+                plugins,
+                tools,
+                messages: vec![json!({ "role": "user", "content": "hi" })],
+                model: None,
+                fallback: None,
+                live: Arc::new(Unattended),
+                stopped_line: String::new(),
+                brain: true,
+                bill: None,
+                tap: None,
+                keep: None,
+            };
+            let mut reply = String::new();
+            let mut moves = Vec::new();
+            for f in run(turn).collect::<Vec<_>>().await {
+                let f = f.expect("no failure");
+                if f.rewrite { reply = f.text.clone() } else { reply.push_str(&f.text) }
+                if f.steered {
+                    moves.push(reply.clone());
+                }
+            }
+            assert_eq!(moves.len(), 1, "{id}: the reply moves once: {moves:?}");
+            assert!(moves[0].contains("{% mafold/brain live=true %}") && moves[0].contains("found it"), "{id}: {}", moves[0]);
+            assert!(reply.starts_with("{% mafold/brain summary="), "{id}: {reply}");
+            let answer = reply.split("{% /mafold/brain %}").nth(1).expect("folded");
+            assert!(answer.contains("Fixed."), "{id}: {reply}");
+        }
+    }
+
     /// The host's settle, kept for a look.
     struct Kept(Arc<Mutex<Option<TokenUsage>>>);
 
@@ -1551,6 +1643,7 @@ mod tap_tests {
             fallback: None,
             live: Arc::new(Unattended),
             stopped_line: String::new(),
+            brain: false,
             bill: Some(Bill { currency: "claude-opus-5-5".into(), settle: Arc::new(Kept(got.clone())), prompt_chars: 4_000 }),
             tap: None,
             keep: None,
