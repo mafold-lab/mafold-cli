@@ -269,6 +269,10 @@ pub struct HarnessHostsResult {
     /// runtime that takes one from there is signed in on every computer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connected: Vec<String>,
+    /// Whose those are, by sign-in, where their row has a label: two Codex
+    /// logins (a computer's and this one) are told apart by it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub connected_as: std::collections::BTreeMap<String, String>,
     /// Present where the owner may pay for a Mafold Cloud agent with their own
     /// model key (`cloudOwnKey`), or sign Mafold Harness in with one on a
     /// computer (`ownKeyOnComputers`): Pays with / Sign in with offer API key
@@ -365,6 +369,23 @@ pub struct ViewerAgent {
     /// own local days.
     #[serde(default)]
     pub replied_at: Vec<i64>,
+    /// What it signs in with, for its owner's own list of computers
+    /// (`computers|list`): Settings ▸ Connections says which agents a login has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<AgentLogin>,
+}
+
+/// The login an agent runs on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentLogin {
+    /// `wallet`, `claude`, `codex`, `opencode-go`, `key` (`agent_setup`).
+    pub sign_in: String,
+    /// `local` or `connection`, where it can be either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Which of its computer's Claude logins; absent = that computer's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// A conversation named to a viewer: its id, and its title only when the
@@ -583,6 +604,7 @@ mod tests {
                 HarnessHost { device_id: "dev-2".into(), device_name: "PC".into(), harnesses: vec![], cli_version: None, online: false, reported_at: 5, os: None },
             ],
             connected: vec![],
+            connected_as: Default::default(),
             cloud_keys: None,
         };
         assert_eq!(
@@ -606,6 +628,7 @@ mod tests {
     #[test]
     fn agent_bytes_unchanged() {
         let a = ViewerAgent {
+            login: None,
             username: "ops:bot".into(), display_name: "Bot".into(), bio: Some("hi".into()), avatar_url: Some("u".into()), online: true,
             harness: Some("claude-code".into()), model: Some("Opus".into()), machine: Some("MacBook".into()), device_id: None,
             dm: Some(Uuid::from_u128(1)), working: true,
@@ -613,6 +636,7 @@ mod tests {
             last_active_at: Some("2026-10-21T00:00:00Z".into()), replied_at: vec![3, 2],
         };
         let b = ViewerAgent {
+            login: None,
             username: "ops:b2".into(), display_name: "B2".into(), bio: None, avatar_url: None, online: false, harness: None, model: None,
             machine: None, device_id: None, dm: None, working: false, working_in: Some(ViewerConv { id: Uuid::from_u128(3), title: None }),
             working_since: None, last_active_at: None, replied_at: vec![],
@@ -628,6 +652,7 @@ mod tests {
     #[test]
     fn agent_where_and_since() {
         let a = ViewerAgent {
+            login: None,
             username: "ops:bot".into(), display_name: "Bot".into(), bio: None, avatar_url: None, online: true, harness: None, model: None,
             machine: Some("MacBook".into()), device_id: Some("dev-1".into()), dm: None, working: true, working_in: None,
             working_since: Some("2026-10-21T00:00:00+00:00".into()), last_active_at: None, replied_at: vec![],

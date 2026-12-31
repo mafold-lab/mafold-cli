@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub const EVENT: &str = "events.call";
 /// The rollout flag the api and the clients gate on.
 pub const FLAG: &str = "calls";
+/// Recording a call has its own: off, nobody new may ask to record.
+pub const RECORD_FLAG: &str = "callRecording";
 
 /// Where one person stands in a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +63,40 @@ pub struct CallPerson {
     pub client: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingState {
+    /// Nobody has agreed yet, so nothing is kept.
+    Asking,
+    On,
+    Paused,
+}
+
+/// Somebody records the call: its sound, on their own device. The server
+/// keeps who agreed; a voice that isn't in `yes` (or `by`) is never recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallRecording {
+    pub id: Uuid,
+    pub by: String,
+    /// The client of theirs that records.
+    pub client: String,
+    pub state: RecordingState,
+    pub yes: Vec<String>,
+    pub no: Vec<String>,
+    /// Seconds recorded before `since`; the clock runs on from there.
+    #[serde(default)]
+    pub secs: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Call {
     pub id: Uuid,
+    /// Goes up with every change, so a client can tell an answer that was
+    /// overtaken by an event from news.
+    #[serde(default)]
+    pub rev: u32,
     pub conversation_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<Uuid>,
@@ -79,6 +112,8 @@ pub struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<DateTime<Utc>>,
     pub people: Vec<CallPerson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<CallRecording>,
 }
 
 /// What one client needs to send and receive sound and picture. Handed only

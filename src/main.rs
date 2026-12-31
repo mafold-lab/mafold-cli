@@ -301,6 +301,11 @@ enum Cmd {
         /// sent.
         #[arg(long, value_name = "PATH")]
         attach: Vec<String>,
+        /// Also upload each picture's untouched original, as `mafold attach
+        /// --original` does: readers see the view fitted into 2560 and can
+        /// open or download the original.
+        #[arg(long, requires = "attach")]
+        original: bool,
         /// Your own id for this send, passed on as its `client_msg_id`: the
         /// same id again in the same chat gets back the message the first send
         /// made instead of posting a second — so with it, a send whose answer
@@ -1229,6 +1234,7 @@ async fn main() -> Result<()> {
             anyway,
             file,
             attach,
+            original,
             client_id,
             text,
         } => {
@@ -1238,7 +1244,7 @@ async fn main() -> Result<()> {
                 &chat,
                 Target::of(channel.as_deref(), main, thread.as_deref(), up),
                 reply.as_deref(),
-                Outgoing { text: &text, files: &attach, client_id: client_id.as_deref() },
+                Outgoing { text: &text, files: &attach, original, client_id: client_id.as_deref() },
                 anyway,
             )
             .await?
@@ -1963,6 +1969,8 @@ struct Outgoing<'a> {
     /// `--attach`: files on this machine or public URLs, every one uploaded
     /// before anything is sent.
     files: &'a [String],
+    /// `--original`: each picture's untouched original goes up beside its view.
+    original: bool,
     /// `--client-id`: the send's idempotency key (`client_msg_id`).
     client_id: Option<&'a str>,
 }
@@ -1989,14 +1997,14 @@ fn check_files(files: &[String]) -> Result<()> {
 /// (kind from the bytes, a photo's view and strip) or, for a URL,
 /// `Client::ingest_attachment` — only nothing is hung anywhere yet. The first
 /// failure ends it: the text is not sent without the picture it was about.
-async fn upload_files(client: &Client, files: &[String]) -> Result<Vec<serde_json::Value>> {
+async fn upload_files(client: &Client, files: &[String], original: bool) -> Result<Vec<serde_json::Value>> {
     let mut out = Vec::with_capacity(files.len());
     for f in files {
         let att = if is_url(f) {
             client.ingest_attachment(f).await
         } else {
             client
-                .upload_attachment(std::path::Path::new(f), client::AttachAs::Detected { original: false })
+                .upload_attachment(std::path::Path::new(f), client::AttachAs::Detected { original })
                 .await
         };
         out.push(att.with_context(|| format!("uploading {f} failed — nothing was sent"))?);
@@ -2041,7 +2049,7 @@ async fn send(
         // A one-shot process holds no flags yet (a photo's view and strip are
         // behind thumbSend) — the same refresh `mafold attach` makes.
         flags::refresh(client).await;
-        upload_files(client, out.files).await?
+        upload_files(client, out.files, out.original).await?
     };
     // The receipt says where it landed, every time — a `#all` that went
     // unremarked is how the wrong timeline went unnoticed.
@@ -2607,7 +2615,7 @@ mod send_attach_tests {
         let (base, seen) = fake_api(healthy).await;
         let (dir, shot, paper) = two_files();
         let files = [shot, paper];
-        run_send(base, Outgoing { text: "看这两个", files: &files, client_id: Some("desk-1") }).await.unwrap();
+        run_send(base, Outgoing { text: "看这两个", files: &files, original: false, client_id: Some("desk-1") }).await.unwrap();
 
         assert_eq!(
             paths(&seen),
@@ -2628,13 +2636,27 @@ mod send_attach_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--original` sends the untouched picture beside the smaller view, as
+    /// `mafold attach --original` does; it means nothing without a file.
+    #[test]
+    fn original_goes_with_an_attached_file() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["mafold", "send", CHAT].iter().chain(args));
+        for (args, want) in [(&["--attach", "a.png", "--original", "hi"][..], true), (&["--attach", "a.png", "hi"], false)] {
+            match parse(args).unwrap().cmd {
+                Cmd::Send { original, .. } => assert_eq!(original, want, "{args:?}"),
+                _ => unreachable!(),
+            }
+        }
+        assert!(parse(&["--original", "hi"]).is_err());
+    }
+
     /// Files and no words: a message all the same, its text empty.
     #[tokio::test]
     async fn files_alone_are_a_message() {
         let (base, seen) = fake_api(healthy).await;
         let (dir, shot, _) = two_files();
         let files = [shot];
-        run_send(base, Outgoing { text: "", files: &files, client_id: None }).await.unwrap();
+        run_send(base, Outgoing { text: "", files: &files, original: false, client_id: None }).await.unwrap();
         let sent = sent_bodies(&seen);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["text"], "");
@@ -2655,7 +2677,7 @@ mod send_attach_tests {
         let (base, seen) = fake_api(second_upload_fails).await;
         let (dir, shot, paper) = two_files();
         let files = [shot, paper.clone()];
-        let err = run_send(base, Outgoing { text: "看这两个", files: &files, client_id: Some("desk-1") })
+        let err = run_send(base, Outgoing { text: "看这两个", files: &files, original: false, client_id: Some("desk-1") })
             .await
             .unwrap_err();
         let err = format!("{err:#}");
@@ -2672,7 +2694,7 @@ mod send_attach_tests {
         let (dir, shot, _) = two_files();
         let missing = dir.join("not-here.png").to_string_lossy().into_owned();
         let files = [shot, missing.clone()];
-        let err = run_send(base, Outgoing { text: "hi", files: &files, client_id: None }).await.unwrap_err();
+        let err = run_send(base, Outgoing { text: "hi", files: &files, original: false, client_id: None }).await.unwrap_err();
         assert!(format!("{err:#}").contains(&missing), "{err:#}");
         assert!(paths(&seen).is_empty(), "nothing may reach the api: {:?}", paths(&seen));
         let _ = std::fs::remove_dir_all(&dir);

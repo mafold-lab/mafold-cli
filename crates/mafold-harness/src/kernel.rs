@@ -22,6 +22,7 @@ use mafold_transcript::{Advance, AgentEvent, RunStats, Tap, Transcript};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::compact::Compact;
 use crate::plugin::{HarnessPlugin, Prepared, ToolSpec, TurnCtx};
 use crate::runtime::{
     silence_is_askable, unrunnable_call, ChatEvent, ModelRuntime, TurnMsg, NO_VISIBLE_OUTPUT,
@@ -114,6 +115,14 @@ impl TokenUsage {
         self.output_tokens += m.tokens;
         self.cache_read_tokens += m.stats.cache_read_tokens.unwrap_or(0);
         self.cache_write_tokens += m.stats.cache_write_tokens.unwrap_or(0);
+    }
+
+    /// Add what a plugin's tools used ([`HarnessPlugin::spent`]).
+    pub fn plus(&mut self, more: &TokenUsage) {
+        self.input_tokens += more.input_tokens;
+        self.output_tokens += more.output_tokens;
+        self.cache_read_tokens += more.cache_read_tokens;
+        self.cache_write_tokens += more.cache_write_tokens;
     }
 }
 
@@ -307,6 +316,11 @@ pub struct Turn {
     /// the steps and tool results that followed, and the answer. `None` = the
     /// host rebuilds history from the chat every turn (mafold-api).
     pub keep: Option<Keep>,
+    /// A host that keeps the conversation itself and runs long turns
+    /// (mafold-cli) lets the loop summarize its older part when it grows too
+    /// long ([`crate::compact`]). `None` = never (mafold-api rebuilds history
+    /// from the chat every turn).
+    pub compact: Option<Compact>,
 }
 
 /// See [`Turn::keep`].
@@ -642,7 +656,7 @@ fn plain(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
 /// The tool loop: the model's step, the tools it called, again — until it
 /// answers without calling one, or someone presses Stop.
 fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
-    let Turn { ctx, runtime, plugins, tools, messages, model: model_override, fallback, live, stopped_line, brain, bill, tap, keep } = turn;
+    let Turn { ctx, runtime, plugins, tools, messages, model: model_override, fallback, live, stopped_line, brain, bill, tap, keep, compact } = turn;
     let quiet = plugins.iter().any(|p| p.quiet(&ctx));
     let mut messages = messages;
     let mut keep = keep;
@@ -697,6 +711,16 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         // A silent stop was asked about since the last tool round (once per
         // stretch, like Claude Code).
         let mut asked = false;
+        // Where the turn's own words are, while they are a message of their
+        // own (a compaction may fold them into its summary): the last
+        // message the turn was handed.
+        let mut words = messages.len().checked_sub(1);
+        // Those words once a compaction folded them away: every later
+        // compaction puts them beside its summary again, word for word.
+        let mut carried: Option<Value> = None;
+        // A step refused as too long was compacted for once already, with
+        // no step since: refused again, the turn fails.
+        let mut squeezed = false;
 
         // No step limit, like Claude Code: the turn ends when the model
         // stops calling tools, or when someone presses Stop. There used to
@@ -744,6 +768,7 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
             // round then starts on the stand-in (`step_model`): asking the
             // refused model again each round would stamp a notice per round
             // and pay for a refused request every time.
+            let mut too_long: Option<String> = None;
             let turn = loop {
                 let mut chat = runtime.step(messages.clone(), Some(tools_wire.clone()), true, step_model.clone());
                 let mut turn: Option<TurnMsg> = None;
@@ -803,6 +828,12 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                                 yield Ok(Frame { immediate: true, ..d });
                             }
                         }
+                        // Refused as too long for the model's window: compacted
+                        // below and asked again, once.
+                        ChatEvent::Failed(e) if compact.is_some() && !squeezed && crate::compact::overflowed(&e) => {
+                            too_long = Some(e);
+                            break;
+                        }
                         ChatEvent::Failed(e) => {
                             failed = Some(e);
                             break 'rounds;
@@ -821,6 +852,9 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                             turn = Some(m);
                         }
                     }
+                }
+                if too_long.is_some() {
+                    break None;
                 }
                 let Some((kind, resets_at, detail)) = refused else { break turn };
                 let stand_in = if switched { None } else { fallback.clone() };
@@ -846,10 +880,35 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                     }
                 }
             };
+            if let (Some(e), Some(c)) = (too_long.take(), compact.as_ref()) {
+                tracing::info!("harness({}): step refused as too long — compacting ({e})", ctx.bot);
+                let squeeze = squeeze(runtime.as_ref(), &mut messages, c, &mut words, &mut carried, step_model.clone());
+                let done = tokio::select! {
+                    biased;
+                    _ = live.cancelled() => { stopped = true; break 'rounds; }
+                    done = squeeze => done,
+                };
+                match done {
+                    Ok(summary) => {
+                        tx.push(&AgentEvent::Compacted { pre_tokens: None, post_tokens: None, summary: Some(summary), flagged: Vec::new() });
+                        if let Some(d) = catch_up(&mut sent, tx.snapshot()) { yield Ok(Frame { immediate: true, ..d }); }
+                        squeezed = true;
+                        continue 'rounds;
+                    }
+                    Err(why) => {
+                        failed = Some(format!("{e} — and compacting the conversation to fit didn't work: {why}"));
+                        break 'rounds;
+                    }
+                }
+            }
             let Some(turn) = turn else {
                 failed = Some(format!("{label}: stream ended with no message"));
                 break;
             };
+            squeezed = false;
+            // What this step's request read: past the host's mark, the
+            // conversation is compacted before the next step.
+            let read = turn.stats.context_used_tokens.or(turn.stats.input_tokens).unwrap_or(turn.input_tokens);
             stats.add_request(&turn.stats);
             usage.add(&turn);
             if !turn.content.trim().is_empty() {
@@ -914,9 +973,18 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
             }
             messages.push(assistant_value(&turn));
 
-            for call in &turn.calls {
+            let mut at = 0;
+            while let Some(call) = turn.calls.get(at) {
                 if live.is_cancelled() { stopped = true; break 'rounds; }
-                executed_calls += 1;
+                // Usually one call; a run of them when their plugin takes
+                // them at the same time (`side_by_side`).
+                let together = |c: &crate::runtime::ToolCall| {
+                    unrunnable_call(c, turn.truncated).is_none()
+                        && route.get(&c.name).is_some_and(|&i| Some(&i) == route.get(&call.name) && plugins[i].side_by_side(&c.name))
+                };
+                let batch = &turn.calls[at..][..turn.calls[at..].iter().take_while(|c| together(c)).count().max(1)];
+                at += batch.len();
+                executed_calls += batch.len() as u64;
                 let refusal = unrunnable_call(call, turn.truncated);
                 if let Some(why) = &refusal {
                     // On the card too: the user sees the call that did not
@@ -932,8 +1000,8 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                 // The tool sent the room a message of the agent's own: the
                 // reply moves below it.
                 let mut went_out = false;
-                let reply = match (refusal, route.get(&call.name)) {
-                    (Some(why), _) => why,
+                let replies = match (refusal, route.get(&call.name)) {
+                    (Some(why), _) => vec![why],
                     (None, Some(&idx)) => {
                         // Painted as the tool writes it — the call card the
                         // moment it opens, not when the tool returns — the
@@ -942,15 +1010,15 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         // order, so it reads exactly as `tx` will.
                         let mut following = tx.untapped();
                         listening.store(true, Ordering::Relaxed);
-                        let execution = plugins[idx].execute(&ctx, states[idx].as_mut(), &mut tx, call);
+                        let execution = plugins[idx].execute_all(&ctx, states[idx].as_mut(), &mut tx, batch);
                         tokio::pin!(execution);
                         let mut pulse = tokio::time::interval(PULSE_EVERY);
                         pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let reply = loop {
+                        let replies = loop {
                             tokio::select! {
                                 biased;
                                 _ = live.cancelled() => { stopped = true; break 'rounds; }
-                                reply = &mut execution => break reply,
+                                replies = &mut execution => break replies,
                                 Some(ev) = hearing.recv() => {
                                     // At once when the transcript says so (a
                                     // call or its result), like the daemon's
@@ -973,9 +1041,9 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                         while let Ok(ev) = hearing.try_recv() {
                             went_out |= matches!(&ev, AgentEvent::Sent(t) if !t.trim().is_empty());
                         }
-                        reply
+                        replies
                     }
-                    (None, None) => format!("unknown tool: {}", call.name),
+                    (None, None) => vec![format!("unknown tool: {}", call.name)],
                 };
                 // A tool result is text — except when it isn't. A plugin
                 // that has to hand back something a model SEES (a picture)
@@ -986,16 +1054,18 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
                 // (native-harness-v1 ruling 3). Anything else — including
                 // a plugin that legitimately returns a JSON array, as the
                 // memory search does — stays the string it already was.
-                let content = serde_json::from_str::<Value>(&reply)
-                    .ok()
-                    .and_then(|v| v.get("mafold_content").cloned())
-                    .filter(Value::is_array)
-                    .unwrap_or(Value::String(reply));
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": content,
-                }));
+                for (call, reply) in batch.iter().zip(replies) {
+                    let content = serde_json::from_str::<Value>(&reply)
+                        .ok()
+                        .and_then(|v| v.get("mafold_content").cloned())
+                        .filter(Value::is_array)
+                        .unwrap_or(Value::String(reply));
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": content,
+                    }));
+                }
                 // The step reaches the person as soon as it is done — into
                 // the group still open on screen, which stays open across
                 // rounds until the model says something. Sealing it here,
@@ -1010,6 +1080,24 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
             // New tool results are new ground: a silence after them may be
             // asked about again.
             asked = false;
+
+            if let Some(c) = compact.as_ref().filter(|c| read >= c.at_tokens) {
+                let squeeze = squeeze(runtime.as_ref(), &mut messages, c, &mut words, &mut carried, step_model.clone());
+                let done = tokio::select! {
+                    biased;
+                    _ = live.cancelled() => { stopped = true; break 'rounds; }
+                    done = squeeze => done,
+                };
+                match done {
+                    Ok(summary) => {
+                        tx.push(&AgentEvent::Compacted { pre_tokens: Some(read), post_tokens: None, summary: Some(summary), flagged: Vec::new() });
+                        if let Some(d) = catch_up(&mut sent, tx.snapshot()) { yield Ok(Frame { immediate: true, ..d }); }
+                    }
+                    // Not fatal here: the next step may still fit, and if
+                    // it doesn't, the provider's refusal compacts again.
+                    Err(why) => tracing::warn!("harness({}): compacting at {read} tokens failed: {why}", ctx.bot),
+                }
+            }
         }
         // A Stop can leave a tool mid-run; the closing acts below are not
         // the tool's to report.
@@ -1033,6 +1121,14 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
             if let Some(d) = catch_up(&mut sent, tx.finish_folded()) { yield Ok(d); }
             yield Err(e);
             return;
+        }
+
+        // What the tools used of the turn's own fuel is the turn's.
+        for (p, state) in plugins.iter().zip(states.iter_mut()) {
+            if let Some((used, ran)) = p.spent(state.as_mut()) {
+                usage.plus(&used);
+                stats.absorb(&ran);
+            }
         }
 
         // Plugin closing acts (auto-deploy nets, platform-authored
@@ -1093,6 +1189,31 @@ fn tool_loop(turn: Turn) -> BoxStream<'static, Result<Frame, String>> {
         }
     };
     Box::pin(s)
+}
+
+/// The older part of `messages` summarized away ([`crate::compact`]):
+/// the summary, or why it couldn't be. `words` follows the turn's words;
+/// `carried` holds them once a compaction folded them away, so a second one
+/// keeps them word for word too instead of leaving them to its notes.
+async fn squeeze(
+    runtime: &dyn ModelRuntime,
+    messages: &mut Vec<Value>,
+    c: &Compact,
+    words: &mut Option<usize>,
+    carried: &mut Option<Value>,
+    model: Option<String>,
+) -> Result<String, String> {
+    let at = crate::compact::cut(messages, c.from).ok_or("nothing older to summarize")?;
+    let summary = crate::compact::summarize(runtime, &messages[c.from..at], model).await?;
+    if let Some(w) = words.filter(|w| (c.from..at).contains(w)) {
+        *carried = Some(messages[w].clone());
+    }
+    *messages = crate::compact::rebuilt(std::mem::take(messages), c.from, at, &summary, carried.as_ref());
+    *words = match *words {
+        Some(w) if w >= at => Some(w + 1 + c.from - at),
+        _ => None,
+    };
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -1207,6 +1328,7 @@ mod tap_tests {
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: Some(Box::new(move |m: Vec<Value>| *kept_into.lock().unwrap() = Some(m))),
+            compact: None,
         };
         let frames: Vec<_> = run(turn).collect().await;
         assert!(frames.iter().all(Result::is_ok), "the turn failed: {frames:?}");
@@ -1278,6 +1400,7 @@ mod tap_tests {
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: Some(Box::new(move |m: Vec<Value>| *kept_into.lock().unwrap() = Some(m))),
+            compact: None,
         };
         let frames: Vec<_> = run(turn).collect().await;
         assert!(frames.iter().all(Result::is_ok), "the turn failed: {frames:?}");
@@ -1502,6 +1625,7 @@ mod tap_tests {
             bill: None,
             tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
             keep: None,
+            compact: None,
         };
         let apply = |reply: &mut String, f: &Frame| {
             if f.rewrite { *reply = f.text.clone() } else { reply.push_str(&f.text) }
@@ -1595,6 +1719,7 @@ mod tap_tests {
                 bill: None,
                 tap: None,
                 keep: None,
+                compact: None,
             };
             let mut reply = String::new();
             let mut moves = Vec::new();
@@ -1647,6 +1772,7 @@ mod tap_tests {
             bill: Some(Bill { currency: "claude-opus-5-5".into(), settle: Arc::new(Kept(got.clone())), prompt_chars: 4_000 }),
             tap: None,
             keep: None,
+            compact: None,
         };
         let frames: Vec<_> = run(turn).collect().await;
         assert!(frames.iter().all(Result::is_ok), "the turn failed: {frames:?}");
@@ -1677,5 +1803,155 @@ mod tap_tests {
         assert_eq!(silent, TokenUsage { input_tokens: 1_000, output_tokens: 1, ..Default::default() });
         let cache_only = settled(said(RunStats { cache_read_tokens: Some(900), ..Default::default() }), vec![]).await;
         assert_eq!(cache_only, TokenUsage { cache_read_tokens: 900, ..Default::default() });
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    //! The loop compacts its own conversation: past the host's mark, and
+    //! when a provider refuses a step as too long — and goes on.
+
+    use super::*;
+    use crate::runtime::ToolCall;
+    use std::sync::Mutex;
+
+    /// Each step answers with the next script, and every request is kept.
+    struct Recorded {
+        script: Mutex<Vec<Vec<ChatEvent>>>,
+        asked: Arc<Mutex<Vec<Vec<Value>>>>,
+    }
+
+    #[async_trait]
+    impl ModelRuntime for Recorded {
+        fn label(&self) -> &'static str {
+            "recorded"
+        }
+        fn step(&self, messages: Vec<Value>, _: Option<Value>, _: bool, _: Option<String>) -> BoxStream<'static, ChatEvent> {
+            self.asked.lock().unwrap().push(messages);
+            Box::pin(futures::stream::iter(self.script.lock().unwrap().remove(0)))
+        }
+    }
+
+    struct Echo;
+
+    #[async_trait]
+    impl HarnessPlugin for Echo {
+        fn id(&self) -> &'static str {
+            "echo"
+        }
+        async fn tools(&self, _: &TurnCtx) -> Vec<ToolSpec> {
+            vec![ToolSpec { name: "echo".into(), description: "Echo.".into(), parameters: json!({ "type": "object" }), read_only: true }]
+        }
+        async fn execute(&self, _: &TurnCtx, _: &mut (dyn std::any::Any + Send), _: &mut Transcript, _: &ToolCall) -> String {
+            "echoed".into()
+        }
+    }
+
+    fn calls(i: usize, read: u64) -> Vec<ChatEvent> {
+        let call = ToolCall { id: format!("c{i}"), name: "echo".into(), arguments: "{}".into(), ..Default::default() };
+        vec![ChatEvent::Done(TurnMsg { calls: vec![call], input_tokens: read, tokens: 1, ..Default::default() })]
+    }
+
+    fn says(t: &str) -> Vec<ChatEvent> {
+        vec![ChatEvent::Done(TurnMsg { content: t.into(), tokens: 1, ..Default::default() })]
+    }
+
+    /// Runs the turn: the requests the model got, what the tap heard, and
+    /// whether the turn failed.
+    async fn run_with(script: Vec<Vec<ChatEvent>>, at_tokens: u64) -> (Vec<Vec<Value>>, Vec<AgentEvent>, bool) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let plugins: Vec<Arc<dyn HarnessPlugin>> = vec![Arc::new(Echo)];
+        let ctx = TurnCtx { bot: "probe".into(), ..Default::default() };
+        let tools = Tools::of(&plugins, &ctx, "probe").await;
+        let turn = Turn {
+            ctx,
+            runtime: Arc::new(Recorded { script: Mutex::new(script), asked: asked.clone() }),
+            plugins,
+            tools,
+            messages: vec![json!({ "role": "system", "content": "sys" }), json!({ "role": "user", "content": "build it" })],
+            model: None,
+            fallback: None,
+            live: Arc::new(Unattended),
+            stopped_line: String::new(),
+            brain: false,
+            bill: None,
+            tap: Some(Arc::new(move |ev: &AgentEvent| sink.lock().unwrap().push(ev.clone()))),
+            keep: None,
+            compact: Some(Compact { from: 1, at_tokens }),
+        };
+        let frames: Vec<_> = run(turn).collect().await;
+        let failed = frames.iter().any(Result::is_err);
+        let asked = asked.lock().unwrap().clone();
+        let heard = events.lock().unwrap().clone();
+        (asked, heard, failed)
+    }
+
+    fn summary_in(request: &[Value]) -> bool {
+        request.iter().any(|m| m["content"].as_str().is_some_and(|c| c.starts_with(crate::compact::SUMMARY_HEAD)))
+    }
+
+    #[tokio::test]
+    async fn past_the_mark_the_older_rounds_become_a_summary() {
+        let mut script: Vec<Vec<ChatEvent>> = (0..4).map(|i| calls(i, 10)).collect();
+        script.push(calls(4, 500)); // this step read past the mark…
+        script.push(says("notes: echoed four times")); // …so the summary is asked for
+        script.push(says("Done."));
+        let (asked, heard, failed) = run_with(script, 400).await;
+        assert!(!failed);
+        let summary_request = &asked[5];
+        assert!(summary_request[1]["content"].as_str().unwrap().contains("<conversation>"), "the summarizer reads the old part");
+        let next = &asked[6];
+        assert!(summary_in(next), "the step after reads the summary: {next:?}");
+        let note = next[1]["content"].as_str().unwrap();
+        assert!(note.contains("notes: echoed four times") && note.ends_with("build it"), "the turn's words survive: {note}");
+        assert!(next.len() < asked[4].len(), "shorter than before");
+        assert!(heard.iter().any(|e| matches!(e, AgentEvent::Compacted { pre_tokens: Some(500), .. })));
+    }
+
+    /// devapi 12-19: the second compaction of one turn summarized the first
+    /// summary — clipped, with the turn's words at its end — and the agent
+    /// went looking for what it had been asked.
+    #[tokio::test]
+    async fn a_second_compaction_keeps_the_words_and_reads_the_first_notes_whole() {
+        let mut script: Vec<Vec<ChatEvent>> = (0..4).map(|i| calls(i, 10)).collect();
+        script.push(calls(4, 500));
+        script.push(says(&format!("notes one {}", "x".repeat(3_000))));
+        script.extend((5..8).map(|i| calls(i, 10)));
+        script.push(calls(8, 500));
+        script.push(says("notes two"));
+        script.push(says("Done."));
+        let (asked, heard, failed) = run_with(script, 400).await;
+        assert!(!failed);
+        let second_summary = asked[10][1]["content"].as_str().unwrap();
+        assert!(second_summary.contains(&"x".repeat(3_000)) && second_summary.contains("build it"), "the first notes, whole");
+        let note = asked[11][1]["content"].as_str().unwrap();
+        assert!(note.contains("notes two") && !note.contains("notes one"), "{note}");
+        assert!(note.ends_with("build it"), "the turn's words survive a second compaction: {note}");
+        assert_eq!(heard.iter().filter(|e| matches!(e, AgentEvent::Compacted { .. })).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_step_refused_as_too_long_is_compacted_and_asked_again() {
+        let mut script: Vec<Vec<ChatEvent>> = (0..4).map(|i| calls(i, 10)).collect();
+        script.push(vec![ChatEvent::Failed("400: prompt is too long: 210000 tokens > 200000 maximum".into())]);
+        script.push(says("notes"));
+        script.push(says("Done."));
+        let (asked, _, failed) = run_with(script, u64::MAX).await;
+        assert!(!failed, "the turn went on");
+        assert_eq!(asked.len(), 7);
+        assert!(summary_in(&asked[6]));
+    }
+
+    #[tokio::test]
+    async fn refused_again_after_compacting_the_turn_fails() {
+        let mut script: Vec<Vec<ChatEvent>> = (0..4).map(|i| calls(i, 10)).collect();
+        script.push(vec![ChatEvent::Failed("context_length_exceeded".into())]);
+        script.push(says("notes"));
+        script.push(vec![ChatEvent::Failed("context_length_exceeded".into())]);
+        let (asked, _, failed) = run_with(script, u64::MAX).await;
+        assert!(failed);
+        assert_eq!(asked.len(), 7, "asked once again, not forever");
     }
 }

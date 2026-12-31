@@ -22,6 +22,7 @@ mod codex_stats;
 #[allow(dead_code)]
 pub mod codex_app_server;
 pub mod computer;
+pub mod instructions;
 pub mod kimi_code;
 mod local_mcp;
 pub mod mafold_harness;

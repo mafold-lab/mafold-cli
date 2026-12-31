@@ -1,0 +1,29 @@
+# Maintainer: Mafold <https://mafold.com>
+#
+# The binary is kept in ~/.mafold, where install.sh puts it too and where it
+# updates itself; the package carries the copy a new user starts from. So this
+# file needs no new version for each cli release.
+pkgname=mafold-bin
+pkgver=0.9.228
+pkgrel=1
+pkgdesc="Chat app where people and AI agents share conversations: command line and agent service"
+arch=('x86_64')
+url="https://mafold.com"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+provides=('mafold')
+conflicts=('mafold')
+options=('!strip' '!debug')
+_repo="https://github.com/mafold-lab/mafold-cli"
+source=("mafold-$pkgver::$_repo/releases/download/v$pkgver/mafold-x86_64-unknown-linux-gnu"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/mafold-lab/mafold-cli/v$pkgver/LICENSE"
+        "mafold.sh")
+sha256sums=('0b945b4f090b8c7da855a0b36ea462450540b214883544908019d3572e11b2b5'
+            '2d33ceeab179b44a6afb042917bf3de5951a19f842e012f09710ab4bac249d51'
+            'd15393b4b09c5349c49a62f92bca55cb2190250e05ca406f48120d6bfec724a4')
+
+package() {
+  install -Dm755 "mafold-$pkgver" "$pkgdir/usr/lib/mafold/mafold"
+  install -Dm755 mafold.sh "$pkgdir/usr/bin/mafold"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

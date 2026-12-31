@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::client::Client;
+use crate::conceal::Concealer;
 
 /// What the app lends an agent's program, each by a door of its own (its key in
 /// the mafold home: mafold-desktop browserRuns/plan.ts `DOOR_FILES`) that
@@ -112,8 +113,8 @@ pub enum BrowserCmd {
     ///                            a new tab, in the background, once its page has loaded; `stack` puts it in
     ///                            the tab stack of that name in your owner's tab list, made for you if there
     ///                            is none (it shows from its second tab)
-    ///   browser.resume(id)       a tab an earlier run of yours left open (or one this run has), as it is: its id from browser.row(),
-    ///                            or from the line a run that leaves tabs ends its log with
+    ///   browser.resume(id)       a tab that is open, as it is: one an earlier run left, or your owner's own. Its id
+    ///                            is from browser.row(), or the line a run that leaves tabs ends its log with
     ///   browser.tabs()           the tabs this run has, and those its tabs opened (a link to a new
     ///                            tab, window.open) — these come in the background a moment after
     ///   browser.row()            every tab open in the app, your owner's too: [{id, kind, url, title, by, stack,
@@ -135,6 +136,11 @@ pub enum BrowserCmd {
     ///                            {value, label}. A click doesn't open one, nor a date's calendar
     ///   tab.upload(target, file) press the thing that asks for a file (the site's button, or the field) and
     ///                            answer with `file`, the name of one given with --file, or a list of them
+    ///   tab.download(target)     press the thing that downloads a file and wait for it → {name, path, size};
+    ///                            {timeout: ms} for a big one (120000). Any other download is in the log
+    ///   tab.login(user?)         put the login your owner's browser keeps for this site in its form →
+    ///                            {site, user, filled}: you never see the password. Then press Sign in
+    ///   tab.evaluate(fn, arg)    run a function in the page and get what it returns, as JSON
     ///   tab.type(text)           type where the keyboard is
     ///   tab.key(name)            Enter Tab Escape Backspace Delete ArrowUp ArrowDown ArrowLeft ArrowRight
     ///                            PageUp PageDown Home End Space
@@ -158,8 +164,18 @@ pub enum BrowserCmd {
     /// wallet or writes in a chat as them. A PDF is drawn as pictures: use
     /// `shot`, or read the file itself.
     ///
-    /// Never a password field: typing there, or filling one, throws. A call
-    /// the app refused throws an Error with a `code`: password, mafold (a
+    /// Passwords are yours to fill, like any field:
+    ///
+    ///   a saved one              tab.login()
+    ///   one in a connection      start the run with `--secret <connection>`; the program has it as
+    ///                            secrets["<connection>"], and it is masked in all the run prints
+    ///   a new account's          make it up in the program with crypto.getRandomValues, and never log or
+    ///                            return it: once the site takes it the browser keeps it, and the log says
+    ///                            so. No such line (a Windows app keeps none): set it from a connection
+    ///
+    /// Never write a password in the program itself: it is shown in the chat.
+    ///
+    /// A call the app refused throws an Error with a `code`: mafold (a
     /// mafold.com page signed in as the person), refused (an address or
     /// command not allowed), missing (nothing called that, no
     /// such file given, or a mafold:// address with nothing there), closed (the tab went), tabs (8 at most), ended. The program itself has no network, no
@@ -209,6 +225,10 @@ pub enum BrowserCmd {
         /// by its file name. Repeat for more, 20 at most.
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<String>,
+        /// A connection whose secret the program gets, as `secrets["<name>"]`:
+        /// a password to fill. Masked in all the run prints. Repeat for more.
+        #[arg(long = "secret", value_name = "CONNECTION")]
+        secrets: Vec<String>,
         /// Seconds the program may take: 1–3600. Default 600.
         #[arg(long)]
         timeout: Option<u64>,
@@ -266,7 +286,7 @@ pub fn read_key(lent: Lent, path: &Path) -> Result<DoorKey> {
 
 pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
     match cmd {
-        BrowserCmd::Run { script, code, profile, files, timeout, out, json } => {
+        BrowserCmd::Run { script, code, profile, files, secrets, timeout, out, json } => {
             let program = read_program(code, script.as_deref())?;
             if !profile_ok(&profile) {
                 bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
@@ -277,7 +297,8 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
             if crate::turnenv::skill_plugins().is_some() {
                 bail!("this turn is a guest's: the browser here is your owner's, signed in as them, so only their turns use it");
             }
-            run_here(client, Lent::Browser, program, profile, files, timeout, out, json).await
+            let secrets = crate::connection::secrets_of(&client.base, &secrets).await?;
+            run_here(client, Lent::Browser, program, profile, files, secrets, timeout, out, json).await
         }
         BrowserCmd::Status => {
             match knock(client, Lent::Browser).await? {
@@ -319,11 +340,11 @@ pub(crate) async fn knock(client: &Client, lent: Lent) -> Result<Result<String>>
 /// One run for whoever typed the command: printed as it comes, or as one JSON
 /// object at its end.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, timeout: Option<u64>, out: Option<PathBuf>, json: bool) -> Result<()> {
+pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, secrets: Vec<(String, String)>, timeout: Option<u64>, out: Option<PathBuf>, json: bool) -> Result<()> {
     // Said before the network is asked who this is.
     read_key(lent, &lent.key_path())?;
     let agent = whoami(client).await?;
-    let ask = Ask { lent, agent, program, profile, files, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
+    let ask = Ask { lent, agent, program, profile, files, secrets, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
     if json {
         let mut said = Collected::default();
         let ended = run_to_end(&ask, &mut said).await;
@@ -354,7 +375,54 @@ pub(crate) async fn run_collected(ask: Ask) -> Value {
 }
 
 async fn run_to_end(ask: &Ask, hear: &mut dyn Hear) -> Result<Ended> {
-    run_through(&ask.lent.key_path(), BACK, ask, hear).await
+    if ask.secrets.is_empty() {
+        return run_through(&ask.lent.key_path(), BACK, ask, hear).await;
+    }
+    let hide: Vec<String> = ask.secrets.iter().map(|(_, v)| v.clone()).collect();
+    let ended = run_through(&ask.lent.key_path(), BACK, ask, &mut Masked { hear, hide: &hide }).await?;
+    Ok(match ended {
+        Ended::Done(mut v) => {
+            crate::conceal::scrub_with(&mut v, &hide);
+            Ended::Done(v)
+        }
+        Ended::Failed { error, message } => Ended::Failed { error, message: message.map(|m| Concealer::mask_text(&m, &hide)) },
+        Ended::Restarts => Ended::Restarts,
+    })
+}
+
+/// A run that was given secrets, heard with every one of them masked: what it
+/// logs is posted to the chat.
+struct Masked<'a> {
+    hear: &'a mut dyn Hear,
+    hide: &'a [String],
+}
+
+impl Hear for Masked<'_> {
+    fn run(&mut self, run: &str) {
+        self.hear.run(run);
+    }
+    fn log(&mut self, text: &str) {
+        self.hear.log(&Concealer::mask_text(text, self.hide));
+    }
+    fn state(&mut self, state: &str, why: Option<&str>) {
+        self.hear.state(state, why.map(|w| Concealer::mask_text(w, self.hide)).as_deref());
+    }
+    fn shot(&mut self, name: &str, path: &Path) {
+        self.hear.shot(name, path);
+    }
+    fn again(&mut self) {
+        self.hear.again();
+    }
+}
+
+/// The program with its `secrets`, on its first line so that an error's line
+/// numbers stay its own. Without any it is as it was written.
+fn with_secrets(program: &str, secrets: &[(String, String)]) -> String {
+    if secrets.is_empty() {
+        return program.to_string();
+    }
+    let map: serde_json::Map<String, Value> = secrets.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    format!("const secrets = Object.freeze({}); {program}", Value::Object(map))
 }
 
 /// One run, through the restart macOS asks of the app when its person turns
@@ -424,6 +492,9 @@ pub struct Ask {
     pub profile: String,
     /// Whole paths (`whole_paths`).
     pub files: Vec<String>,
+    /// Connections' secrets by name, for the program (`with_secrets`), masked
+    /// in what it says (`Masked`).
+    pub secrets: Vec<(String, String)>,
     pub timeout_ms: u64,
     pub out: Option<PathBuf>,
 }
@@ -622,7 +693,7 @@ where
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = BufReader::new(r).lines();
     say_hello(&mut lines, &mut w, key, &ask.agent).await?;
-    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": ask.program, "profile": ask.profile, "files": ask.files, "timeout_ms": ask.timeout_ms })).await?;
+    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": with_secrets(&ask.program, &ask.secrets), "profile": ask.profile, "files": ask.files, "timeout_ms": ask.timeout_ms })).await?;
     let mut run = String::new();
     let mut out: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
@@ -830,7 +901,7 @@ mod tests {
             }
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token, app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], timeout_ms: 5000, out: Some(dir.join("out")) };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], secrets: vec![], timeout_ms: 5000, out: Some(dir.join("out")) };
         let mut said = Collected::default();
         let ended = talk_to(&key, &ask, &mut said).await.unwrap();
         app.await.unwrap();
@@ -862,11 +933,32 @@ mod tests {
             w.write_all(b"{\"ev\":\"error\",\"error\":\"busy\",\"id\":\"cli\"}\n").await.unwrap();
         });
         let key = DoorKey { v: 1, socket: sock.display().to_string(), token: "b".repeat(64), app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
         let err = talk_to(&key, &ask, &mut Collected::default()).await.unwrap_err();
         app.await.unwrap();
         assert!(format!("{err:#}").contains("try again when one ends"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection's secret goes into the program on its first line, and no
+    /// spelling of it comes back out in what the run says.
+    #[tokio::test]
+    async fn a_secret_reaches_the_program_and_never_the_chat() {
+        assert_eq!(with_secrets("return 1", &[]), "return 1");
+        let given = vec![("db-password".to_string(), "p\"w\n-1234".to_string())];
+        let program = with_secrets("one\ntwo", &given);
+        assert_eq!(program, "const secrets = Object.freeze({\"db-password\":\"p\\\"w\\n-1234\"}); one\ntwo");
+
+        let hide = vec!["hunter2secret".to_string()];
+        let mut said = Collected::default();
+        {
+            let mut masked = Masked { hear: &mut said, hide: &hide };
+            masked.log("typed hunter2secret there");
+            masked.state("needs-you", Some("use hunter2secret"));
+        }
+        let all = format!("{:?} {:?}", said.log, said.asked);
+        assert!(!all.contains("hunter2secret"), "{all}");
+        assert!(all.contains("typed ") && all.contains(crate::conceal::MASK), "{all}");
     }
 
     /// Half an emoji, as apps before `eventLine` send it: a log line is noted
@@ -886,7 +978,7 @@ mod tests {
         ];
         w.write_all(format!("{}\n", lines.join("\n")).as_bytes()).await.unwrap();
         let key = DoorKey { v: 1, socket: String::new(), token: "c".repeat(64), app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
         let mut said = Collected::default();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), talk(cli, &key, &ask, &mut said)).await.expect("it waited for good");
         let err = format!("{:#}", ended.unwrap_err());
@@ -932,7 +1024,7 @@ mod tests {
         while !dir.join("key.json").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let ask = Ask { lent: Lent::Computer, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Computer, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
         let mut said = Collected::default();
         let ended = run_through(&dir.join("key.json"), Duration::from_millis(900), &ask, &mut said).await;
         app.abort();

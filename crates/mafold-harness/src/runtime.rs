@@ -50,7 +50,7 @@ struct StreamDelta {
     tool_calls: Option<Vec<StreamToolCall>>,
     /// Whole reasoning blocks (the router's carrier for Claude's thinking +
     /// signature). Kept and handed back verbatim; the one thing read out of
-    /// them is the text a person may see ([`readable_thought`]).
+    /// them is the text a person may see ([`thought_text`]).
     #[serde(default)]
     reasoning_details: Option<Vec<Value>>,
     /// Thinking as plain text, in pieces (`reasoning_content`: DeepSeek's
@@ -123,13 +123,12 @@ const TOOL_CALL_OWN_KEYS: [&str; 4] = ["index", "id", "type", "function"];
 /// mafold-router hands it over) or a summary (`reasoning.summary`). An
 /// encrypted block, or one that came back empty (Claude's `display:
 /// "omitted"`), has nothing to show.
-pub(crate) fn readable_thought(detail: &Value) -> Option<&str> {
-    let text = match detail["type"].as_str()? {
+fn thought_text(detail: &Value) -> Option<&str> {
+    match detail["type"].as_str()? {
         "reasoning.text" => detail["text"].as_str(),
         "reasoning.summary" => detail["summary"].as_str(),
         _ => None,
-    }?;
-    (!text.trim().is_empty()).then_some(text)
+    }
 }
 
 /// What one completion produced.
@@ -918,6 +917,8 @@ impl OpenAiCompatRuntime {
             // stream that ends with neither said is a cut, not an answer.
             let mut finished = false;
             let mut broke: Option<String> = None;
+            // The `index` of the thinking block shown last.
+            let mut thinking: Option<Value> = None;
             let mut carry: Vec<u8> = Vec::new();
             let mut out = TurnMsg::default();
             out.stats.model = Some(model.clone());
@@ -976,12 +977,22 @@ impl OpenAiCompatRuntime {
                                     }
                                     if let Some(details) = ch.delta.reasoning_details {
                                         if !details.is_empty() {
-                                            for t in details.iter().filter_map(readable_thought) {
-                                                // Whole blocks, unlike `reasoning_content`'s
-                                                // pieces: a second one is a new paragraph,
-                                                // not the rest of the first.
-                                                if !thought.is_empty() || out.reasoning.iter().any(|d| readable_thought(d).is_some()) {
-                                                    thought.push_str("\n\n");
+                                            for d in &details {
+                                                let Some(t) = thought_text(d) else { continue };
+                                                // The router hands over whole blocks, each with an
+                                                // `index` of its own: a second one is a new
+                                                // paragraph. OpenRouter streams one block in pieces
+                                                // that share its `index`: the next is the rest of
+                                                // the sentence, a piece of white space included.
+                                                let more = d["index"].is_number() && thinking.as_ref() == Some(&d["index"]);
+                                                if !more {
+                                                    if t.trim().is_empty() {
+                                                        continue;
+                                                    }
+                                                    if thinking.is_some() {
+                                                        thought.push_str("\n\n");
+                                                    }
+                                                    thinking = Some(d["index"].clone());
                                                 }
                                                 thought.push_str(t);
                                             }
@@ -1512,6 +1523,21 @@ mod tests {
     #[tokio::test]
     async fn a_second_block_is_a_new_paragraph() {
         assert_eq!(shown(&events_of(TWO_BLOCKS).await), ["thinking:One.", "thinking:\n\nTwo.", "text:ok"]);
+    }
+
+    /// OpenRouter (2026-12-31, DeepSeek on an owner's own key): one block in
+    /// pieces, all at index 0. They read as one text, spaces kept.
+    const ONE_BLOCK_IN_PIECES: &str = sse!(
+        r#"{"choices":[{"index":0,"delta":{"content":"","reasoning":"We","reasoning_details":[{"type":"reasoning.text","text":"We","format":"unknown","index":0}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"","reasoning":" ","reasoning_details":[{"type":"reasoning.text","text":" ","format":"unknown","index":0}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"","reasoning":"need 391","reasoning_details":[{"type":"reasoning.text","text":"need 391","format":"unknown","index":0}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"391"},"finish_reason":null}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+    );
+
+    #[tokio::test]
+    async fn pieces_of_one_block_are_one_text() {
+        assert_eq!(shown(&events_of(ONE_BLOCK_IN_PIECES).await), ["thinking:We", "thinking: ", "thinking:need 391", "text:391"]);
     }
 
     /// Claude thinking behind the router: nothing but SSE comments, a second

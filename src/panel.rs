@@ -457,6 +457,39 @@ fn same(a: &Value, b: &Value) -> bool {
     strip(a) == strip(b)
 }
 
+/// When the panel is written next though nothing changed: [`REFRESH`] after
+/// the last write. A kick that finds nothing new doesn't move it (ops 12-30:
+/// a save in the agent's Space every 2 minutes kicked each time, `at` stood
+/// still, and the card said Offline of an agent that was up).
+struct Beat {
+    due: tokio::time::Instant,
+}
+
+impl Beat {
+    fn new() -> Self {
+        Beat { due: tokio::time::Instant::now() + REFRESH }
+    }
+
+    /// The panel was just written, or tried: the next one is a full
+    /// [`REFRESH`] away.
+    fn wrote(&mut self) {
+        self.due = tokio::time::Instant::now() + REFRESH;
+    }
+
+    /// Sleep until a kick or the write that is due; true when it is due.
+    async fn next(&mut self, kick: &tokio::sync::Notify) -> bool {
+        if tokio::time::timeout_at(self.due, kick.notified()).await.is_ok() {
+            // A turn that ends right after it starts shouldn't cost two writes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let due = tokio::time::Instant::now() >= self.due;
+        if due {
+            self.wrote();
+        }
+        due
+    }
+}
+
 /// Write the panel now and then for as long as the daemon lives. `settings`
 /// is asked each time (the owner can change the model or the seat live).
 pub async fn keep<F>(client: crate::client::Client, name: String, place: String, settings: F)
@@ -465,6 +498,7 @@ where
 {
     let mut last: Option<Value> = None;
     let mut forced = true;
+    let mut beat = Beat::new();
     let mut codex_read_at: Option<i64> = None;
     loop {
         if crate::flags::enabled(FLAG) {
@@ -481,13 +515,10 @@ where
                     Ok(_) => last = Some(panel),
                     Err(e) => eprintln!("panel: setBotPanel failed ({e:#}) — trying again on the next change or in 5 min"),
                 }
+                beat.wrote();
             }
         }
-        forced = tokio::time::timeout(REFRESH, kick().notified()).await.is_err();
-        // A turn that ends right after it starts shouldn't cost two writes.
-        if !forced {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        forced = beat.next(kick()).await;
     }
 }
 
@@ -496,6 +527,54 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    /// An hour of [`Beat`], kicked every `every` seconds with nothing
+    /// changed: when each write was due, in seconds.
+    async fn an_hour_kicked_every(every: u64) -> Vec<u64> {
+        let kick = std::sync::Arc::new(tokio::sync::Notify::new());
+        let k = kick.clone();
+        let kicks = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(every)).await;
+                k.notify_one();
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let mut beat = Beat::new();
+        let mut writes = Vec::new();
+        while start.elapsed() < Duration::from_secs(3600) {
+            if beat.next(&kick).await {
+                writes.push(start.elapsed().as_secs());
+            }
+        }
+        kicks.abort();
+        writes
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kicks_that_change_nothing_never_hold_back_the_refresh() {
+        // Every 2 minutes (a Garden card's file), every second, and never.
+        for every in [120, 1, 100_000] {
+            let writes = an_hour_kicked_every(every).await;
+            assert!(writes.len() >= 11, "kicked every {every}s: {writes:?}");
+            let mut before = 0;
+            for w in writes {
+                assert!(w - before <= REFRESH.as_secs() + 3, "kicked every {every}s: {before} → {w}");
+                before = w;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_for_a_change_puts_the_next_one_a_full_refresh_away() {
+        let kick = tokio::sync::Notify::new();
+        let mut beat = Beat::new();
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        beat.wrote();
+        let wrote = tokio::time::Instant::now();
+        assert!(beat.next(&kick).await);
+        assert_eq!(wrote.elapsed().as_secs(), REFRESH.as_secs());
+    }
 
     fn w(kind: &str, pct: f64, resets: Option<i64>, model: Option<&str>) -> Window {
         Window { kind: kind.into(), pct, resets, model: model.map(str::to_string) }

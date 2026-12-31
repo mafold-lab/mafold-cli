@@ -719,6 +719,64 @@ fn start_registered(_base: &str, _no_auto_update: bool) -> Result<()> {
     Ok(())
 }
 
+/// Take the job out of launchd and load the SAME plist again, which runs it
+/// (RunAtLoad). launchd holds a loaded job to the code signature the binary
+/// had when it was loaded; once a binary signed another way is at that path,
+/// macOS kills every start of it ("Launch Constraint Violation", seen
+/// 2026-12-30 at login) and `kickstart` keeps the old requirement. The plist
+/// stays as it is: it may be another install's, and moving that one onto this
+/// binary is `up --adopt`'s to do.
+#[cfg(target_os = "macos")]
+fn reload_registered() -> Result<()> {
+    let plist = launchagent_path();
+    if !plist.exists() {
+        anyhow::bail!("{} is gone", plist.display());
+    }
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let _ = platform::std_command("launchctl").arg("bootout").arg(format!("{domain}/{SERVICE_LABEL}")).output();
+    // bootout can return before the job is gone, and a bootstrap that meets it
+    // on its way out fails: wait, then try more than once — a failure here
+    // leaves nothing loaded until the next login.
+    if !platform::wait_until(STOP_WAIT, || !service_registered()) {
+        anyhow::bail!("launchctl bootout didn't remove the service");
+    }
+    let mut said = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let out = platform::std_command("launchctl").arg("bootstrap").arg(&domain).arg(&plist).output()
+            .context("launchctl not available")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    anyhow::bail!("launchctl bootstrap failed: {said}")
+}
+
+/// Only launchd ties a loaded job to the signature its binary had.
+#[cfg(not(target_os = "macos"))]
+fn reload_registered() -> Result<()> {
+    anyhow::bail!("nothing to load again on this OS")
+}
+
+/// Start the registered service and wait until it runs. When it won't, and
+/// `reload` can load the service again, that is tried once; when that doesn't
+/// help either, what went wrong FIRST is the error, with the second beside it.
+fn start_or_reload(
+    start: impl FnOnce() -> Result<u32>,
+    reload: Option<impl FnOnce() -> Result<u32>>,
+) -> Result<u32> {
+    let first = match start() {
+        Ok(pid) => return Ok(pid),
+        Err(e) => e,
+    };
+    let Some(reload) = reload else { return Err(first) };
+    eprintln!("the supervisor didn't start ({first:#}) — loading its login service again");
+    reload().map_err(|second| anyhow::anyhow!("{first:#}; loading its login service again didn't help: {second:#}"))
+}
+
 #[cfg(target_os = "linux")]
 fn systemd_unit_path() -> PathBuf {
     home().join(".config/systemd/user/mafold-supervisor.service")
@@ -1124,8 +1182,10 @@ pub fn up(base: &str, no_auto_update: bool) -> Result<()> {
         let pid = match sup_running() {
             Some(pid) => pid,
             None => {
-                start_registered(base, no_auto_update)?;
-                let pid = await_supervisor()?;
+                let pid = start_or_reload(
+                    || start_registered(base, no_auto_update).and_then(|_| await_supervisor()),
+                    cfg!(target_os = "macos").then_some(|| reload_registered().and_then(|_| await_supervisor())),
+                )?;
                 println!("↑ started the supervisor — it was registered but not running");
                 pid
             }
@@ -3390,6 +3450,35 @@ pub fn config_summary() -> serde_json::Value {
         })
         .collect();
     serde_json::json!({ "daemons": daemons })
+}
+
+#[cfg(test)]
+mod start_or_reload_tests {
+    use super::start_or_reload;
+    use anyhow::{anyhow, Result};
+
+    type Again = fn() -> Result<u32>;
+
+    #[test]
+    fn a_service_that_starts_is_not_loaded_again() {
+        let again: Again = || panic!("loaded again though it runs");
+        assert_eq!(start_or_reload(|| Ok(7), Some(again)).unwrap(), 7);
+    }
+
+    #[test]
+    fn one_macos_wont_start_is_loaded_again() {
+        let again: Again = || Ok(8);
+        assert_eq!(start_or_reload(|| Err(anyhow!("didn't start")), Some(again)).unwrap(), 8);
+    }
+
+    #[test]
+    fn a_failure_says_what_went_wrong_first() {
+        let again: Again = || Err(anyhow!("second"));
+        let e = format!("{:#}", start_or_reload(|| Err(anyhow!("first")), Some(again)).unwrap_err());
+        assert!(e.starts_with("first;") && e.ends_with("second"), "{e}");
+        let e = format!("{:#}", start_or_reload(|| Err(anyhow!("first")), None::<Again>).unwrap_err());
+        assert_eq!(e, "first");
+    }
 }
 
 #[cfg(test)]

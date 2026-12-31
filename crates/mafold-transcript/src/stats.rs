@@ -125,6 +125,16 @@ impl RunStats {
         out
     }
 
+    /// Add what ran beside this run on its bill (its subagents): their tokens
+    /// and requests. The model and the context stay this run's own.
+    pub fn absorb(&mut self, side: &Self) {
+        macro_rules! sum { ($($f:ident),*) => { $(
+            self.$f = self.$f.zip(side.$f).map(|(a, b)| a.saturating_add(b));
+        )* }; }
+        sum!(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens);
+        self.model_requests = Some(self.model_requests.unwrap_or(0) + side.model_requests.unwrap_or(0));
+    }
+
     /// Each step is one COMPLETED model request. A missing measurement in any
     /// step makes the run total unknown, rather than displaying a partial sum.
     ///

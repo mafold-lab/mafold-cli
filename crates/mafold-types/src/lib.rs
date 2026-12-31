@@ -960,12 +960,26 @@ pub struct Sidecar {
     /// reply. The reply's header shows these instead of that message's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_quote: Option<String>,
+    /// Never sent on Mafold: a line of a history brought in from another tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<ImportedFrom>,
 }
 
 impl Sidecar {
     pub fn is_empty(&self) -> bool {
-        self.state.is_empty() && !self.state_more && !self.by_agent && self.link_preview.is_none() && self.reply_quote.is_none()
+        self.state.is_empty() && !self.state_more && !self.by_agent && self.link_preview.is_none() && self.reply_quote.is_none() && self.imported.is_none()
     }
+}
+
+/// Where an imported message came from ([`Sidecar::imported`]). The message's
+/// own `created_at` is when it was imported, so it is the one Mafold vouches
+/// for; `at` is what the other tool's history says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedFrom {
+    /// The other tool, as shown to people: `Codex`, `Claude Code`.
+    pub from: String,
+    /// When it was written there.
+    pub at: DateTime<Utc>,
 }
 
 /// The sender's word on a message's link card — `sendMessage`'s
@@ -1212,6 +1226,9 @@ pub enum Attachment {
     File {
         id: String,
         file: FileRef,
+        /// Set when the file is a voice message recorded in the composer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<VoiceNote>,
     },
     /// WeChat-style "merge forward" — a frozen transcript of several messages
     /// bundled into one card. The snapshot is complete (sender + time + content
@@ -1223,6 +1240,31 @@ pub enum Attachment {
         title: String,
         entries: Vec<RecordEntry>,
     },
+}
+
+/// What makes a `File` attachment a voice message: its length and its shape,
+/// so a bubble draws both before a byte of sound has moved. A field on the file
+/// and not a kind of its own: a client that has never heard of it still shows
+/// the sound file, where a new kind would vanish (`lenient_attachments`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceNote {
+    pub ms: u32,
+    /// Loudness across the clip, 0..=100 a bar, at most [`VoiceNote::BARS`].
+    #[serde(default)]
+    pub wave: Vec<u8>,
+}
+
+impl VoiceNote {
+    pub const BARS: usize = 48;
+    /// A minute is the longest hold; the rest is slack for the last frame.
+    pub const MAX_MS: u32 = 61_000;
+
+    /// The sender's claim, cut to what a bubble can draw.
+    pub fn tidy(&mut self) {
+        self.ms = self.ms.min(Self::MAX_MS);
+        self.wave.truncate(Self::BARS);
+        self.wave.iter_mut().for_each(|b| *b = (*b).min(100));
+    }
 }
 
 impl Attachment {

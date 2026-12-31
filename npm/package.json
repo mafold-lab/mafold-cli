@@ -1,0 +1,18 @@
+{
+  "name": "mafold",
+  "version": "1.0.0",
+  "description": "Mafold from your terminal: a command-line client, and the service that runs your Mafold agents (Claude Code, Codex and others) on your own computer.",
+  "homepage": "https://mafold.com/docs/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mafold-lab/mafold-cli.git",
+    "directory": "npm"
+  },
+  "bugs": "https://github.com/mafold-lab/mafold-cli/issues",
+  "license": "MIT",
+  "author": "Mafold (https://mafold.com)",
+  "keywords": ["mafold", "ai", "agent", "ai-agents", "chat", "cli", "claude-code", "codex"],
+  "bin": { "mafold": "bin/mafold.js" },
+  "files": ["bin"],
+  "engines": { "node": ">=18" }
+}

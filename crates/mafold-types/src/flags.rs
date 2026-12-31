@@ -1457,7 +1457,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       tabs opened in the background of your tab row with the agent's face, \
                       signed in where your profile is. The app asks you once per agent and \
                       profile; each tab of a run has Take over, Hand back and Stop, and an agent \
-                      can hand you a step only you do (a passkey). Never a password field. Off = \
+                      can hand you a step only you do (a passkey). It can type passwords. Off = \
                       the app's door stays shut and agents aren't told of it.",
         owner: "ops",
         added: "2026-12",
@@ -1507,6 +1507,60 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
+    },
+    // ops 12-30 («我其实想要一个快捷的record键», «A 然后…增加暂停和删除两个按钮»,
+    // «做 然后开给所有人»): recording a call, the other side asked first.
+    FlagMeta {
+        key: "callRecording",
+        default: false,
+        dev_default: true,
+        label: "Record a call",
+        description: "A Record button in a call. The other side is asked first and nothing is kept \
+                      until they agree; whoever hasn't agreed is left out of the sound. Pause, \
+                      delete, or stop, which sends the recording to the chat. Anyone who agreed \
+                      can take it back while it runs, and the recording is deleted. Sound only, \
+                      recorded on the device of the one who asked. Web and the desktop app. \
+                      Off = no button and no new recordings; one that runs goes on.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-30 (DEV #假消息怎么标, picked «edge» + «The word External»): a
+    // history from another tool brought into a chat with your own agent. The
+    // apps draw the mark wherever a message carries it, flag or not: a mark
+    // that could be switched off would leave the message unmarked.
+    FlagMeta {
+        key: "importedHistory",
+        default: false,
+        dev_default: true,
+        label: "Import a chat history",
+        description: "importMessages: you bring a history from another tool (Codex, Claude Code) \
+                      into your chat with your own agent. Each message keeps where it came from \
+                      and is drawn with an edge and the word External. Nothing in it wakes the \
+                      agent. Off = the api refuses new imports; ones already there stay marked.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-30 «右边的发送按钮 在没有内容的时候 可以变成一个voice的按钮 点击以后变成
+    // 类似微信的hold to record voice的那种 然后右边还可以点回来», «A» and
+    // «1 · Phosphor» on the demos.
+    FlagMeta {
+        key: "voiceMessages",
+        default: false,
+        dev_default: true,
+        label: "Voice messages",
+        description: "With nothing typed, the send button is a voice button: it turns the box \
+                      into Hold to talk, and the same button brings the keyboard back. Release \
+                      to send; slide up and left to cancel, up and right to put the words in the \
+                      box instead (Premium, as dictation). A minute at most. Off = the send \
+                      button as before; voice messages already sent still play.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: NotRead,
     },
     // ops 11-17 (11-07 design): Settings ▸ Connections ▸ Browsers — your Chrome
     // and Safari profiles' logins brought into the desktop app's browser, one
@@ -3390,6 +3444,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Daemon],
         server: NotRead,
     },
+    // ops 12-31 «mafoldharness的subagent支持如何了» ⇒ «#2416 first», then this.
+    // Read by the daemon and the api as the agent.
+    FlagMeta {
+        key: "harnessSubagents",
+        default: false,
+        dev_default: false,
+        label: "Agents: Mafold Harness has subagents",
+        description: "An agent on Mafold Harness gets `Agent`: it hands a task to a subagent, which \
+                      works in a context of its own and returns its conclusion, several at the \
+                      same time. On its owner's computer they have the computer's tools; on Mafold \
+                      Cloud only what looks things up. Same model, same bill as the reply. Never \
+                      on a guest's turn on a computer. Off = no such tool, as before.",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Daemon],
+        server: ClosedWithoutRecord,
+    },
     // ops 12-16 «优化一下new agent的流程», then on the demo: a modal like onboarding
     // V2's that the ＋ menu grows into, «Make an agent» on the left with the
     // username editable, the brain on the right, Create at the bottom left (the
@@ -3406,6 +3477,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       picked, else Mafold Cloud. Create makes it, brain and all, and opens its \
                       chat. Off = New Agent makes @you:new-ai-with-nobrain and sets it up in its \
                       chat (NoBrain).",
+        owner: "ops",
+        added: "2026-12",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // ops 12-30 «locallogin和connections 需要打通», «Tiles (Recommended)» on the
+    // demo, then «harness后续全部都默认 Mafold Harness 中间的二选一选项可以去掉了».
+    FlagMeta {
+        key: "loginList",
+        default: false,
+        dev_default: false,
+        label: "One list of logins and keys",
+        description: "How an agent signs in is one list of what you really have: the wallet, \
+                      the Claude and Codex logins on your computers, the ones in Connections and \
+                      your keys. New Agent shows them as tiles and no longer asks for a runtime \
+                      (Mafold Harness always runs it); an agent's settings gain Runs on, Signs \
+                      in with and Model; Connections shows the logins on your computers under \
+                      Claude Code and Codex. Off = New Agent's four kinds of sign-in, settings \
+                      with only the username and token, Connections without those logins.",
         owner: "ops",
         added: "2026-12",
         clients: &[Web, Phone],

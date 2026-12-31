@@ -25,18 +25,25 @@ url="$(curl -fsSL -m 10 -H 'content-type: application/json' \
   | sed -n "s|.*\"url\":\"\(https://github.com/$REPO/releases/download/[^\"]*\)\".*|\1|p" || true)"
 [ -n "$url" ] || url="https://github.com/$REPO/releases/latest/download/mafold-$target"
 echo "↓ downloading mafold ($target)…"
-curl -fsSL "$url" -o "$bin"
-chmod +x "$bin"
+# Beside it, then renamed into place: writing over a mafold that has already
+# run keeps its inode, and macOS kills the new bytes for not matching the
+# signature it remembers for the old ones ("zsh: killed").
+new="$bin.new.$$"; trap 'rm -f "$new"' EXIT
+curl -fsSL "$url" -o "$new"
+chmod +x "$new"
 
-# macOS (esp. Apple Silicon): a freshly-downloaded binary is often SIGKILL'd on
-# its FIRST exec while AMFI validates the code signature ("zsh: killed"), and
-# Sonoma+ tags it with `com.apple.provenance` which trips Gatekeeper-style
-# checks. Clearing the attrs + re-applying a LOCAL ad-hoc signature makes the
-# kernel trust it immediately, so `mafold login` runs on the first try.
-if [ "$(uname)" = "Darwin" ]; then
-  xattr -c "$bin" 2>/dev/null || true
-  codesign --force --sign - "$bin" 2>/dev/null || true
+# macOS: keep the release's Developer ID signature. launchd holds the login
+# service to the signature mafold had when the service was loaded, so a local
+# re-sign here gets the next update killed at login — and costs the person
+# their Full Disk Access grant. Only a build that isn't validly signed by us
+# gets an ad-hoc signature, without which Apple Silicon won't run it at all.
+if [ "$os" = "Darwin" ]; then
+  xattr -c "$new" 2>/dev/null || true
+  if ! codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "UGZPUZZYDD"' "$new" 2>/dev/null; then
+    codesign --force --sign - "$new" 2>/dev/null || true
+  fi
 fi
+mv -f "$new" "$bin"
 
 # Put `mafold` on PATH. Prefer a dir that is BOTH on PATH and writable (so the
 # command works immediately); else ~/.local/bin with a one-line PATH hint.

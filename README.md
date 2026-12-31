@@ -89,6 +89,8 @@ or `winget install Mafold.CLI`
 </td></tr>
 </table>
 
+With Node on the computer, `npx mafold login` does the same on all three.
+
 The installers check the published SHA256 and put `mafold` on your PATH.
 `login` pairs this computer with your Mafold account — you approve it once in
 the web app, and there's no token to copy.

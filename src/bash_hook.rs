@@ -72,44 +72,96 @@ pub fn bg_detach_supported() -> bool {
 
 fn detach(v: &Value, ti: &Value) -> Option<String> {
     let command = ti["command"].as_str()?;
-    let home = std::env::var("HOME").ok()?;
-    let dir = Path::new(&home).join(".mafold").join("bgtasks");
-    std::fs::create_dir_all(&dir).ok()?;
+    let tag = registry_tag(
+        std::env::var("MAFOLD_SURFACE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("MAFOLD_CONV").ok()),
+    );
+    // The Bash tool's own `timeout` (ms), which detaching used to throw away —
+    // the model would ask for a 20-minute cap and get a task that could run
+    // until the monitor gave up two hours later. Honoured only when the model
+    // set one EXPLICITLY: claude's 2-minute default is for foreground commands,
+    // and quietly applying it here would shoot every build in the head.
+    let timeout_secs = ti["timeout"].as_u64().map(|ms| (ms / 1000).max(1));
+    // The tool call's cwd (claude passes it in the hook input); fall back to
+    // the hook's own cwd (claude spawns hooks in the session cwd).
+    let cwd = v["cwd"].as_str().map(String::from).or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    })?;
     // This turn's tasks watched per task (`crate::bgtasks`): the daemon read
     // the flag for it, and the turn says so (`turnenv::bg_events`).
-    let events = crate::turnenv::bg_events();
-    sweep_old(&dir, events);
-
-    // Same registry key the daemon scans for (agent::bgtasks_scan): the SURFACE
-    // claude was launched on — the bot, the conversation, and in a forum the
-    // channel (`agent::surface_tag`). Every scope this ONE machine-wide
-    // directory is shared across has to be in the key: leave out the channel
-    // and #b's monitor collects #a's tasks; leave out the bot and every daemon
-    // on the machine collects every other daemon's. Re-sanitized here (not
-    // re-derived) so the two sides cannot drift — `agent::surface_tag` already
-    // produced this alphabet, including the empty channel component that keeps
-    // the key's arity readable.
-    //
-    // The fallbacks are deliberately unattributable: a daemon too old to export
-    // MAFOLD_SURFACE writes a key no current daemon will adopt, which is the
-    // safe direction to fail — one unreported task beats six bots reporting it.
-    let tag: String = std::env::var("MAFOLD_SURFACE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("MAFOLD_CONV").ok())
-        .unwrap_or_else(|| "untagged".into())
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
+    let told = match start(command, timeout_secs, &cwd, &tag, crate::turnenv::bg_events(), &|_| {}) {
+        Ok(told) => told,
+        Err(Some(refused)) => {
+            return Some(serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": refused
+            }}).to_string())
+        }
+        Err(None) => return None,
+    };
+    let mut updated = ti.clone();
+    updated["command"] = Value::String(format!("echo {}", shell_single_quote(&told)));
+    updated["run_in_background"] = Value::Bool(false);
+    Some(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "permissionDecisionReason": "background task detached by mafold so it survives the turn",
+                "updatedInput": updated,
             }
         })
-        .collect();
+        .to_string(),
+    )
+}
+
+/// The registry key for a surface (`agent::surface_tag`), as the daemon scans
+/// for it (agent::bgtasks_scan): the bot, the conversation, and in a forum the
+/// channel. Every scope this ONE machine-wide directory is shared across has
+/// to be in the key: leave out the channel and #b's monitor collects #a's
+/// tasks; leave out the bot and every daemon on the machine collects every
+/// other daemon's. Re-sanitized here (not re-derived) so the two sides cannot
+/// drift — `agent::surface_tag` already produced this alphabet, including the
+/// empty channel component that keeps the key's arity readable.
+///
+/// No surface is deliberately unattributable: a daemon too old to export
+/// MAFOLD_SURFACE writes a key no current daemon will adopt, which is the safe
+/// direction to fail — one unreported task beats six bots reporting it.
+pub(crate) fn registry_tag(surface: Option<String>) -> String {
+    surface
+        .unwrap_or_else(|| "untagged".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect()
+}
+
+/// Detach `command` into its own session, registered under `tag` for the
+/// daemon to watch, run in `cwd` with `prepare` applied to its process (an
+/// environment of its own). What to tell the model; else why it was refused
+/// (`Some`: say so, don't run it), or `None` when nothing could be set up —
+/// the hook then lets the call through untouched.
+///
+/// Two callers: this hook, for Claude Code's `Bash`, and Mafold Harness's own
+/// `Bash` (`harness::computer`), which runs in the daemon and has no hook.
+pub(crate) fn start(
+    command: &str,
+    timeout_secs: Option<u64>,
+    cwd: &str,
+    tag: &str,
+    events: bool,
+    prepare: &dyn Fn(&mut std::process::Command),
+) -> Result<String, Option<String>> {
+    // `~/.mafold/bgtasks` — the one the daemon watches (`bgtasks::registry_dir`).
+    let dir = crate::bgtasks::registry_dir().ok_or(None)?;
+    std::fs::create_dir_all(&dir).map_err(|_| None)?;
+    sweep_old(&dir, events);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
+        .map_err(|_| None)?
         .as_nanos();
     // join, not with_extension — with_extension would eat `.{ts}` as the
     // extension and collide every task of the conversation onto one filename.
@@ -118,24 +170,10 @@ fn detach(v: &Value, ti: &Value) -> Option<String> {
     #[cfg(unix)]
     let pidf = dir.join(format!("{tag}.{ts}.pid"));
     let meta = dir.join(format!("{tag}.{ts}.meta"));
-    // The Bash tool's own `timeout` (ms), which detaching used to throw away —
-    // the model would ask for a 20-minute cap and get a task that could run
-    // until the monitor gave up two hours later. Honoured only when the model
-    // set one EXPLICITLY: claude's 2-minute default is for foreground commands,
-    // and quietly applying it here would shoot every build in the head.
-    let timeout_secs = ti["timeout"].as_u64().map(|ms| (ms / 1000).max(1));
     // Watched per task (`bgtaskEvents`, as the daemon read it for this turn):
     // the task leaves an exit receipt where `crate::bgtasks::life` looks.
     let receipt = events.then(|| dir.join(format!("{tag}.{ts}.exit")));
-    std::fs::write(&script, script_body(command, timeout_secs, receipt.as_deref())).ok()?;
-
-    // The tool call's cwd (claude passes it in the hook input); fall back to
-    // the hook's own cwd (claude spawns hooks in the session cwd).
-    let cwd = v["cwd"].as_str().map(String::from).or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    })?;
+    std::fs::write(&script, script_body(command, timeout_secs, receipt.as_deref())).map_err(|_| None)?;
     std::fs::write(
         &meta,
         serde_json::json!({
@@ -150,21 +188,26 @@ fn detach(v: &Value, ti: &Value) -> Option<String> {
         })
         .to_string(),
     )
-    .ok()?;
+    .map_err(|_| None)?;
     #[cfg(unix)]
-    let pid = spawn_detached(&script, &log, &cwd)?;
+    let pid = spawn_detached(&script, &log, cwd, prepare).ok_or(None)?;
     #[cfg(windows)]
     let pid = match crate::background_windows::request(crate::background_windows::Task {
         script: script.clone(), log: log.clone(), cwd: cwd.into(), bash: true, timeout_secs,
     }) {
-        Ok(pid) => pid,
-        Err(e) => return Some(serde_json::json!({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": format!("Mafold could not confirm background startup: {e}. Do not retry or start an unmanaged copy; inspect {} first.", log.display())
-        }}).to_string()),
+        Ok(pid) => {
+            let _ = prepare;
+            pid
+        }
+        Err(e) => {
+            return Err(Some(format!(
+                "Mafold could not confirm background startup: {e}. Do not retry or start an unmanaged copy; inspect {} first.",
+                log.display()
+            )))
+        }
     };
     #[cfg(unix)]
-    std::fs::write(&pidf, pid.to_string()).ok()?;
+    std::fs::write(&pidf, pid.to_string()).map_err(|_| None)?;
     // Watched per task: when that pid started, beside the command — a pid is
     // handed to another process soon after this one exits (~80 minutes on a
     // busy Mac), and a task that died without leaving its receipt must not
@@ -218,20 +261,7 @@ fn detach(v: &Value, ti: &Value) -> Option<String> {
             log.display()
         )
     };
-    let mut updated = ti.clone();
-    updated["command"] = Value::String(format!("echo {}", shell_single_quote(&msg)));
-    updated["run_in_background"] = Value::Bool(false);
-    Some(
-        serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "permissionDecisionReason": "background task detached by mafold so it survives the turn",
-                "updatedInput": updated,
-            }
-        })
-        .to_string(),
-    )
+    Ok(msg)
 }
 
 /// The script a detached task actually runs: the command, plus a self-kill
@@ -351,7 +381,7 @@ pub(crate) fn script_body(command: &str, _timeout_secs: Option<u64>, _receipt: O
 /// The child leaves claude's process group entirely, so claude's exit-time
 /// killpg can't reach it; when this hook exits, init adopts it.
 #[cfg(unix)]
-fn spawn_detached(script: &Path, log: &Path, cwd: &str) -> Option<u32> {
+fn spawn_detached(script: &Path, log: &Path, cwd: &str, prepare: &dyn Fn(&mut std::process::Command)) -> Option<u32> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let out = std::fs::OpenOptions::new()
@@ -361,6 +391,7 @@ fn spawn_detached(script: &Path, log: &Path, cwd: &str) -> Option<u32> {
         .ok()?;
     let err = out.try_clone().ok()?;
     let mut cmd = crate::platform::std_command("bash");
+    prepare(&mut cmd);
     cmd.arg(script)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -373,7 +404,16 @@ fn spawn_detached(script: &Path, log: &Path, cwd: &str) -> Option<u32> {
             Ok(())
         });
     }
-    cmd.spawn().ok().map(|c| c.id())
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    // Reaped when it ends: in the hook nobody needs to (it exits now and
+    // init adopts the task), but Mafold Harness starts tasks from the daemon
+    // itself, and an unreaped task would stay a zombie that every
+    // `kill(pid, 0)` probe takes for alive.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Some(pid)
 }
 
 /// POSIX single-quote `s` for safe embedding in a shell command.
@@ -516,7 +556,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (script, log, receipt) = (dir.join("t.1.sh"), dir.join("t.1.log"), dir.join("t.1.exit"));
         std::fs::write(&script, script_body(command, timeout, Some(&receipt))).unwrap();
-        let pid = spawn_detached(&script, &log, &dir.to_string_lossy()).unwrap();
+        let pid = spawn_detached(&script, &log, &dir.to_string_lossy(), &|_| {}).unwrap();
         if let Some(poke) = poke {
             let began = Instant::now();
             while !std::fs::read_to_string(&log).is_ok_and(|s| s.contains("up")) {
@@ -630,7 +670,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (script, log, pidf) = (dir.join("t.1.sh"), dir.join("t.1.log"), dir.join("t.1.pid"));
         std::fs::write(&script, script_body("echo up; sleep 30", None, Some(&dir.join("t.1.exit")))).unwrap();
-        let pid = spawn_detached(&script, &log, &dir.to_string_lossy()).unwrap();
+        let pid = spawn_detached(&script, &log, &dir.to_string_lossy(), &|_| {}).unwrap();
         std::fs::write(&pidf, pid.to_string()).unwrap();
         let start = crate::platform::pid_start(pid);
         std::fs::write(dir.join("t.1.meta"), serde_json::json!({ "cmd": "sleep 30", "pid_start": start }).to_string()).unwrap();

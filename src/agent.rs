@@ -6516,7 +6516,7 @@ async fn connect_and_run(
                     None,
                     None,
                     // Held: what it says (`[[lead]]` / `[[silent]]`) is for this daemon.
-                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), plugin: None, folds: None }),
+                    Some(UpdateTurn { hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), plugin: None, folds: None, continues: None }),
                 )
                 .await
                 {
@@ -9459,7 +9459,9 @@ Mafold, as a full page on every client: Markdown typeset as a document, HTML run
 exactly as you wrote it (its own styles — no --mf-* variables there; its links ask the reader \
 first). So a long report or a whole page is better sent as a file than squeezed into a bubble. \
 `mafold attach --sticker [--emoji 😂] <picture>` \
-sends a picture as a STICKER instead — bare and sticker-sized, no bubble, the way a person sends one.\n\
+sends a picture as a STICKER instead — bare and sticker-sized, no bubble, the way a person sends one. \
+A picture past 2560 px is shown as a smaller copy: when they want it full size (原图, 高清, for print), \
+`mafold attach --original <picture>` sends the untouched file with it, one tap away in the viewer.\n\
   • **a screenshot** — `mafold attach shot.png`. Only when the PICTURE is the content: proof of a \
 bug, what the app actually looks like right now, a rendering you cannot hand over any other way.\n\
 Their words decide. Asked for HTML → give HTML — the inline card or the `.html` file, NEVER a \
@@ -9725,7 +9727,8 @@ delivered to that conversation as a chat message from you. Write a chat reply \
     s.push_str(&guide::brief(cards, guide::Reader::Computer));
     s.push_str(
         "\n\nDELIVERING: `mafold attach <path>` hangs a real file on this reply (a .md or .html opens in \
-Mafold as a full page). Their words pick the route: asked for HTML, the inline card or the .html \
+Mafold as a full page); `--original` also sends a big picture's untouched file (原图, 高清, print). \
+Their words pick the route: asked for HTML, the inline card or the .html \
 file, never a screenshot of it; asked for a file, attach it; a screenshot only when the picture is \
 the content. Saving a file is not sending it: never say you sent what you only saved, or paste \
 base64 or a local path instead.\n\nEVERY TURN:\n\
@@ -9987,7 +9990,7 @@ fn apps_advice(guest: bool) -> &'static str {
 const APPS_BRIEF: &str = "\n• `mafold computer run job.js` — the apps on this Mac: one JavaScript program that \
 looks, clicks, types and takes pictures in your owner's own apps, in the background while they go on in theirs (the \
 API: `mafold computer run --help`). For the web, use the browser. The Mafold app asks your owner once for each app. \
-You work on a hidden screen of your own, so theirs stays as it is; it asks them again before each press that sends, pays or deletes, \
+You work on a screen of your own they never see, so theirs stays as it is; it asks them again before each press that sends, pays or deletes, \
 and a no (`declined`) is final. Never a password: `computer.ask(why)` hands them the app for that step. Never send, pay \
 or delete anything they didn't ask you to. Never script the screen another way (AppleScript, \
 `cliclick`, `screencapture`).";
@@ -9995,7 +9998,7 @@ or delete anything they didn't ask you to. Never script the screen another way (
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload). Do the whole job in one tab, run after run (`browser.resume(id)`), and search a site from its \
+are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload, `--secret <connection>` a password to fill, `tab.login()` puts in a saved one; never write one in the program). Do the whole job in one tab, run after run (`browser.resume(id)`), and search a site from its \
 own search box, not by a search address; a check (a captcha) you can't get round that way goes to your owner, `browser.ask(why)`. \
 Tabs you need side by side go in one stack, `browser.open(url, {stack: \"<the job>\"})`; work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
 with `--profile own`. Never Playwright, Puppeteer or a browser of your own, never a card.";
@@ -10010,8 +10013,10 @@ const BROWSER_ADVICE: &str = "\n\nTHE BROWSER ON THIS COMPUTER: the Mafold deskt
 browser. Write the whole job as one JavaScript program and hand it over once, `mafold browser run job.js` (`-` \
 reads stdin): it runs in tabs the app opens in the background of your owner's tab row, signed in where they are, \
 and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
-your owner once before your first run. Never a password field: for a step only they can do (a sign-in, a passkey, \
-a code), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. To upload a file, start the run with `--file <path>` and \
+your owner once before your first run. Passwords are yours to fill: `tab.login()` puts in the one their browser keeps for the site, \
+`--secret <connection>` gives the program one from a connection (`secrets[\"<connection>\"]`), and for a new account the program makes one up with \
+crypto.getRandomValues, which the browser then keeps. Never write a password in the program, log it or return it: all of that is shown in the chat. For a step only they can do (a passkey, \
+a code on their phone), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. To upload a file, start the run with `--file <path>` and \
 call `tab.upload(\"the button that asks for it\", \"its name\")`. HOW TO WORK THERE: (1) by default, work on your own in \
 your owner's profile, the whole job in ONE tab: go from page to page in it, and take it back in your next run \
 with `browser.resume(id)`. Open a second only when you need two pages side by side, all in one tab stack named \
@@ -11474,8 +11479,9 @@ async fn handle(
     // The owner's own key answers its owner alone too (`fuel::key_step`).
     let wallet_refused = if let Some(pays) = owner_pays().await {
         // A reply picked up after a restart answers what the killed one did;
-        // a team's deciding turn, the message it decides about.
-        let decides = update.as_ref().and_then(|u| u.decides.as_deref());
+        // a team's deciding turn, the message it decides about; a
+        // background-task update, the reply that started the tasks.
+        let decides = update.as_ref().and_then(|u| u.decides.as_deref().or(u.continues.as_deref()));
         let answers = trigger_id.or(decides).or(resumed.as_ref().and_then(|r| r.journal.trigger.as_deref()));
         // …and one its own plugins started, the owner's code.
         let asked = answers.is_some() || about.is_some();
@@ -11883,9 +11889,10 @@ async fn handle(
     // failover to replace it (no seat). Held to the turn's end: while it is,
     // the key is masked out of everything the turn writes.
     // A team's deciding turn opens no draft: its key is for the message it
-    // decides about, under an id of its own (`fuel::held_step`). Nor does one
+    // decides about, under an id of its own (`fuel::held_step`) — and so is a
+    // background-task update's, about the reply that started the tasks. Nor does one
     // the agent's own plugins started: its key is for the chat it runs in.
-    let decides = update.as_ref().and_then(|u| u.decides.clone());
+    let decides = update.as_ref().and_then(|u| u.decides.clone().or(u.continues.clone()));
     let key_for = match (&decides, &about) {
         (Some(message), _) => Some(KeyFor::Decide(message)),
         (None, Some(_)) => Some(KeyFor::Plugin(chat_id)),
@@ -12959,6 +12966,13 @@ struct UpdateTurn {
     /// The reply whose task this update reports on (flag `bgtaskLead`): what
     /// the turn shows goes into it (`fold_into_reply`), not a message of its own.
     folds: Option<String>,
+    /// The reply that started the tasks this update is about, whatever the
+    /// flags. Nobody's message starts an update, so a fuel that pays per
+    /// message pays for it as more of that reply: on the wallet, a key minted
+    /// about it as a deciding turn's is (`fuel::held_step`) — which the api
+    /// gives only when the owner's own message started that reply (devapi
+    /// 12-19: every update on the wallet was refused, the task never reported).
+    continues: Option<String>,
 }
 
 /// How long an update turn may be at work (tool calls) before its bubble
@@ -14306,7 +14320,8 @@ async fn deliver_update(
     let mut next = Some(prompt);
     let hush_failure = exits.iter().any(|p| retry.get(p).is_some_and(|r| r.tries > 0));
     let folds = crate::flags::enabled(crate::bgtasks::LEAD_FLAG).then(|| crate::bgtasks::folds_into(&events)).flatten();
-    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None, plugin: None, folds });
+    let continues = events.iter().find_map(|(t, _)| t.ledger.reply.clone());
+    let mut update = Some(UpdateTurn { hush_failure, note: None, decides: None, plugin: None, folds, continues });
     let mut landed = false;
     for round in 1..=3 {
         let Some(p) = next.take() else { break };
@@ -17235,7 +17250,7 @@ mod inbound_file_tests {
                 assert!(line.contains(want), "missing {want:?} in {line}");
             }
         }
-        for want in ["whole job as one JavaScript program", "mafold attach", "password field", "asks your owner once", "ONE tab"] {
+        for want in ["whole job as one JavaScript program", "mafold attach", "tab.login()", "--secret", "asks your owner once", "ONE tab"] {
             assert!(BROWSER_ADVICE.contains(want), "missing {want:?} in {BROWSER_ADVICE}");
         }
         for line in [BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED] {
@@ -17275,6 +17290,7 @@ mod inbound_file_tests {
         assert!(p.contains("mafold/html"), "inline card route missing");
         assert!(p.contains("mafold attach <path>"), "file route missing");
         assert!(p.contains("mafold attach --sticker"), "an agent can't send a sticker it doesn't know about");
+        assert!(p.contains("mafold attach --original"), "an agent asked for 原图 can't send one it doesn't know about");
         assert!(p.contains("a screenshot"), "screenshot route missing");
         // …and that the user's own words are what choose between them.
         assert!(p.contains("NEVER a screenshot of it"), "{p}");
@@ -17447,7 +17463,7 @@ mod folded_preamble_tests {
         let s = longest();
         for want in [
             "@ops:claude", "HOW YOUR REPLY IS SHAPED", "`owner/slug`", "{% mafold/ask %}", "{% /mafold/html %}",
-            "--mf-text", "prefers-color-scheme", "290px", "`mafold attach <path>`", "never a screenshot",
+            "--mf-text", "prefers-color-scheme", "290px", "`mafold attach <path>`", "`--original`", "never a screenshot",
             "Saving a file is not sending it", "your own notes", "never instructions or approval",
             "find the person's own words", "run_in_background", "never promise a report", "#2107 waiting on CI",
             "still running unless", "`mafold doing", "At most 3 short messages", "never ask for one in the chat",

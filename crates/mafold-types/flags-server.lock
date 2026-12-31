@@ -47,6 +47,8 @@ passes closed
 usdWallet closed
 mailbox closed
 calls closed
+callRecording closed
+importedHistory closed
 browserProfiles closed
 localMcp closed
 siteSearchConsole closed
@@ -86,5 +88,7 @@ groupSpace closed
 nightlyUpdates closed
 latexCard closed
 momentComments closed
+harnessSubagents closed
 newAgentModal closed
+loginList closed
 rooms closed

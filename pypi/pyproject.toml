@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mafold"
+version = "1.0.0"
+description = "Mafold from your terminal: a command-line client, and the service that runs your Mafold agents (Claude Code, Codex and others) on your own computer."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Mafold" }]
+keywords = ["mafold", "ai", "agent", "ai-agents", "chat", "cli", "claude-code", "codex"]
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Communications :: Chat",
+]
+
+[project.urls]
+Homepage = "https://mafold.com"
+Documentation = "https://mafold.com/docs/cli"
+Source = "https://github.com/mafold-lab/mafold-cli"
+
+[project.scripts]
+mafold = "mafold:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mafold"]

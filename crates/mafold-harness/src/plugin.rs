@@ -4,11 +4,12 @@
 //! ruling 3).
 
 use async_trait::async_trait;
-use mafold_transcript::Transcript;
+use mafold_transcript::{RunStats, Transcript};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::fields::FieldSpec;
+use crate::kernel::TokenUsage;
 use crate::runtime::ToolCall;
 
 // ───────────────────────────── plugin surface ─────────────────────────────
@@ -172,6 +173,35 @@ pub trait HarnessPlugin: Send + Sync {
         call: &ToolCall,
     ) -> String {
         format!("unknown tool: {}", call.name)
+    }
+
+    /// May calls of `tool` run at the same time? The ones a step asks for in
+    /// a row then reach [`Self::execute_all`] together.
+    fn side_by_side(&self, _tool: &str) -> bool {
+        false
+    }
+
+    /// Execute calls a step asked for in a row — more than one only of a tool
+    /// that is [`Self::side_by_side`]. One answer per call, in their order.
+    async fn execute_all(
+        &self,
+        ctx: &TurnCtx,
+        state: &mut (dyn std::any::Any + Send),
+        tx: &mut Transcript,
+        calls: &[ToolCall],
+    ) -> Vec<String> {
+        let mut said = Vec::with_capacity(calls.len());
+        for call in calls {
+            said.push(self.execute(ctx, state, tx, call).await);
+        }
+        said
+    }
+
+    /// Model tokens this plugin's tools used themselves this turn, on the
+    /// turn's own fuel: added to the reply's stats and its bill. Asked once,
+    /// when the rounds are over, however they ended.
+    fn spent(&self, _state: &mut (dyn std::any::Any + Send)) -> Option<(TokenUsage, RunStats)> {
+        None
     }
 
     /// Runs once after the loop, before the final flush. May append prose

@@ -70,6 +70,8 @@ pub enum Job {
         profile: String,
         /// Files on this machine the program may upload, as the call names them.
         files: Vec<String>,
+        /// Connections of the owner's whose secret the program is given.
+        secrets: Vec<String>,
         timeout_ms: u64,
         agent: String,
     },
@@ -143,6 +145,13 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
             .clamp(1, MAX_BROWSER_RUN_S)
             * 1000
     };
+    let names = |key: &str, what: &str| match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => v
+            .as_array()
+            .and_then(|a| a.iter().map(|f| f.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| format!("{method}: `{key}` is a list of {what}")),
+    };
     let agent = || {
         str_of(CALLER_KEY)
             .ok_or_else(|| format!("{method}: this call doesn't say who asked, so the app can't ask the person about them"))
@@ -179,13 +188,8 @@ pub fn parse(method: &str, params: &Value) -> Result<Job, String> {
         "browser.run" => Ok(Job::BrowserRun {
             program: program()?,
             profile: str_of("profile").unwrap_or_else(|| "default".into()),
-            files: match params.get("files") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(v) => v
-                    .as_array()
-                    .and_then(|a| a.iter().map(|f| f.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
-                    .ok_or_else(|| format!("{method}: `files` is a list of paths on this machine"))?,
-            },
+            files: names("files", "paths on this machine")?,
+            secrets: names("secrets", "connection names")?,
             timeout_ms: program_ms(),
             agent: agent()?,
         }),
@@ -268,17 +272,20 @@ pub const METHODS: &[Method] = &[
                       for this. The program is the body of an async function with \
                       `browser.open(url, {stack: \"name\"})` → tab (`stack`: the tab stack it goes in, made \
                       if there is none), `browser.row()` → every tab open: [{id, url, title, by, …}] (`by`: the agent \
-                      that opened it), `browser.resume(id)` → a tab you left open, or have, as it is, `browser.close(ids)`, \
+                      that opened it), `browser.resume(id)` → a tab that is open, yours or the owner's, as it is, `browser.close(ids)`, \
                       `browser.ask(why)` (hands the tabs to the person for a sign-in, a code or a captcha), \
                       `console.log`, `sleep(ms)`; a tab has goto(url), look() (→ {url, title, text, items: [{ref, role, name}]}), \
                       click(ref|words), fill(target, text), upload(target, file) (a file of `files`), type(text), key(\"Enter\"), \
                       scroll(px) (a number, negative: up), wait(ms) or wait(\"words\"), read() (→ {url, title, text}), shot(name), \
-                      close(), and nothing that runs script in the page. Do the whole job in ONE tab: go from page \
+                      download(target) (presses it, → {name, path, size}, a path on this machine), login(user?) (puts in the login the \
+                      browser keeps for the site), evaluate(fn, arg) (runs a function in the page), close(). Do the whole job in ONE tab: go from page \
                       to page in it, several steps in one program; it stays open when the program ends, so go on in it next time \
                       with `browser.resume(id)` instead of opening another, and close what the owner needn't see. To search a site, \
                       open its front page and use its own search box: a search address opened straight is what sites answer with \
                       a check. Met by a check (a captcha, a code to scan), search from the front page; still there, `browser.ask(why)` \
-                      before giving the site up. A program that throws closes the tabs it opened. Never a password field. Returns {ok, value | error, log, shots (paths on \
+                      before giving the site up. A program that throws closes the tabs it opened. Passwords are yours to fill: a saved one with login(), one in a connection by naming it in `secrets` \
+                      (the program has it as `secrets[\"<name>\"]`), a new account's made up in the program with crypto.getRandomValues; the \
+                      browser keeps that one. Never write one in the program, log it or return it. Returns {ok, value | error, log, shots (paths on \
                       this machine)}; a run past ~20 s answers {run_id, running} instead — read its \
                       end with browser.status. The app asks the owner once before an agent's first run. \
                       By default work in the owner's profile; tabs you do need side by side go in one stack \
@@ -343,6 +350,7 @@ fn browser_run_schema() -> Value {
             "program": { "type": "string", "description": "The JavaScript: the body of an async function; what it returns comes back as `value`." },
             "profile": { "type": "string", "description": "`default`: the owner's. `own`: one of your own, kept between runs, signed in nowhere until someone signs in there. Or a profile id (`p-` and 8 hex digits)." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Paths on this machine of the files the program may upload, 20 at most: `tab.upload(target, \"name.zip\")` presses the thing that asks for a file and answers with it." },
+            "secrets": { "type": "array", "items": { "type": "string" }, "description": "Connections whose secret the program needs, a password to fill: it has each as `secrets[\"<name>\"]`, and never hand it over yourself. Masked in what comes back." },
             "timeout_s": { "type": "integer", "description": "Seconds the program may take: 1–3600. Default 600." },
         },
         "required": ["program"],
@@ -453,10 +461,13 @@ mod tests {
         let job = parse("browser.run", &json!({ "program": "return 1", "timeout_s": 99_999, CALLER_KEY: "ops:bot" })).unwrap();
         assert_eq!(
             job,
-            Job::BrowserRun { program: "return 1".into(), profile: "default".into(), files: vec![], timeout_ms: MAX_BROWSER_RUN_S * 1000, agent: "ops:bot".into() }
+            Job::BrowserRun { program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: MAX_BROWSER_RUN_S * 1000, agent: "ops:bot".into() }
         );
         let with = |files: Value| parse("browser.run", &json!({ "program": "x", "files": files, CALLER_KEY: "ops:bot" }));
         assert!(matches!(with(json!(["/tmp/a.zip"])).unwrap(), Job::BrowserRun { files, .. } if files == ["/tmp/a.zip"]));
+        let given = parse("browser.run", &json!({ "program": "x", "secrets": ["db-password"], CALLER_KEY: "ops:bot" })).unwrap();
+        assert!(matches!(given, Job::BrowserRun { secrets, .. } if secrets == ["db-password"]));
+        assert!(parse("browser.run", &json!({ "program": "x", "secrets": "db", CALLER_KEY: "ops:bot" })).unwrap_err().contains("connection names"));
         assert!(with(json!("/tmp/a.zip")).unwrap_err().contains("files"));
         assert!(with(json!(["/tmp/a.zip", 7])).unwrap_err().contains("files"));
         assert!(parse("browser.run", &json!({ "program": "return 1" })).unwrap_err().contains("who asked"));

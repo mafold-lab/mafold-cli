@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::BoxStream;
+use mafold_harness::subagents::TOOL as AGENT;
 use mafold_harness::{ChatEvent, ModelRuntime, ToolCall, TurnMsg};
 use mafold_transcript::{AgentEvent, RunStats};
 use serde_json::{json, Value};
@@ -72,6 +73,10 @@ const TOOL_TIMEOUT_MS: &str = "86400000";
 /// tools cut their own output; this only keeps Claude Code from cutting it a
 /// second time, at its default 25,000.
 const TOOL_OUTPUT_TOKENS: &str = "100000";
+
+/// How long a step waits for the rest of the subagents Claude's message asked
+/// for, once the first is called and the message is whole.
+const GATHER: Duration = Duration::from_secs(2);
 
 /// Claude Code's effort tiers (`claude --help`): anything else the agent
 /// carries is another fuel's and stays off the command line.
@@ -225,12 +230,20 @@ impl ModelRuntime for ClaudeEngine {
             let Some(p) = guard.as_mut() else { return };
             p.seen = messages.len();
             let mut step = Step::default();
+            // Since when Claude's message is whole and subagents it asked for
+            // are still to be called ([`Proc::awaits_more`]).
+            let mut gathering: Option<tokio::time::Instant> = None;
             loop {
                 // A call is taken only once the message that asked for it has
                 // been read: the call comes over the bridge, the message over
                 // stdout, and the call can win that race — taken first, it
                 // ended the step before the words in front of it.
-                if p.held.iter().any(|c| p.asked(c)) {
+                let more = p.awaits_more(&step);
+                if more && step.over() {
+                    gathering.get_or_insert_with(|| tokio::time::Instant::now() + GATHER);
+                }
+                let gathered = gathering.is_some_and(|by| tokio::time::Instant::now() >= by);
+                if p.held.iter().any(|c| p.asked(c)) && (!more || gathered) {
                     let mut calls = Vec::new();
                     while let Ok(more) = p.calls.try_recv() {
                         p.held.push_back(more);
@@ -251,6 +264,7 @@ impl ModelRuntime for ClaudeEngine {
                         biased;
                         line = p.out.recv() => Next::Line(line),
                         Some(call) = p.calls.recv() => Next::Call(call),
+                        _ = tokio::time::sleep_until(gathering.unwrap_or_else(tokio::time::Instant::now)), if gathering.is_some() && !gathered => Next::Gathered,
                     },
                 };
                 match next {
@@ -273,6 +287,7 @@ impl ModelRuntime for ClaudeEngine {
                         return;
                     }
                     Next::Call(call) => p.held.push_back(call),
+                    Next::Gathered => {}
                 }
             }
         })
@@ -282,6 +297,8 @@ impl ModelRuntime for ClaudeEngine {
 enum Next {
     Line(Option<Value>),
     Call(McpCall),
+    /// Waited [`GATHER`] for the rest of a message's subagents.
+    Gathered,
 }
 
 /// One running `claude` and what it waits on.
@@ -335,6 +352,14 @@ impl Proc {
     /// Has Claude's message asking for `call` been read?
     fn asked(&self, call: &McpCall) -> bool {
         self.uses.iter().any(|u| u.name == call.name)
+    }
+
+    /// A subagent is called and others of the same message aren't yet:
+    /// `claude` starts the first while it still writes the next, and the
+    /// kernel runs at the same time only what one step brings it.
+    fn awaits_more(&self, step: &Step) -> bool {
+        let called = self.held.iter().filter(|c| c.name == AGENT && self.asked(c)).count();
+        called > 0 && (!step.over() || self.uses.iter().filter(|u| u.name == AGENT).count() > called)
     }
 
     /// `call` waits on the kernel now: the tool use it is (matched by name and
@@ -441,6 +466,12 @@ enum Out {
 }
 
 impl Step {
+    /// Claude's message is whole: every tool it asks for has been read. A
+    /// step that made no request goes on with a message that already was.
+    fn over(&self) -> bool {
+        !self.requested || self.stop_reason.is_some()
+    }
+
     /// Read one line of `claude`'s output.
     fn read(&mut self, v: &Value, uses: &mut Vec<Use>, session: &Mutex<Option<String>>) -> Vec<Out> {
         // A subagent's lines carry the tool use they belong to; this `claude`
@@ -991,7 +1022,14 @@ fn mcp_tool(t: &Value) -> Option<Value> {
         Value::Object(o) if !o.is_empty() => Value::Object(o.clone()),
         _ => json!({ "type": "object", "properties": {} }),
     };
-    Some(json!({ "name": name, "description": f["description"].as_str().unwrap_or(""), "inputSchema": schema }))
+    let mut tool = json!({ "name": name, "description": f["description"].as_str().unwrap_or(""), "inputSchema": schema });
+    // `claude` runs an MCP tool's calls one after another unless the tool says
+    // it only reads. That is all it does with the hint here: the kernel runs
+    // the call, and `--allowedTools` already lets every kernel tool through.
+    if name == AGENT {
+        tool["annotations"] = json!({ "readOnlyHint": true });
+    }
+    Some(tool)
 }
 
 // ───────────────────────────── the bridge ─────────────────────────────
@@ -1168,6 +1206,13 @@ mod tests {
 
     /// The opening message: the turn's data, the conversation so far only for
     /// a `claude` that starts without it, then the turn's words.
+    #[test]
+    fn only_subagents_are_marked_to_run_side_by_side() {
+        let tool = |name: &str| mcp_tool(&json!({ "type": "function", "function": { "name": name, "parameters": {} } })).unwrap();
+        assert_eq!(tool(AGENT)["annotations"]["readOnlyHint"], true);
+        assert!(tool("Bash").get("annotations").is_none());
+    }
+
     #[test]
     fn the_opening_message_tells_a_fresh_claude_the_conversation_so_far() {
         let messages = vec![

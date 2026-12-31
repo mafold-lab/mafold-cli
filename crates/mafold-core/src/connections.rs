@@ -1854,6 +1854,7 @@ mod tests {
                 program: "return 1".into(),
                 profile: "default".into(),
                 files: vec![],
+                secrets: vec![],
                 timeout_ms: crate::computer::BROWSER_RUN_S * 1000,
                 agent: "ops:helper".into(),
             }]

@@ -29,6 +29,10 @@ use tokio::io::AsyncReadExt;
 const BASH_DEFAULT: Duration = Duration::from_secs(120);
 const BASH_MAX: Duration = Duration::from_secs(600);
 
+/// `Bash` can detach a command for good (`bash_hook::start`) — on Windows the
+/// background worker belongs to Claude Code's hook, so not there yet.
+const BACKGROUND: bool = cfg!(unix);
+
 /// The most of one tool's output the model is handed; a longer one loses its
 /// middle, never its end (where the error usually is).
 const OUTPUT_CAP: usize = 30_000;
@@ -63,11 +67,20 @@ pub struct Computer {
     /// seat without its fuel, where the turn is, the reply being written.
     env: Vec<(String, String)>,
     proc: super::TurnProc,
+    /// Folders outside `workdir` that `Read`, `Write` and `Edit` may also
+    /// reach, by absolute path: the agent's own memory (`instructions`).
+    also: Vec<PathBuf>,
 }
 
 impl Computer {
     pub fn new(workdir: PathBuf, env: Vec<(String, String)>, proc: super::TurnProc) -> Self {
-        Self { workdir, env, proc }
+        Self { workdir, env, proc, also: Vec::new() }
+    }
+
+    /// See [`Computer::also`].
+    pub fn with_also(mut self, also: Vec<PathBuf>) -> Self {
+        self.also = also;
+        self
     }
 }
 
@@ -222,7 +235,7 @@ impl HarnessPlugin for Computer {
         vec![format!(
             "## This computer\n\
              You are working on your owner's computer ({os}), in the folder `{dir}`.\n\
-             - `Bash` runs a command there in `{name}`: up to 10 minutes (`timeout`, in milliseconds; 2 minutes when not given).\n\
+             - `Bash` runs a command there in `{name}`: up to 10 minutes (`timeout`, in milliseconds; 2 minutes when not given).{background}\n\
              {note}\
              - `Read`, `Write` and `Edit` work on files inside that folder; `Glob` finds files in it by name and `Grep` searches what they say. Paths are relative to the folder, and anything outside it is refused — except that `Read` also opens the files people send you, at the paths their message names.\n\
              - `Read` on a picture (PNG, JPEG, GIF, WebP, BMP) shows it to you: look at it yourself rather than working around it with OCR or pixel counts.\n\
@@ -231,6 +244,11 @@ impl HarnessPlugin for Computer {
             dir = self.workdir.display(),
             name = sh.name,
             note = sh.note,
+            background = if BACKGROUND {
+                " Anything longer — a build, a release, a watch on CI — goes in the background (`run_in_background`): it runs on after this turn, however long it takes."
+            } else {
+                ""
+            },
         )]
     }
 
@@ -250,8 +268,9 @@ impl HarnessPlugin for Computer {
                     "type": "object",
                     "properties": {
                         "command": { "type": "string", "description": "The command to run." },
-                        "timeout": { "type": "number", "description": "Milliseconds before it is stopped (default 120000, at most 600000)." },
-                        "description": { "type": "string", "description": "What it does, in a few words." }
+                        "timeout": { "type": "number", "description": "Milliseconds before it is stopped (default 120000, at most 600000; in the background, only when given)." },
+                        "description": { "type": "string", "description": "What it does, in a few words." },
+                        "run_in_background": { "type": "boolean", "description": "Detach it: it runs on after this turn, its output goes to a log, and how it ended comes back to you in a later turn." }
                     },
                     "required": ["command"]
                 }),
@@ -350,8 +369,8 @@ impl HarnessPlugin for Computer {
                 (Said::Text(text), failed)
             }
             name @ ("Read" | "Write" | "Edit" | "Glob" | "Grep") => {
-                let (name, dir) = (name.to_string(), self.workdir.clone());
-                tokio::task::spawn_blocking(move || files(&name, &dir, &input))
+                let (name, dir, also) = (name.to_string(), self.workdir.clone(), self.also.clone());
+                tokio::task::spawn_blocking(move || files(&name, &dir, &also, &input))
                     .await
                     .unwrap_or_else(|e| (Said::Text(format!("the tool stopped: {e}")), true))
             }
@@ -470,6 +489,9 @@ impl Computer {
         let Some(command) = input["command"].as_str().filter(|c| !c.trim().is_empty()) else {
             return ("`Bash` needs a `command`.".into(), true);
         };
+        if input["run_in_background"].as_bool() == Some(true) {
+            return self.detach(command, input["timeout"].as_f64());
+        }
         let limit = input["timeout"]
             .as_f64()
             .filter(|ms| *ms > 0.0)
@@ -477,6 +499,39 @@ impl Computer {
             .unwrap_or(BASH_DEFAULT)
             .min(BASH_MAX);
         self.run_in(shell(), command, limit).await
+    }
+
+    /// `command` detached into its own session, as Claude Code's background
+    /// `Bash` is (`bash_hook::start`): registered for this surface, so the
+    /// daemon watches it after the turn and brings back how it ended, and
+    /// capped at `timeout_ms` only when the model gave one.
+    fn detach(&self, command: &str, timeout_ms: Option<f64>) -> (String, bool) {
+        if !BACKGROUND {
+            return ("Nothing runs in the background on this computer: run it in the foreground (up to 10 minutes).".into(), true);
+        }
+        let surface = self.env.iter().rev().find(|(k, _)| k == "MAFOLD_SURFACE").map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
+        let tag = crate::bash_hook::registry_tag(surface);
+        let timeout_secs = timeout_ms.filter(|ms| *ms > 0.0).map(|ms| ((ms / 1000.0) as u64).max(1));
+        let prepare = |cmd: &mut std::process::Command| {
+            for (k, _) in std::env::vars_os() {
+                let k = k.to_string_lossy();
+                if SCRUB.iter().any(|p| k.starts_with(p)) {
+                    cmd.env_remove(k.as_ref());
+                }
+            }
+            if let Some(path) = super::path_with_own_bin() {
+                cmd.env("PATH", path);
+            }
+            for (k, v) in &self.env {
+                cmd.env(k, v);
+            }
+        };
+        let cwd = self.workdir.to_string_lossy();
+        match crate::bash_hook::start(command, timeout_secs, &cwd, &tag, crate::bgtasks::events_on(), &prepare) {
+            Ok(told) => (told, false),
+            Err(Some(why)) => (why, true),
+            Err(None) => ("Couldn't start it in the background (the task registry under ~/.mafold/bgtasks wouldn't take it): run it in the foreground.".into(), true),
+        }
     }
 
     /// `command` run in `sh` in the folder, stopped at `limit`: what it
@@ -639,6 +694,16 @@ pub fn resolve(workdir: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// [`resolve`] in `workdir`, or — for an absolute path — in one of `also`.
+fn resolve_in(workdir: &Path, also: &[PathBuf], raw: &str) -> Result<PathBuf, String> {
+    resolve(workdir, raw).or_else(|outside| {
+        if !Path::new(raw.trim()).is_absolute() {
+            return Err(outside);
+        }
+        also.iter().find_map(|root| resolve(root, raw).ok()).ok_or(outside)
+    })
+}
+
 /// `.` dropped and `..` applied, without asking the filesystem.
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -667,11 +732,11 @@ pub(crate) enum Said {
 }
 
 /// One of the file tools, run off the async runtime.
-fn files(name: &str, workdir: &Path, input: &Value) -> (Said, bool) {
+fn files(name: &str, workdir: &Path, also: &[PathBuf], input: &Value) -> (Said, bool) {
     let r = match name {
-        "Read" => read(workdir, &crate::agent::attachments_dir(), input),
-        "Write" => write(workdir, input).map(Said::Text),
-        "Edit" => edit(workdir, input).map(Said::Text),
+        "Read" => read(workdir, also, &crate::agent::attachments_dir(), input),
+        "Write" => write(workdir, also, input).map(Said::Text),
+        "Edit" => edit(workdir, also, input).map(Said::Text),
         "Glob" => glob(workdir, input).map(Said::Text),
         "Grep" => grep(workdir, input).map(Said::Text),
         other => Err(format!("unknown tool: {other}")),
@@ -695,9 +760,9 @@ fn looks_binary(bytes: &[u8]) -> bool {
 /// open, by the absolute path the message named. The prompt sends the model
 /// there; refusing it, the agent could only reach a photo it was sent through
 /// `Bash`.
-fn read(workdir: &Path, received: &Path, input: &Value) -> Result<Said, String> {
+fn read(workdir: &Path, also: &[PathBuf], received: &Path, input: &Value) -> Result<Said, String> {
     let raw = arg(input, "file_path")?;
-    let path = resolve(workdir, raw).or_else(|outside| {
+    let path = resolve_in(workdir, also, raw).or_else(|outside| {
         if Path::new(raw.trim()).is_absolute() {
             resolve(received, raw).map_err(|_| outside)
         } else {
@@ -792,10 +857,10 @@ pub(crate) fn picture(raw: &str, bytes: &[u8]) -> Option<Said> {
     })
 }
 
-fn write(workdir: &Path, input: &Value) -> Result<String, String> {
+fn write(workdir: &Path, also: &[PathBuf], input: &Value) -> Result<String, String> {
     let raw = arg(input, "file_path")?;
     let content = arg(input, "content")?;
-    let path = resolve(workdir, raw)?;
+    let path = resolve_in(workdir, also, raw)?;
     if path.is_dir() {
         return Err(format!("`{raw}` is a folder."));
     }
@@ -812,7 +877,7 @@ fn write(workdir: &Path, input: &Value) -> Result<String, String> {
     ))
 }
 
-fn edit(workdir: &Path, input: &Value) -> Result<String, String> {
+fn edit(workdir: &Path, also: &[PathBuf], input: &Value) -> Result<String, String> {
     let raw = arg(input, "file_path")?;
     let old = arg(input, "old_string")?;
     let new = arg(input, "new_string")?;
@@ -823,7 +888,7 @@ fn edit(workdir: &Path, input: &Value) -> Result<String, String> {
     if old == new {
         return Err("`old_string` and `new_string` are the same; nothing to change.".into());
     }
-    let path = resolve(workdir, raw)?;
+    let path = resolve_in(workdir, also, raw)?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("can't read `{raw}`: {e}"))?;
     let n = text.matches(old).count();
     let replaced = match (n, all) {
@@ -1067,6 +1132,67 @@ mod tests {
         assert!(failed);
     }
 
+    /// `run_in_background` detaches the command the way Claude Code's hook
+    /// does: registered under the turn's surface for the daemon to watch,
+    /// in the folder, with the turn's env — and reaped when it ends, so the
+    /// watcher's `kill(pid, 0)` doesn't take a zombie for a running task.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_command_outlives_the_call_and_is_registered() {
+        let registry = crate::bgtasks::TEST_REGISTRY
+            .get_or_init(|| {
+                let d = std::env::temp_dir().join(format!("mf-bgwatch-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            })
+            .clone();
+        let dir = folder("background");
+        let tag = format!("conv-{}__chan__bot", uuid::Uuid::new_v4().simple());
+        let c = Computer::new(dir.clone(), vec![("MAFOLD_SURFACE".into(), tag.clone())], super::super::TurnProc::default());
+        let started = std::time::Instant::now();
+        let (text, failed, events) = run(
+            &c,
+            "Bash",
+            json!({ "command": "sleep 1; echo \"$MAFOLD_SURFACE\" > done.txt", "run_in_background": true }),
+        )
+        .await;
+        assert!(!failed, "{text}");
+        assert!(text.contains("Background task detached"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(1), "the call returns before the command ends");
+        assert!(
+            matches!(&events[0], AgentEvent::ToolCall { input, .. } if input["run_in_background"] == true),
+            "the card says it went to the background (the daemon counts it): {events:?}"
+        );
+        let mine: Vec<String> = std::fs::read_dir(&registry)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with(&format!("{tag}.")))
+            .collect();
+        for ext in ["sh", "log", "meta", "pid"] {
+            assert!(mine.iter().any(|n| n.ends_with(&format!(".{ext}"))), "no .{ext}: {mine:?}");
+        }
+        let pid: i32 = std::fs::read_to_string(registry.join(mine.iter().find(|n| n.ends_with(".pid")).unwrap()))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let wrote = dir.join("done.txt");
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !wrote.exists() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&wrote).unwrap().trim(), tag, "in the folder, with the turn's env");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: a plain probe of a pid this test started.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "ended and reaped, not a zombie");
+        for n in mine {
+            let _ = std::fs::remove_file(registry.join(n));
+        }
+    }
+
     /// Ended at the timeout, not once its pipes had been waited on: those
     /// stay open while it runs, and it ran on for another five seconds
     /// (`win_bash_timeout_ends_what_it_started` caught it, 12-12).
@@ -1285,7 +1411,7 @@ mod tests {
         let mut jpg = Vec::new();
         image::DynamicImage::new_rgb8(4000, 1000).write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
         std::fs::write(dir.join("wide.jpg"), &jpg).unwrap();
-        let Ok(Said::Picture { note, parts }) = read(&dir, &dir, &json!({ "file_path": "wide.jpg" })) else { panic!("a picture") };
+        let Ok(Said::Picture { note, parts }) = read(&dir, &[], &dir, &json!({ "file_path": "wide.jpg" })) else { panic!("a picture") };
         assert_eq!(note, "Looked at wide.jpg (4000×1000, shown at 1568×392).");
         let url = parts[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"), "{}", &url[..40]);
@@ -1304,14 +1430,14 @@ mod tests {
         let elsewhere = folder("sent-elsewhere");
         std::fs::write(elsewhere.join("secret.txt"), "no").unwrap();
         let path = sent.join("note.txt");
-        let Ok(Said::Text(t)) = read(&dir, &sent, &json!({ "file_path": path.to_string_lossy() })) else { panic!("opened") };
+        let Ok(Said::Text(t)) = read(&dir, &[], &sent, &json!({ "file_path": path.to_string_lossy() })) else { panic!("opened") };
         assert_eq!(t, "     1\thello\n");
-        let Err(why) = read(&dir, &sent, &json!({ "file_path": "note.txt" })) else { panic!("relative is the folder's") };
+        let Err(why) = read(&dir, &[], &sent, &json!({ "file_path": "note.txt" })) else { panic!("relative is the folder's") };
         assert!(why.contains("can't read"), "{why}");
-        let Err(why) = read(&dir, &sent, &json!({ "file_path": elsewhere.join("secret.txt").to_string_lossy() })) else { panic!("refused") };
+        let Err(why) = read(&dir, &[], &sent, &json!({ "file_path": elsewhere.join("secret.txt").to_string_lossy() })) else { panic!("refused") };
         assert!(why.contains("outside the working folder"), "{why}");
         let up = format!("{}/../{}/secret.txt", sent.display(), elsewhere.file_name().unwrap().to_string_lossy());
-        assert!(read(&dir, &sent, &json!({ "file_path": up })).is_err(), "`..` never climbs out of it");
+        assert!(read(&dir, &[], &sent, &json!({ "file_path": up })).is_err(), "`..` never climbs out of it");
     }
 
     #[tokio::test]

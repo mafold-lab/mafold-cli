@@ -34,7 +34,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -42,7 +42,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use mafold_core::mafold_types::steer::{mailbox, Part};
 use mafold_harness::kernel::{self, Keep, Live};
-use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, OpenAiResponsesRuntime, PersonaPlugin, RelayedOpenAiRuntime, Tools, TurnCtx};
+use mafold_harness::subagents::{Lent, MakeRuntime, FLAG as SUBAGENTS_FLAG};
+use mafold_harness::{AnthropicRuntime, HarnessPlugin, OpenAiCompatRuntime, OpenAiResponsesRuntime, PersonaPlugin, RelayedOpenAiRuntime, Subagents, Tools, TurnCtx};
 use mafold_transcript::Tap;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
@@ -99,6 +100,11 @@ const KEEP_CHARS: usize = 400_000;
 /// A tool's output in an EARLIER exchange is kept to this much; the current
 /// exchange keeps everything.
 const OLD_RESULT_CHARS: usize = 4_000;
+
+/// A step that read this many tokens has the turn's older part summarized
+/// before the next one (`mafold_harness::compact`) — below every window the
+/// fuels here run on but DeepSeek's, whose refusal compacts it instead.
+const COMPACT_AT: u64 = 150_000;
 
 /// How often a working turn says it is alive while nothing streams.
 const PULSE_EVERY: Duration = Duration::from_secs(1);
@@ -173,6 +179,7 @@ impl Fuel {
             (get(crate::fuel::OWN_KEY_ENV), get(crate::fuel::OWN_KEY_BASE_ENV), get(crate::fuel::OWN_KEY_FORMAT_ENV))
         {
             let format = if format.eq_ignore_ascii_case("anthropic") { KeyFormat::Anthropic } else { KeyFormat::OpenAi };
+            let base = dev_base(env, "MAFOLD_DEV_KEY_BASE").unwrap_or(base);
             return Some(Fuel::Key { format, key, base: base.trim_end_matches('/').to_string() });
         }
         let key = env
@@ -264,10 +271,20 @@ impl Wallet {
     }
 }
 
-/// Debug builds only: `MAFOLD_DEV_WALLET_BASE` / `MAFOLD_DEV_GO_BASE` (the
-/// turn's, else the daemon's) point the wallet at a local router, Go at a
-/// local stand-in. A release build never sends a key anywhere but where it
-/// belongs: the base the API minted a reply key for, and Go's own door.
+/// Does the turn have subagents: the flag, or in a debug build the turn's own
+/// [`DEV_SUBAGENTS_ENV`] (flags are the whole process's, so a test that set
+/// one would set it for every test beside it).
+fn subagents_on(env: &[(String, String)]) -> bool {
+    crate::flags::enabled(SUBAGENTS_FLAG) || (cfg!(debug_assertions) && env.iter().any(|(k, v)| k == DEV_SUBAGENTS_ENV && v == "1"))
+}
+
+const DEV_SUBAGENTS_ENV: &str = "MAFOLD_DEV_SUBAGENTS";
+
+/// Debug builds only: `MAFOLD_DEV_WALLET_BASE` / `MAFOLD_DEV_GO_BASE` /
+/// `MAFOLD_DEV_KEY_BASE` (the turn's, else the daemon's) point the wallet at a
+/// local router, Go and the owner's own key at a local stand-in. A release
+/// build never sends a key anywhere but where it belongs: the base the API
+/// minted a reply key for, Go's own door, the Base URL the owner typed.
 fn dev_base(env: &[(String, String)], var: &str) -> Option<String> {
     if !cfg!(debug_assertions) {
         return None;
@@ -552,8 +569,27 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // (`turn.guest`) and is given none of the computer's tools below.
     let guest = mount.guest;
     let ts_entry = crate::flags::enabled(ts_loop::FLAG).then(|| ts_loop::entry(&workdir)).flatten();
+    // What a subagent carries (flag `harnessSubagents`): the project's
+    // instructions and this computer, and of the rest what only looks.
+    let mut lent: Vec<Arc<dyn HarnessPlugin>> = Vec::new();
     if !guest {
-        plugins.push(Arc::new(Computer::new(PathBuf::from(&workdir), shell_env.clone(), proc.clone())));
+        // What Claude Code would read first: the project's instructions and
+        // the agent's memory, which `Read`/`Write`/`Edit` reach in place.
+        let read = super::instructions::Instructions::read(std::path::Path::new(&workdir), &env);
+        let memory = read.memory_folder();
+        let files = read.files_only();
+        if !files.is_empty() {
+            lent.push(Arc::new(files));
+        }
+        // A process of its own to report: several run at once, and the turn's
+        // names one ([`super::TurnProc`]).
+        lent.push(Arc::new(Computer::new(PathBuf::from(&workdir), shell_env.clone(), super::TurnProc::default())));
+        if !read.is_empty() {
+            plugins.push(Arc::new(read));
+        }
+        plugins.push(Arc::new(
+            Computer::new(PathBuf::from(&workdir), shell_env.clone(), proc.clone()).with_also(memory.into_iter().collect()),
+        ));
     }
     // …and, whoever is speaking, what the server adds: searching the web and
     // reading a page, on the owner's wallet (`server_tools`) — but on a plan
@@ -564,11 +600,14 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     let own_search = matches!(engine, Engine::Codex(..) | Engine::Claude(_)) || key_searches;
     if key_searches {
         plugins.push(Arc::new(PersonaPlugin::new(KEY_SEARCH)));
+        lent.push(Arc::new(PersonaPlugin::new(KEY_SEARCH)));
     }
     if let Some(client) = client.as_ref().filter(|_| uuid::Uuid::parse_str(&draft).is_ok()) {
         if !(guest && own_search) {
             if let Some(server) = server_tools::ServerTools::ask(client, &draft, !own_search, !guest, copies.to_path_buf()).await {
-                plugins.push(Arc::new(server));
+                let server: Arc<dyn HarnessPlugin> = Arc::new(server);
+                lent.push(Arc::new(Lent(server.clone())));
+                plugins.push(server);
             }
         }
         // …and on a Codex plan, pictures drawn on it, as a Cloud agent on
@@ -585,8 +624,51 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
     // Connections and let this agent use (flag `localMcp`): Rhino's, Blender's.
     if let Some(client) = client.as_ref().filter(|_| !guest && crate::flags::enabled(local_mcp::FLAG)) {
         if let Some(servers) = local_mcp::LocalMcp::ask(client).await {
-            plugins.push(Arc::new(servers));
+            let servers: Arc<dyn HarnessPlugin> = Arc::new(servers);
+            lent.push(Arc::new(Lent(servers.clone())));
+            plugins.push(servers);
         }
+    }
+    // Not on a guest's turn, which has nothing of the computer to hand on.
+    // What they run on is the turn's own runtime, known once the turn is built
+    // — but on Claude Code a `claude` of its own each, since one process holds
+    // one conversation.
+    let shared: Arc<OnceLock<Arc<dyn mafold_harness::ModelRuntime>>> = Arc::default();
+    if !guest && subagents_on(&env) {
+        let runtime: MakeRuntime = match &engine {
+            Engine::Claude(model) => {
+                let spawn = claude_fuel::Spawn {
+                    workdir: PathBuf::from(&workdir),
+                    env: env.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    resume: None,
+                    history: 0..0,
+                    words: Value::Null,
+                    exe: claude_fuel::bridge_exe(&env),
+                    guest,
+                };
+                Arc::new(move |messages: &[Value]| {
+                    let end = messages.len().saturating_sub(1);
+                    Arc::new(ClaudeEngine::new(claude_fuel::Spawn {
+                        history: end..end,
+                        words: messages.last().cloned().unwrap_or_default(),
+                        ..spawn.clone()
+                    })) as Arc<dyn mafold_harness::ModelRuntime>
+                })
+            }
+            _ => {
+                let shared = shared.clone();
+                Arc::new(move |_: &[Value]| shared.get().expect("the turn's runtime is set before it runs").clone())
+            }
+        };
+        plugins.push(Arc::new(Subagents {
+            runtime,
+            plugins: lent,
+            model: None,
+            fallback: None,
+            compact_at: (!matches!(engine, Engine::Claude(_))).then_some(COMPACT_AT),
+        }));
     }
     let ctx = TurnCtx {
         bot: agent.clone(),
@@ -651,6 +733,8 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         }
     };
 
+    let _ = shared.set(runtime.clone());
+
     // Stop: the daemon's `notify_one` leaves a permit, so one pressed before
     // this point still counts.
     let (stopped_tx, stopped_rx) = watch::channel(false);
@@ -693,6 +777,8 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
         bill: None,
         tap: Some(tap),
         keep: Some(keep),
+        // On Claude Code, `claude` keeps the context and compacts it itself.
+        compact: on_claude.is_none().then_some(mafold_harness::Compact { from: kept_from, at_tokens: COMPACT_AT }),
     };
 
     let mut outcome = TurnOutcome { session: Some(session.clone()), ..Default::default() };
@@ -1337,6 +1423,82 @@ export default harness({
         let roles: Vec<&str> = third["messages"].as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "user"]);
         assert_eq!(third["messages"][1]["content"], "what's in hello.txt?");
+    }
+
+    /// `Agent`: a subagent works in the same folder with the computer's tools,
+    /// and only what it concluded reaches the main agent.
+    #[tokio::test]
+    async fn a_subagent_works_in_the_folder_and_brings_back_its_conclusion() {
+        let work = folder("sub");
+        std::fs::write(work.join("CLAUDE.md"), "House rule: measure twice.").unwrap();
+        std::fs::write(work.join("hello.txt"), "the parcel is in locker 42").unwrap();
+        let (base, bodies) = model(vec![
+            runs("a1", "Agent", json!({ "description": "Find the locker", "prompt": "Which locker does hello.txt name?" })),
+            runs("b1", "Bash", json!({ "command": "cat hello.txt" })),
+            says("Locker 42 (hello.txt)."),
+            says("It's 42."),
+        ])
+        .await;
+        let mut env = wallet(&base);
+        env.push((DEV_SUBAGENTS_ENV.into(), "1".into()));
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (out, events) = drive(turn(&work, &surface(&tag), None, "where's my parcel?", env)).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::SubagentStep { parent, text } if parent == "a1" && text.contains("cat hello.txt"))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "Bash")), "its command is not the main agent's");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolResult { id, text } if id == "a1" && text == "Locker 42 (hello.txt).")));
+
+        let bodies = bodies.lock().unwrap();
+        let tools = |b: &Value| -> Vec<String> { b["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect() };
+        assert_eq!(tools(&bodies[0]).last().unwrap(), "Agent");
+        assert_eq!(tools(&bodies[1]), ["Bash", "Read", "Write", "Edit", "Glob", "Grep"], "it starts none of its own");
+        let system = bodies[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("You are a subagent") && system.contains("measure twice") && !system.contains("You are Probe."), "{system}");
+        assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 2, "nothing of the conversation");
+        let main = bodies[3]["messages"].as_array().unwrap();
+        assert_eq!(main.last().unwrap()["content"], "Locker 42 (hello.txt).");
+        assert!(!main.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("the parcel is in locker"))), "what it read stays with it");
+    }
+
+    /// The real thing on Claude Code: three subagents asked for in one message,
+    /// each a `claude` of its own, overlap in time. By hand, as the test below:
+    /// `cargo build && cargo test real_claude_runs_subagents -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "runs the real claude on this computer's login"]
+    async fn a_real_claude_runs_subagents_side_by_side() {
+        let exe = crate::platform::current_exe().unwrap().parent().unwrap().parent().unwrap().join("mafold");
+        assert!(exe.exists(), "build the debug mafold first: {}", exe.display());
+        let work = folder("cc-sub");
+        for (name, n) in [("a", 11), ("b", 22), ("c", 33)] {
+            std::fs::write(work.join(format!("{name}.txt")), format!("the number is {n}")).unwrap();
+        }
+        let env = vec![
+            (crate::fuel::FUEL_ENV.to_string(), crate::fuel::CLAUDE.to_string()),
+            ("MAFOLD_DEV_BRIDGE_EXE".to_string(), exe.to_string_lossy().into_owned()),
+            (DEV_SUBAGENTS_ENV.to_string(), "1".to_string()),
+        ];
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let mut t = turn(&work, &surface(&tag), None, "Start three subagents with your Agent tool, all in one message: one each for a.txt, b.txt and c.txt. Tell each to run exactly this with Bash, once, with its own letter X: `date +%s.%N >> X.log; sleep 8; cat X.txt; date +%s.%N >> X.log` and report the number it printed. Then tell me the sum of the three numbers.", env);
+        t.model = Some("sonnet".into());
+        let (out, events) = drive(t).await;
+        for e in events.iter().filter(|e| !matches!(e, AgentEvent::Pulse { .. })) {
+            println!("{e:?}");
+        }
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let said: String = events.iter().filter_map(|e| match e { AgentEvent::Text(t) => Some(t.as_str()), _ => None }).collect();
+        assert!(said.contains("66"), "{said}");
+        let spans: Vec<(f64, f64)> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                let log = std::fs::read_to_string(work.join(format!("{n}.log"))).unwrap();
+                let at: Vec<f64> = log.lines().map(|l| l.trim().parse().unwrap()).collect();
+                (at[0], *at.last().unwrap())
+            })
+            .collect();
+        println!("spans {spans:?}");
+        let last_start = spans.iter().map(|s| s.0).fold(f64::MIN, f64::max);
+        let first_end = spans.iter().map(|s| s.1).fold(f64::MAX, f64::min);
+        assert!(last_start < first_end, "they ran one after another: {spans:?}");
     }
 
     /// A stand-in `claude` (a script) for the engine's plumbing, no login

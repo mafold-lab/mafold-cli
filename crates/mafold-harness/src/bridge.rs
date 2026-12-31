@@ -349,6 +349,11 @@ pub async fn serve(
     if executed == 0 && !spoke && tx.content().trim().is_empty() {
         return Err(mafold_transcript::failure::empty_reply(model.as_deref().unwrap_or("the model")));
     }
+    for (p, state) in plugins.iter().zip(states.iter_mut()) {
+        if let Some((_, ran)) = p.spent(state.as_mut()) {
+            stats.absorb(&ran);
+        }
+    }
     stats.tool_calls = Some(executed);
     tx.push(&AgentEvent::Stats(stats));
     tx.push(&AgentEvent::Done { duration_ms: Some(started.elapsed().as_secs_f64() * 1000.0), cost_usd: None, tokens: None });

@@ -29,12 +29,13 @@ pub enum ComputerCmd {
     /// Write the whole job as one program and hand it over once: what it logs
     /// is printed as it comes, each `shot` is saved as a .jpg (the path is
     /// printed), and what it returns is printed last, as `result: <JSON>`. The
-    /// app asks your owner once for each app, in its own dialog. The apps you
-    /// open are moved to a hidden screen of your own while you work and put back
-    /// when you end, so your owner's screen stays theirs; Mafold's icon in the
-    /// menu bar says you are at work, with Take over and Stop. An app your owner
-    /// is in when you open it stays where it is.
-    /// Ctrl-C stops the program. One program at a time.
+    /// app asks your owner once for each app. The apps you open are moved to a
+    /// screen of your own that they don't see while you work and put back when
+    /// you end, so your owner's screen stays theirs; Mafold's icon in the menu
+    /// bar says you are at work, with Take over and Stop. That goes for every
+    /// app, one they have open or are in as well: never worked in where it was.
+    /// One another agent is working in is yours when that one ends.
+    /// Ctrl-C stops the program. Up to three programs run at once.
     ///
     /// The first time, your owner turns on two macOS settings, and macOS may
     /// restart Mafold for them: wait, the program starts again from the top
@@ -47,7 +48,7 @@ pub enum ComputerCmd {
     ///                            says so), "look" (terminals: seen, not touched) or "no" (password managers,
     ///                            System Settings, Mafold itself)
     ///   computer.screen(where)   before the first open, only if your owner asked for it: 2 or 3 works on that
-    ///                            monitor of theirs, "here" leaves each window where it is
+    ///                            monitor of theirs
     ///   computer.ask(why)        hand the app to your owner for a step only they do (a password, a code) and
     ///                            wait until they hand it back
     ///   console.log(...)         printed here
@@ -130,7 +131,7 @@ pub async fn run(cmd: ComputerCmd, client: &Client) -> Result<()> {
             if crate::turnenv::skill_plugins().is_some() {
                 bail!("this turn is a guest's: the apps here are your owner's, so only their turns use them");
             }
-            run_here(client, Lent::Computer, program, "default".into(), Vec::new(), timeout, out, json).await
+            run_here(client, Lent::Computer, program, "default".into(), Vec::new(), Vec::new(), timeout, out, json).await
         }
         ComputerCmd::Status => {
             match knock(client, Lent::Computer).await? {

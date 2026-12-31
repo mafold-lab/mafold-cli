@@ -1603,6 +1603,17 @@ async fn env(base: &str, client: &Client, sess: &session::Session, name: &str) -
 /// command's environment, never into this process's output — see
 /// [`crate::conceal`]. Same grant as `call` in a bot's turn; exits with the
 /// command's own status so `&&` chains behave.
+/// Connections' secrets by name, for a browser run (browser.rs `--secret`):
+/// opened on the same terms as [`run_with`]'s.
+pub(crate) async fn secrets_of(base: &str, names: &[String]) -> Result<Vec<(String, String)>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (client, sess) = human_client(base)?;
+    let vars = open_vars(base, &client, &sess, names).await?;
+    Ok(names.iter().cloned().zip(vars.into_iter().map(|(_, v)| v)).collect())
+}
+
 async fn run_with(
     base: &str,
     client: &Client,
@@ -1610,6 +1621,17 @@ async fn run_with(
     names: &[String],
     command: &[String],
 ) -> Result<()> {
+    let vars = open_vars(base, client, sess, names).await?;
+    let command = command.to_vec();
+    let code = tokio::task::spawn_blocking(move || crate::conceal::run(&command, &vars))
+        .await
+        .context("the command's runner panicked")??;
+    std::process::exit(code);
+}
+
+/// Each connection named, as its variable and its secret, in order: only those
+/// this turn may use, and never one that is only spent inside.
+async fn open_vars(base: &str, client: &Client, sess: &session::Session, names: &[String]) -> Result<Vec<(String, String)>> {
     let mut vars: Vec<(String, String)> = Vec::new();
     let mut opened: Option<(Key, String)> = None;
     for name in names {
@@ -1625,11 +1647,7 @@ async fn run_with(
         let fields = open_payload(umk, key_id, &conn)?;
         vars.push(env_pair(&spec, &fields, name)?);
     }
-    let command = command.to_vec();
-    let code = tokio::task::spawn_blocking(move || crate::conceal::run(&command, &vars))
-        .await
-        .context("the command's runner panicked")??;
-    std::process::exit(code);
+    Ok(vars)
 }
 
 /// What `ctx.fetch` asks for (`mafold connection fetch`, `harness/ts_loop.rs`).

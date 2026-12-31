@@ -342,7 +342,7 @@ impl Wakes {
             Why::Said(_) => vec![],
         };
 
-        let mut update = Some(UpdateTurn { hush_failure, note: Some(NOTE.to_string()), decides: None, plugin: Some(about), folds: None });
+        let mut update = Some(UpdateTurn { hush_failure, note: Some(NOTE.to_string()), decides: None, plugin: Some(about), folds: None, continues: None });
         let mut next = Some(prompt);
         let mut first = true;
         while let Some(p) = next.take() {

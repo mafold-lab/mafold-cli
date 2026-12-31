@@ -884,6 +884,23 @@ mod tests {
         drop(masked);
     }
 
+    /// A turn with no draft (a background-task update) asks about the reply
+    /// it continues, as a deciding turn does on the wallet.
+    #[tokio::test]
+    async fn a_turn_without_a_draft_asks_about_the_reply_it_continues() {
+        let (client, seen) = api(
+            "200 OK",
+            r#"{"ok":true,"result":{"format":"openai","base_url":"https://proxy.example/v1","api_key":"sk-own-key-value-0043"}}"#,
+        )
+        .await;
+        let mut env = Vec::new();
+        let masked = key_step(&client, Some("ops"), KeyFor::Decide("r-5"), &mut env).await.expect("opened");
+        let req = seen.lock().unwrap()[0].clone();
+        assert!(req.contains(r#""message_id":"r-5""#) && req.contains(r#""decide":true"#), "{req}");
+        assert_eq!(env.last(), Some(&(OWN_KEY_ENV.to_string(), "sk-own-key-value-0043".to_string())));
+        drop(masked);
+    }
+
     /// The api's refusal is the turn's error in its own words.
     #[tokio::test]
     async fn a_refused_key_is_the_turns_error_in_the_servers_words() {

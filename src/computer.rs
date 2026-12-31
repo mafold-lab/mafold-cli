@@ -48,12 +48,12 @@ async fn run(job: Job) -> Result<Value> {
         Job::Spawn { cmd, cwd } => spawn(&cmd, cwd.as_deref()).await,
         Job::Status { task_id, tail } => status(&task_id, tail),
         Job::Kill { task_id } => kill(&task_id),
-        Job::BrowserRun { program, profile, files, timeout_ms, agent } => {
-            browser_run(program, profile, files, timeout_ms, agent).await
+        Job::BrowserRun { program, profile, files, secrets, timeout_ms, agent } => {
+            browser_run(program, profile, files, secrets, timeout_ms, agent).await
         }
         Job::BrowserStatus { run_id } | Job::ComputerStatus { run_id } => program_status(&run_id),
         Job::ComputerRun { program, timeout_ms, agent } => {
-            program_run(Ask { lent: Lent::Computer, agent, program, profile: "default".into(), files: vec![], timeout_ms, out: None }).await
+            program_run(Ask { lent: Lent::Computer, agent, program, profile: "default".into(), files: vec![], secrets: vec![], timeout_ms, out: None }).await
         }
     };
     signed(done)
@@ -79,12 +79,16 @@ fn program_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// `mafold browser run`, for an agent on the other end of this machine's
 /// `computer` connection: the same door to the desktop app (browser.rs), asked
 /// as the agent the api names, so the app asks the person about that agent.
-async fn browser_run(program: String, profile: String, files: Vec<String>, timeout_ms: u64, agent: String) -> Result<Value> {
+async fn browser_run(program: String, profile: String, files: Vec<String>, secrets: Vec<String>, timeout_ms: u64, agent: String) -> Result<Value> {
     if !crate::browser::profile_ok(&profile) {
         return Err("profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)".into());
     }
     let files = crate::browser::whole_paths(&files).map_err(|e| format!("{e:#}"))?;
-    program_run(Ask { lent: Lent::Browser, agent, program, profile, files, timeout_ms, out: None }).await
+    // Opened here, on the machine that fills them in: the caller names a
+    // connection and never holds its secret.
+    let base = std::env::var("MAFOLD_BASE").unwrap_or_else(|_| "https://api.mafold.com".into());
+    let secrets = crate::connection::secrets_of(&base, &secrets).await.map_err(|e| format!("{e:#}"))?;
+    program_run(Ask { lent: Lent::Browser, agent, program, profile, files, secrets, timeout_ms, out: None }).await
 }
 
 /// One program, handed to the desktop app here: its end, or a run id once the
