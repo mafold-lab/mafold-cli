@@ -775,16 +775,6 @@ async fn standing(sender: &str, relayed_for: Option<&str>) -> Standing {
     }
 }
 
-/// The chat a `botConfigUpdated` says a model was picked in, from the usage
-/// card's switch (`model|set` on the api) — and only that: the event also
-/// fires for every other config save, which leaves `/model` alone.
-fn model_switched_in(params: &serde_json::Value) -> Option<&str> {
-    (params["switched"].as_str() == Some("model"))
-        .then(|| params["chat_id"].as_str())
-        .flatten()
-        .filter(|c| !c.is_empty())
-}
-
 /// What someone hears when a command isn't theirs to run.
 fn not_yours(name: &str, who: Who) -> String {
     match who {
@@ -1187,19 +1177,12 @@ struct Arrived {
 /// for the arrival that never resolves, so a stuck lookup can't mute the chat.
 const ARRIVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
-// `model` overrides the model for this chat (`/model …`). Conversation-scoped;
-// the in-flight turns live in `turns` (keyed by draft message id).
+// What the daemon knows of one chat while it runs. Settings are not here: a
+// model, a login or a thinking budget picked for a chat is in the agent's
+// settings, whoever picked it and wherever (`set_pick`). In-flight turns live
+// in `turns` (keyed by draft message id).
 #[derive(Default)]
 struct ChatState {
-    model: Option<String>,
-    /// Extended-thinking budget for this chat (`/think`), in tokens. None = off.
-    thinking: Option<u32>,
-    /// The Claude account this chat is pinned to (`/account <name>`). None =
-    /// follow the Customize sheet, then the machine's default login. Live
-    /// chat-state like `/model`: it belongs to the turn and never leaves the
-    /// daemon — and it is a PREFERENCE, not a wall: a full window still moves
-    /// the turn to another login (`crate::accounts`).
-    account: Option<String>,
     /// When a `/login` is in flight in this chat, the channel that delivers the
     /// pasted auth code to the waiting `claude auth login` process.
     login_code_tx: Option<tokio::sync::mpsc::Sender<String>>,
@@ -2152,8 +2135,9 @@ impl OwnerConfig {
 /// is the only thing that keeps this daemon agreeing with the web client and the
 /// hosted brains about what "this bot's model" means.
 ///
-/// Live chat-state (`/model`, `/think`) still sits ABOVE this: it belongs to a
-/// turn, not to stored configuration, and never leaves the daemon.
+/// `/model`, `/account` and `/think` are in here too: they write this chat's
+/// setting ([`set_pick`]). They used to sit above it in the daemon's memory,
+/// where a pick on a card was saved, shown everywhere, and not what ran.
 #[derive(Default, Clone)]
 struct TurnConfig {
     model: Option<String>,
@@ -2163,6 +2147,9 @@ struct TurnConfig {
     cwd: Option<String>,
     /// The Claude account this turn prefers (see `crate::accounts`).
     account: Option<String>,
+    /// `account` was picked for this chat or its channel, not for the whole
+    /// agent.
+    account_here: bool,
     /// The model an inline-panel draft runs on (`inline_draft`); None = the
     /// one this chat's replies use.
     inline_model: Option<String>,
@@ -2188,6 +2175,7 @@ impl TurnConfig {
                 system_prompt: owner.system_prompt.clone(),
                 cwd: owner.cwd.clone(),
                 account: owner.account.clone(),
+                account_here: false,
                 inline_model: None,
             };
         };
@@ -2209,8 +2197,31 @@ impl TurnConfig {
             system_prompt: get("system_prompt"),
             cwd: get("cwd").or_else(|| get("workdir")),
             account: get("account"),
+            account_here: ["conv", "channel"].iter().any(|l| !r["sources"]["account"][l].is_null()),
             inline_model: get("inline_model"),
         }
+    }
+}
+
+/// Save what a command picked for a chat (`/model`, `/account`, `/think`) as
+/// that chat's setting: the same line of `mafold.toml` a card's switch writes,
+/// so the next reply, every card and a restart all have it. `value` empty =
+/// back to what the agent runs everywhere else. `Ok` is what was stored (a
+/// model by the name its menu has it under), `Err` what to say to who asked.
+async fn set_pick(client: &Client, chat_id: &str, channel: Option<&str>, key: &str, value: &str) -> Result<String, String> {
+    let mut body = serde_json::json!({ "chat_id": chat_id, "key": key, "value": value });
+    if let Some(c) = channel {
+        body["channel_id"] = serde_json::json!(c);
+    }
+    match client.call("setBotPick", body).await {
+        Ok(v) => Ok(v["value"].as_str().unwrap_or(value).to_string()),
+        Err(e) => Err(match e.downcast_ref::<mafold_core::RpcError>() {
+            Some(re @ mafold_core::RpcError::Api(_)) => format!("Nothing changed: {re}"),
+            _ => {
+                eprintln!("setBotPick failed: {e:#}");
+                "I couldn't reach Mafold to save that, so nothing changed. Try again in a moment.".to_string()
+            }
+        }),
     }
 }
 
@@ -3176,14 +3187,9 @@ pub async fn run(mut client: Client, workdir: Option<String>, harness_id: String
             tokio::spawn(async move { crate::drive::refresh(&m).await });
         }
     }
-    // `/account` pins outlive the process: an update restarts every daemon,
-    // and a pin that silently vanished with it looked exactly like one that
-    // never took.
-    let chat_states: ChatStates = Arc::new(Mutex::new({
-        let mut states = HashMap::new();
-        seed_pins(&mut states, load_pins(&my_username));
-        states
-    }));
+    let chat_states: ChatStates = Arc::new(Mutex::new(HashMap::new()));
+    // `/account` pins from before they were settings: handed over once.
+    hand_over_pins(&client, &my_username).await;
     // Per-conversation execution: different conversations run in parallel; turns
     // within one conversation serialize. (They share this workdir — don't run
     // conflicting edits in two chats at once.)
@@ -3563,6 +3569,25 @@ const CONTROL: &[ControlCommand] = &[
     ControlCommand { name: "access", description: "Who may use this bot, and who pays", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Words(1) },
     ControlCommand { name: "help", description: "What this agent can do", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Nothing },
 ];
+
+/// What `/think …` asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Think {
+    /// Bare: what it is now.
+    Show,
+    /// This many tokens; 0 = off.
+    Budget(u32),
+    Unclear,
+}
+
+fn think_arg(arg: &str, on: u32) -> Think {
+    match arg.trim().to_lowercase().as_str() {
+        "" => Think::Show,
+        "off" | "reset" | "false" => Think::Budget(0),
+        "on" | "true" => Think::Budget(on),
+        n => n.parse().map_or(Think::Unclear, Think::Budget),
+    }
+}
 
 /// The row for a control command, if `name` is one.
 fn control_command(name: &str) -> Option<&'static ControlCommand> {
@@ -5182,14 +5207,9 @@ async fn connect_and_run(
                 let a = allow.read().await;
                 a.allows(&from, None).then(|| a.standing(&from, None))
             };
-            // The seat this conversation speaks for (`/account` pin, else the
-            // owner's setting) — read here, where the locks already are.
-            let (card_seat, st_model) = {
-                let states = chat_states.lock().await;
-                let st = states.get(&conv_id);
-                (st.and_then(|s| s.account.clone()), st.and_then(|s| s.model.clone()))
-            };
-            let card_seat = card_seat.or_else(|| owner.try_read().ok().and_then(|o| o.account.clone()));
+            // The channel the tapped card is in, when it is in one: a tap is
+            // answered under the settings a reply there would have.
+            let channel = env["params"]["channel_id"].as_str().map(str::to_string);
             let oc = owner.read().await.clone();
             // Sign in, from the ☰ menu's agent area (`crate::panel`): `login`,
             // or `login|<seat>` for a named one — exactly what `/login [seat]`
@@ -5228,8 +5248,8 @@ async fn connect_and_run(
                     // would — unless the sheet's Inline draft model names one
                     // (ops 11-30: "用default model … 保留inline的model配置项").
                     let (seat, pick) = if action.starts_with("draft|") {
-                        let cc = TurnConfig::fetch(&client, &conv_id, None, Some(&from), &oc).await;
-                        let pick = crate::inline_draft::Pick { model: cc.inline_model.or(st_model).or(cc.model), effort: cc.effort };
+                        let cc = TurnConfig::fetch(&client, &conv_id, channel.as_deref(), Some(&from), &oc).await;
+                        let pick = crate::inline_draft::Pick { model: cc.inline_model.or(cc.model), effort: cc.effort };
                         // A draft is a small turn, so it takes its login the way a
                         // turn does — stepping over one that is missing, signed out
                         // or full. `seat_env_for` (for questions ABOUT a login)
@@ -5237,7 +5257,7 @@ async fn connect_and_run(
                         // wasn't here, and every draft failed on it while it was
                         // signed out though replies ran fine on the next (ops 12-16).
                         let seat = if harness.id() == "claude-code" {
-                            crate::accounts::choose(card_seat.as_deref(), pick.model.as_deref()).await.account.map(|a| a.env())
+                            crate::accounts::choose(cc.account.as_deref(), pick.model.as_deref()).await.account.map(|a| a.env())
                         } else {
                             Some(Vec::new())
                         };
@@ -5272,8 +5292,12 @@ async fn connect_and_run(
                     // A card refreshing itself has to speak for the same login
                     // the chat's turns do, or `/usage` reports another
                     // account's windows every time someone taps Refresh.
-                    let seat = seat_env_for(harness.id(), card_seat.as_deref());
-                    match harness.command(&client, &conv_id, &name, &arg, &workdir, session.as_deref(), &seat).await {
+                    let cc = TurnConfig::fetch(&client, &conv_id, channel.as_deref(), Some(&from), &oc).await;
+                    let seat = seat_env_for(harness.id(), cc.account.as_deref());
+                    let answer = harness.command(&client, &conv_id, &name, &arg, &workdir, session.as_deref(), &seat).await;
+                    // What it just read, every other place shows too.
+                    crate::panel::changed();
+                    match answer {
                         crate::harness::CommandOutcome::Reply(text) => serde_json::json!({ "kind": "patch", "content": text }),
                         // The harness doesn't emulate it — re-running it as a turn
                         // would answer in the chat, not in the card.
@@ -5345,16 +5369,6 @@ async fn connect_and_run(
         // system prompt / …). The server relays it to us; re-fetch and hot-swap
         // the OwnerConfig so the NEXT turn uses it — no daemon restart needed.
         if method == "events.botConfigUpdated" {
-            // A model picked on the usage card names its chat: a `/model`
-            // typed there earlier stops winning, or the card's pick would be
-            // saved, shown everywhere, and not be what runs.
-            if let Some(chat) = model_switched_in(&env["params"]) {
-                if let Some(st) = chat_states.lock().await.get_mut(chat) {
-                    if let Some(typed) = st.model.take() {
-                        println!("↻ /model {typed} in {chat} dropped — a model was picked on the usage card");
-                    }
-                }
-            }
             // try_fetch, NOT fetch: on a failed refetch keep the config we
             // hold — swapping in an empty default here would wipe the owner's
             // model/prompt/whitelist over one bad HTTP round-trip.
@@ -5371,7 +5385,7 @@ async fn connect_and_run(
                 *allow.write().await = rebuilt;
             }
             *owner.write().await = fresh;
-            crate::panel::config_changed();
+            crate::panel::changed();
             println!("↻ config updated live — model={model} · effort={effort}");
             continue;
         }
@@ -5868,7 +5882,7 @@ async fn connect_and_run(
                     stamp_finalized_ask(client, at, rid, my_username, trimmed).await;
                 }
             }
-            handle_control(client, workdir, owner.read().await.clone(), &m.conversation_id, m.channel_id.as_deref(), m.thread_root_id.as_deref(), &name, arg, sessions, workdirs, chat_states, harness, standing, &sender_lc, my_username).await;
+            handle_control(client, workdir, owner.read().await.clone(), &m.conversation_id, m.channel_id.as_deref(), m.thread_root_id.as_deref(), &name, arg, sessions, workdirs, chat_states, harness, standing, &sender_lc).await;
             continue;
         }
 
@@ -6010,16 +6024,9 @@ async fn connect_and_run(
         // Everyone this message seated, in @ order: the team reads it
         // (`crate::team`).
         let floor_roster = floor.clone();
-        // Settings are LAYERED per turn: live `/model`·`/think` chat-state >
-        // per-conversation Customize config (fetched inside the task) > owner
-        // defaults > harness default. Snapshot the layers here; merge below
-        // once the conv bag is in.
+        // The owner defaults held here: what a turn falls back on when the
+        // server can't be asked for its settings (`TurnConfig::fetch`).
         let oc = owner.read().await.clone();
-        let (st_model, st_thinking, st_account) = {
-            let states = chat_states.lock().await;
-            let st = states.get(&chat_id);
-            (st.and_then(|s| s.model.clone()), st.and_then(|s| s.thinking), st.and_then(|s| s.account.clone()))
-        };
         // mafold awareness for this turn: identity + peer + embeddable cards.
         // The HELD menu, not the one this connection started with: a flag
         // switched on since (`events.flagsChanged` below) re-fetches it.
@@ -6139,8 +6146,13 @@ async fn connect_and_run(
                 };
                 // Emulated slash commands answer for the seat THIS chat runs
                 // on — `/usage` and `/logout` are about a specific login.
-                let seat = seat_env_for(harness.id(), st_account.as_deref().or(oc.account.as_deref()));
-                match harness.command(&client, &chat_id, &name, arg, &workdir, session.as_deref(), &seat).await {
+                let cc = TurnConfig::fetch(&client, &chat_id, channel_id.as_deref(), Some(&sender_username), &oc).await;
+                let seat = seat_env_for(harness.id(), cc.account.as_deref());
+                let answer = harness.command(&client, &chat_id, &name, arg, &workdir, session.as_deref(), &seat).await;
+                // What it just read (`/usage` asks every login), every other
+                // place shows too.
+                crate::panel::changed();
+                match answer {
                     // Answer on the surface the command was typed on. This one
                     // carried the thread but not the channel, so `/usage` asked
                     // in #a came back in `#all` — the whole class of bug `Dest`
@@ -6363,16 +6375,14 @@ async fn connect_and_run(
             }
             // Everything stored — this chat, this sender, this bot's defaults —
             // resolved by the server in one call, so the daemon no longer keeps
-            // its own opinion about which layer beats which. Live chat-state
-            // (`/model`, `/think`) still wins over all of it: it belongs to the
-            // turn, not to stored configuration.
+            // its own opinion about which layer beats which.
             let cc = TurnConfig::fetch(&client, &chat_id, channel_id.as_deref(), Some(&turn_sender), &oc).await;
-            let model = st_model.or(cc.model.clone());
-            let thinking = st_thinking.or(cc.thinking);
+            let model = cc.model.clone();
+            let thinking = cc.thinking;
             let effort = cc.effort.clone();
-            // The Claude account this turn PREFERS — `/account` pin, then the
-            // sheet. `handle()` turns it into the seat that actually runs.
-            let account = st_account.or(cc.account.clone());
+            // The Claude account this turn PREFERS. `handle()` turns it into
+            // the seat that actually runs.
+            let account = cc.account.clone();
             let system = {
                 let mut sys = preamble;
                 // Whose turn it is decides what it hears about the mailbox,
@@ -7972,8 +7982,6 @@ async fn handle_control(
     standing: Standing,
     // Who typed it (lowercased) — whose runs a guest's `/stop` reaches.
     sender: &str,
-    // Whose daemon this is — `/account` pins are kept beside its cursor.
-    my_username: &str,
 ) {
     let guest = standing == Standing::Guest;
     // A session key is only meaningful together with the directory its turns
@@ -7981,7 +7989,7 @@ async fn handle_control(
     // effective workdir first. One config read, and only for those arms —
     // control commands are human-typed, so the round trip is free in practice.
     let base_key = session_key(chat_id, channel_id);
-    let (turn_workdir, skey, cfg_account, cfg_model, workdir_miss) = if matches!(name, "clear" | "new" | "compact" | "resume" | "status" | "cwd" | "account") {
+    let (turn_workdir, skey, cc, workdir_miss) = if matches!(name, "clear" | "new" | "compact" | "resume" | "status" | "cwd" | "account" | "model" | "think") {
         // Resolved for whoever typed it, as their next message's turn is
         // (`TurnConfig::fetch` with its sender): a working directory set from
         // the sheet inside a chat is that person's in that chat, and resolving
@@ -7993,15 +8001,12 @@ async fn handle_control(
         // A guest's `/clear` or `/compact` is of their own session (`guest_key`).
         let theirs = guest.then(|| guest_key(sender, None));
         let k = guest_session(thread_session(turn_session_key(chat_id, channel_id, ns, &dir), thread_root), theirs.as_deref());
-        (dir, k, cc.account, cc.model, miss)
+        (dir, k, cc, miss)
     } else {
-        (workdir.to_string(), base_key.clone(), owner.account.clone(), owner.model.clone(), None)
+        (workdir.to_string(), base_key.clone(), TurnConfig::default(), None)
     };
-    // The seat this chat speaks for: the `/account` pin wins over the sheet,
-    // the same way `/model` wins over the sheet's model.
-    let pinned_account = chat_states.lock().await.get(chat_id).and_then(|s| s.account.clone());
-    let seat_account = pinned_account.clone().or(cfg_account.clone());
-    let seat_env = seat_env_for(harness.id(), seat_account.as_deref());
+    // The seat this chat speaks for.
+    let seat_env = seat_env_for(harness.id(), cc.account.as_deref());
     match name {
         "clear" | "new" => {
             {
@@ -8074,10 +8079,8 @@ async fn handle_control(
             } else {
                 Vec::new()
             };
-            let mut states = chat_states.lock().await;
-            let st = states.entry(chat_id.to_string()).or_default();
             if arg.is_empty() {
-                let cur = st.model.clone().unwrap_or_else(|| "default".into());
+                let cur = cc.model.clone().unwrap_or_else(|| "default".into());
                 // On Claude Code, Claude's names: it is Claude Code that runs
                 // them; on Codex, Codex's.
                 let names_from = if harness_on_claude(harness.id()).await {
@@ -8090,13 +8093,19 @@ async fn handle_control(
                 let example = model_examples(names_from, &go_ids);
                 let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &format!("Model for this chat: {cur}\nSet with `/model <name>` ({example}) or `/model reset`.")).await;
             } else if arg.eq_ignore_ascii_case("reset") || arg.eq_ignore_ascii_case("default") {
-                st.model = None;
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), "Model reset to the agent default.").await;
+                let said = match set_pick(client, chat_id, channel_id, "model", "").await {
+                    Ok(_) => "Model reset to the agent default.".to_string(),
+                    Err(why) => why,
+                };
+                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &said).await;
             } else if let Some(why) = not_a_go_model(arg, &go_ids) {
                 let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &why).await;
             } else {
-                st.model = Some(arg.to_string());
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &format!("Model for this chat set to `{arg}`.")).await;
+                let said = match set_pick(client, chat_id, channel_id, "model", arg).await {
+                    Ok(id) => format!("Model for this chat set to `{id}`."),
+                    Err(why) => why,
+                };
+                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &said).await;
             }
         }
         "think" => {
@@ -8122,45 +8131,40 @@ async fn handle_control(
             // Default budget for a bare `/think on` — enough for visible reasoning
             // without burning the whole turn on thinking.
             const DEFAULT_THINKING: u32 = 10_000;
-            let mut states = chat_states.lock().await;
-            let st = states.entry(chat_id.to_string()).or_default();
-            let a = arg.trim().to_lowercase();
-            if a.is_empty() {
-                let cur = match st.thinking {
-                    Some(n) => format!("on ({n} tokens)"),
-                    None => "off".into(),
-                };
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &format!("Extended thinking for this chat: {cur}\nSet with `/think on`, `/think off`, or `/think <tokens>` (e.g. `/think 20000`).")).await;
-            } else if a == "off" || a == "reset" || a == "false" || a == "0" {
-                st.thinking = None;
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), "Extended thinking turned off for this chat.").await;
-            } else if a == "on" || a == "true" {
-                st.thinking = Some(DEFAULT_THINKING);
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &format!("Extended thinking on ({DEFAULT_THINKING} tokens) for this chat.")).await;
-            } else if let Ok(n) = a.parse::<u32>() {
-                if n == 0 {
-                    st.thinking = None;
-                    let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), "Extended thinking turned off for this chat.").await;
-                } else {
-                    st.thinking = Some(n);
-                    let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &format!("Extended thinking on ({n} tokens) for this chat.")).await;
+            let dest = Dest::chat(chat_id).channel(channel_id);
+            let budget = match think_arg(arg, DEFAULT_THINKING) {
+                Think::Show => {
+                    let cur = match cc.thinking.filter(|n| *n > 0) {
+                        Some(n) => format!("on ({n} tokens)"),
+                        None => "off".into(),
+                    };
+                    let _ = client.send_to(dest, &format!("Extended thinking for this chat: {cur}\nSet with `/think on`, `/think off`, or `/think <tokens>` (e.g. `/think 20000`).")).await;
+                    return;
                 }
-            } else {
-                let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), "Usage: `/think on` · `/think off` · `/think <tokens>` (e.g. `/think 20000`).").await;
-            }
+                Think::Unclear => {
+                    let _ = client.send_to(dest, "Usage: `/think on` · `/think off` · `/think <tokens>` (e.g. `/think 20000`).").await;
+                    return;
+                }
+                Think::Budget(n) => n,
+            };
+            // Off where the agent thinks everywhere else has to be said here;
+            // where it doesn't, off is nothing set.
+            let value = match budget {
+                0 if owner.thinking.is_none_or(|n| n == 0) => String::new(),
+                n => n.to_string(),
+            };
+            let said = match set_pick(client, chat_id, channel_id, "thinking", &value).await {
+                Err(why) => why,
+                Ok(_) if budget == 0 => "Extended thinking turned off for this chat.".to_string(),
+                Ok(_) => format!("Extended thinking on ({budget} tokens) for this chat."),
+            };
+            let _ = client.send_to(dest, &said).await;
         }
         "status" => {
-            // The model a reply here runs: this chat's `/model`, else the
-            // sheet's as resolved for the asker — as a turn picks it.
-            let (busy, model, thinking) = {
-                let states = chat_states.lock().await;
-                let st = states.get(chat_id);
-                (
-                    st.map(|s| !s.turns.is_empty()).unwrap_or(false),
-                    st.and_then(|s| s.model.clone()).or(cfg_model.clone()).unwrap_or_else(|| "default".into()),
-                    st.and_then(|s| s.thinking),
-                )
-            };
+            let busy = chat_states.lock().await.get(chat_id).is_some_and(|s| !s.turns.is_empty());
+            // What a reply here runs, resolved for the asker as a turn is.
+            let model = cc.model.clone().unwrap_or_else(|| "default".into());
+            let thinking = cc.thinking.filter(|n| *n > 0);
             let session = sessions.lock().await.get(&skey).cloned();
             let state = if busy { "running a reply now" } else { "idle" };
             let auth = harness.status_line(&seat_env).await;
@@ -8177,7 +8181,7 @@ async fn handle_control(
                 // holding several Claude accounts "Claude Max account" names
                 // no one, and the whole point of `/status` here is knowing
                 // whose quota this chat is spending.
-                let named = match &seat_account {
+                let named = match &cc.account {
                     Some(n) if n != crate::accounts::DEFAULT => format!("{auth} · `{n}`"),
                     _ => auth,
                 };
@@ -8298,7 +8302,7 @@ async fn handle_control(
                 format!("No account named `{n}` on this machine. `/login {n}` signs one in under that name; `/account` lists what's here.")
             };
             let text = match parse_account_arg(arg) {
-                AccountArg::List => account_list(cfg_account.as_deref(), pinned_account.as_deref()).await,
+                AccountArg::List => account_list(owner.account.as_deref(), cc.account.as_deref().filter(|_| cc.account_here)).await,
                 AccountArg::Forget(n) => {
                     let removed = crate::accounts::update_registry(|reg| reg.remove(&n));
                     if let Err(e) = &removed {
@@ -8312,26 +8316,18 @@ async fn handle_control(
                         format!("No account named `{n}` on this machine. `/account` lists them.")
                     }
                 }
-                AccountArg::Reset => {
-                    {
-                        let mut states = chat_states.lock().await;
-                        states.entry(chat_id.to_string()).or_default().account = None;
-                        save_pins_to(&pins_path(my_username), &pins_of(&states));
-                    }
-                    match &cfg_account {
+                AccountArg::Reset => match set_pick(client, chat_id, channel_id, "account", "").await {
+                    Err(why) => why,
+                    Ok(_) => match &owner.account {
                         Some(n) => format!("This chat follows the bot's account setting again (`{n}`)."),
                         None => "This chat follows the bot's account setting again — currently the machine's own login.".to_string(),
-                    }
-                }
+                    },
+                },
                 AccountArg::Pin(n) => match crate::accounts::load().get(&n) {
-                    Some(_) => {
-                        {
-                            let mut states = chat_states.lock().await;
-                            states.entry(chat_id.to_string()).or_default().account = Some(n.clone());
-                            save_pins_to(&pins_path(my_username), &pins_of(&states));
-                        }
-                        account_pin_receipt(&n, cfg_account.as_deref())
-                    }
+                    Some(_) => match set_pick(client, chat_id, channel_id, "account", &n).await {
+                        Ok(_) => account_pin_receipt(&n, owner.account.as_deref()),
+                        Err(why) => why,
+                    },
                     None => unknown(&n),
                 },
                 AccountArg::Bot(n) => match crate::accounts::load().get(&n) {
@@ -8339,6 +8335,8 @@ async fn handle_control(
                     None => unknown(&n),
                 },
             };
+            // The list asked every login, and `forget` dropped one.
+            crate::panel::changed();
             let _ = client.send_to(Dest::chat(chat_id).channel(channel_id), &text).await;
         }
         // Who may use this bot, and who pays. Reading is open to anyone the
@@ -8730,13 +8728,14 @@ fn account_bot_receipt(name: &str) -> String {
     format!("To run every conversation of this bot on `{name}`, {}", bot_account_line(name))
 }
 
-/// Where `/account` pins live on disk: beside the cursor.
+/// Where `/account` pins were kept before they were settings: beside the
+/// cursor.
 fn pins_path(my_username: &str) -> PathBuf {
     cursor_path(my_username).with_extension("pins.json")
 }
 
-/// The pins, from where a daemon from before kept them when there are none
-/// here yet ([`also_kept_under`]).
+/// The pins still on disk, from where a daemon from before kept them when
+/// there are none here ([`also_kept_under`]).
 fn load_pins(my_username: &str) -> HashMap<String, String> {
     let here = pins_path(my_username);
     match also_kept_under(my_username) {
@@ -8767,19 +8766,35 @@ fn save_pins_to(path: &std::path::Path, pins: &HashMap<String, String>) {
     }
 }
 
-/// Every conversation's pin, as held in live chat state.
-fn pins_of(states: &HashMap<String, ChatState>) -> HashMap<String, String> {
-    states
-        .iter()
-        .filter_map(|(conv, s)| s.account.clone().map(|a| (conv.clone(), a)))
-        .collect()
+/// Make the pins an older daemon kept on this computer the chats' own
+/// settings, once: what is left on disk is only what the server couldn't be
+/// asked about, for the next start. A chat it refuses (the agent left it) has
+/// no pin to keep.
+async fn hand_over_pins(client: &Client, my_username: &str) {
+    let pins = load_pins(my_username);
+    if pins.is_empty() {
+        return;
+    }
+    let mut left = HashMap::new();
+    for (chat, account) in pins {
+        let body = serde_json::json!({ "chat_id": chat, "key": "account", "value": account });
+        match client.call("setBotPick", body).await {
+            Ok(_) => println!("↻ /account {account} in {chat} is that chat's setting now"),
+            Err(e) if refused(&e) => eprintln!("the /account pin of {chat} is dropped: {e:#}"),
+            Err(e) => {
+                eprintln!("the /account pin of {chat} stays on this computer until the next start: {e:#}");
+                left.insert(chat, account);
+            }
+        }
+    }
+    save_pins_to(&pins_path(my_username), &left);
 }
 
-/// Put pins read from disk back into live chat state (daemon start).
-fn seed_pins(states: &mut HashMap<String, ChatState>, pins: HashMap<String, String>) {
-    for (conv, account) in pins {
-        states.entry(conv).or_default().account = Some(account);
-    }
+/// The server took the call and said no to it: it isn't there to be asked
+/// again. A route it doesn't have (an api from before) is not a no.
+fn refused(e: &anyhow::Error) -> bool {
+    let Some(mafold_core::RpcError::Api(env)) = e.downcast_ref::<mafold_core::RpcError>() else { return false };
+    serde_json::from_str::<Value>(env).ok().and_then(|v| v["error_code"].as_u64()).is_some_and(|c| matches!(c, 400 | 403))
 }
 
 /// Interactive `/login`: the shared sign-in (`runtime_login::sign_in`, the
@@ -8865,6 +8880,8 @@ async fn login_flow(
             return;
         }
     };
+    // A login that can take turns again: every place showing it says so.
+    crate::panel::changed();
     if let Some(note) = &o.note {
         let _ = client.send_to(dest(), note).await;
     }
@@ -14880,6 +14897,9 @@ async fn render_loop(
     use mafold_transcript::{Advance, Transcript};
 
     const THROTTLE: Duration = Duration::from_millis(300);
+    // Nobody picked this turn's model: what it runs is what this agent runs
+    // when nobody does (`crate::panel`).
+    let unpicked = runs_on.model.is_none();
     // WHAT the reply says — narration/tool interleaving, consecutive tool cards
     // collapsing into one `{% mafold/run %}`, each result landing inside the
     // card of the call that produced it — belongs to the shared transcript
@@ -15161,7 +15181,9 @@ async fn render_loop(
                         context_seen.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
                     }
                     if let Some(m) = &s.model {
-                        crate::panel::saw_model(m);
+                        if unpicked {
+                            crate::panel::saw_model(m);
+                        }
                         runs_on.model = Some(m.clone());
                     }
                 }
@@ -17842,7 +17864,7 @@ mod gate_tests {
     use super::{
         answers_own_request,
         directed_at_me, floor_roster, gap_fill, in_guarded_folder, is_durable_event, machine_authored,
-        model_switched_in, resolve_turn_workdir, WorkdirMiss,
+        resolve_turn_workdir, WorkdirMiss,
         inline_results, sanitize_attachment_name, should_respond, socket_skipped,
         strip_self_address,
         trigger_message, turn_session_key, AllowList, ChatStates, ConvGate,
@@ -18754,18 +18776,6 @@ q|Deploy|0|@mybot ship?
         assert_eq!(turn_session_key(chat, ch, true, dir), "c1#ch1@C:/proj");
         // #all keeps the bare conversation id — old sessions.json entries stay valid
         assert_eq!(turn_session_key(chat, None, false, dir), "c1");
-    }
-
-    /// Only a switch from the usage card, and only in its chat, drops a typed
-    /// `/model`; every other config save leaves it alone.
-    #[test]
-    fn only_a_card_switch_names_a_chat_whose_model_to_drop() {
-        let ev = |v: serde_json::Value| v;
-        assert_eq!(model_switched_in(&ev(serde_json::json!({ "bot": "a:b", "chat_id": "c1", "switched": "model" }))), Some("c1"));
-        assert_eq!(model_switched_in(&ev(serde_json::json!({ "bot": "a:b" }))), None, "a scoped save");
-        assert_eq!(model_switched_in(&ev(serde_json::json!({ "bot": { "username": "a:b" }, "config": {} }))), None, "a sheet save");
-        assert_eq!(model_switched_in(&ev(serde_json::json!({ "chat_id": "c1", "switched": "effort" }))), None);
-        assert_eq!(model_switched_in(&ev(serde_json::json!({ "switched": "model" }))), None, "no chat, nothing to drop");
     }
 
     /// Priority: this channel > this chat > the owner default > the process
@@ -21236,7 +21246,7 @@ mod wall_footer_tests {
 mod account_scope_tests {
     use super::{
         account_bot_receipt, account_pin_receipt, account_scope_line, load_pins_from, parse_account_arg,
-        pins_of, save_pins_to, seed_pins, AccountArg, ChatState, ACCESS_PAID_DISCLOSURE, ACCESS_WHITELIST_LINE,
+        save_pins_to, think_arg, AccountArg, Think, ACCESS_PAID_DISCLOSURE, ACCESS_WHITELIST_LINE,
     };
     use std::collections::HashMap;
 
@@ -21307,28 +21317,32 @@ mod account_scope_tests {
         assert!(s.contains("Bot setting: `work`") && s.contains("follows it"), "{s}");
     }
 
-    /// An update restarts every daemon; a pin that vanished with it looked
-    /// exactly like one that never took. Set → restart → still there; reset
-    /// → restart → gone.
+    /// The pins an older daemon kept are read as it wrote them, to be handed
+    /// over; what couldn't be stays for the next start.
     #[test]
-    fn a_pin_survives_a_daemon_restart() {
+    fn an_older_daemon_s_pins_are_read_and_the_rest_kept() {
         let path = std::env::temp_dir().join(format!("mafold-pins-{}.json", std::process::id()));
-        let mut states: HashMap<String, ChatState> = HashMap::new();
-        states.entry("conv-rei".into()).or_default().account = Some("new5x".into());
-        states.entry("conv-other".into()).or_default();
-        save_pins_to(&path, &pins_of(&states));
-
-        let mut restarted: HashMap<String, ChatState> = HashMap::new();
-        seed_pins(&mut restarted, load_pins_from(&path));
-        assert_eq!(restarted.get("conv-rei").and_then(|s| s.account.clone()).as_deref(), Some("new5x"));
-        assert!(restarted.get("conv-other").is_none(), "no pin, no entry");
-
-        restarted.get_mut("conv-rei").unwrap().account = None;
-        save_pins_to(&path, &pins_of(&restarted));
-        let mut again: HashMap<String, ChatState> = HashMap::new();
-        seed_pins(&mut again, load_pins_from(&path));
+        std::fs::write(&path, r#"{ "conv-rei": "new5x", "conv-other": "work" }"#).unwrap();
+        let mut pins = load_pins_from(&path);
+        assert_eq!(pins.get("conv-rei").map(String::as_str), Some("new5x"));
+        pins.remove("conv-rei");
+        save_pins_to(&path, &pins);
+        assert_eq!(load_pins_from(&path), pins);
+        save_pins_to(&path, &HashMap::new());
+        let left = load_pins_from(&path);
         let _ = std::fs::remove_file(&path);
-        assert!(again.get("conv-rei").and_then(|s| s.account.clone()).is_none(), "a reset survives too");
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn think_reads_on_off_and_a_number() {
+        assert_eq!(think_arg("", 10_000), Think::Show);
+        assert_eq!(think_arg("On", 10_000), Think::Budget(10_000));
+        for off in ["off", "reset", "false", "0"] {
+            assert_eq!(think_arg(off, 10_000), Think::Budget(0), "{off}");
+        }
+        assert_eq!(think_arg("20000", 10_000), Think::Budget(20_000));
+        assert_eq!(think_arg("lots", 10_000), Think::Unclear);
     }
 }
 

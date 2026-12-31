@@ -1526,7 +1526,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web],
         server: ClosedWithoutRecord,
     },
-    // ops 12-30 (DEV #假消息怎么标, picked «edge» + «The word External»): a
+    // ops 12-30 (DEV #假消息怎么标, «The word External»; 12-31 an ordinary bubble otherwise): a
     // history from another tool brought into a chat with your own agent. The
     // apps draw the mark wherever a message carries it, flag or not: a mark
     // that could be switched off would leave the message unmarked.
@@ -1537,7 +1537,7 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         label: "Import a chat history",
         description: "importMessages: you bring a history from another tool (Codex, Claude Code) \
                       into your chat with your own agent. Each message keeps where it came from \
-                      and is drawn with an edge and the word External. Nothing in it wakes the \
+                      and shows External where the time goes. Nothing in it wakes the \
                       agent. Off = the api refuses new imports; ones already there stay marked.",
         owner: "ops",
         added: "2026-12",

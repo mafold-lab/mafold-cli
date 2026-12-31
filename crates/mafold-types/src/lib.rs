@@ -15,6 +15,10 @@ use uuid::Uuid;
 /// Work one agent hands another: where its replies land, how it comes back
 /// (`a2a.rs`, `.docs/a2a-threads.md`).
 pub mod a2a;
+
+// What an agent's computer says is true of it now (`setBotPanel`'s `status`),
+// and the usage every card shows, worked out from it in one place.
+pub mod agent_status;
 /// The brain card: an agent's turn shown as one working card, and the prompt
 /// paragraph that tells the agent to talk in messages of its own (`brain.rs`).
 pub mod brain;
@@ -348,6 +352,11 @@ pub struct BotPanel {
     /// card gets it as `own`. Same rules as `data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<serde_json::Value>,
+    /// What `data` and `own` are drawn from, whole: every login and how full
+    /// it is, so the api can work out one chat's answer ([`agent_status`]).
+    /// Kept by the api, never handed out with the panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<agent_status::AgentStatus>,
 }
 
 

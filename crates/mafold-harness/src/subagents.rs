@@ -58,8 +58,9 @@ const BRIEF: &str = "You are a subagent. Another agent gave you the task below a
 - Your last message is all it gets. Put the conclusion there, with what backs it (file paths and lines, commands and what they printed, links), and say plainly what you couldn't do or didn't check.\n\
 - Don't write to people or post in a chat: what is said to them is the other agent's to say.";
 
-/// What a subagent runs on, given the messages it starts from.
-pub type MakeRuntime = Arc<dyn Fn(&[Value]) -> Arc<dyn ModelRuntime> + Send + Sync>;
+/// What a subagent runs on, given the messages it starts from (its task last)
+/// and the tools it carries.
+pub type MakeRuntime = Arc<dyn Fn(&[Value], &[ToolSpec]) -> Arc<dyn ModelRuntime> + Send + Sync>;
 
 /// The `Agent` tool. See the module.
 pub struct Subagents {
@@ -143,7 +144,7 @@ impl Subagents {
         };
         let turn = Turn {
             ctx: ctx.clone(),
-            runtime: Arc::new(Metered { inner: (self.runtime)(&messages), meter }),
+            runtime: Arc::new(Metered { inner: (self.runtime)(&messages, &tools.specs), meter }),
             plugins,
             tools,
             messages,
@@ -397,7 +398,7 @@ mod tests {
     async fn drive(world: Arc<World>, live: Arc<dyn crate::Live>) -> Ran {
         let inner = world.clone();
         let agents = Subagents {
-            runtime: Arc::new(move |_: &[Value]| inner.clone() as Arc<dyn ModelRuntime>),
+            runtime: Arc::new(move |_: &[Value], _| inner.clone() as Arc<dyn ModelRuntime>),
             plugins: vec![Arc::new(Lent(Arc::new(Look)))],
             model: None,
             fallback: None,

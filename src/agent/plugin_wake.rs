@@ -296,10 +296,6 @@ impl Wakes {
         let settings = crate::settings::sync(&a.client, &a.me).await;
         let oc = a.owner.read().await.clone();
         let cc = TurnConfig::fetch(&a.client, chat, channel, Some(&speaker_lc), &oc).await;
-        let live = {
-            let states = a.chat_states.lock().await;
-            states.get(chat).map(|s| (s.model.clone(), s.thinking, s.account.clone())).unwrap_or_default()
-        };
         let mut system = mafold_preamble(&a.me, &speaker, &crate::cardtags::held_menu());
         system.push_str(mail_advice(false));
         system.push_str(&computer_advice(false));
@@ -357,8 +353,8 @@ impl Wakes {
                 &a.client, &workdir, workdir_ns, None, &a.me, chat, thread, channel, &p,
                 if first { &attachments } else { &[] },
                 &a.sessions, &a.coord, &a.chat_states, &a.harness,
-                live.0.clone().or(cc.model.clone()), cc.effort.clone(), live.1.or(cc.thinking), Some(system.clone()),
-                live.2.clone().or(cc.account.clone()),
+                cc.model.clone(), cc.effort.clone(), cc.thinking, Some(system.clone()),
+                cc.account.clone(),
                 &speaker_lc, None,
                 if first { room.clone() } else { None },
                 if first { &photos } else { &[] },

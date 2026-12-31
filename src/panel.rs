@@ -6,6 +6,13 @@
 //! Facts, never copy: the card (`cards/agent-panel/src/model.ts`, the
 //! contract) says them in the reader's language and time zone.
 //!
+//! What goes up is the agent's whole status (`AgentStatus`): every login it
+//! can use and how full each is. The api works out what one chat's settings
+//! make of it, for the ☰ area, Run details, the hello card and `status.json`
+//! in the agent's Space alike (ops 12-31: one place written, every place read
+//! from it). The card's two halves ride along, drawn with the same function,
+//! for an api that doesn't read the status yet.
+//!
 //! Nothing here asks Anthropic anything. The supervisor's heartbeat already
 //! reads every Claude login on this machine every five minutes and keeps each
 //! answer in `~/.mafold/claude-usage/<account>.jsonl` (`seat_usage`); a turn
@@ -23,12 +30,11 @@
 //! ([`turns`]) — then only if something besides `at` changed. Only while the
 //! owner has `headerMenuV2`.
 
-use mafold_harness::{CodexPool, CodexWindow};
-use serde_json::{json, Map, Value};
+use mafold_core::mafold_types::agent_status::{self, AgentStatus, Login, Picked, Pool, READING_TOO_OLD};
+use mafold_harness::CodexPool;
+use serde_json::{json, Value};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-use crate::seat_usage::{Reading, Window};
 
 /// The card every agent this daemon runs shows.
 pub const CARD: &str = "mafold/agent-panel";
@@ -39,12 +45,6 @@ pub const FLAG: &str = "headerMenuV2";
 /// How often the panel is written even when nothing changed: the card reads
 /// `at` older than 20 minutes as a computer that stopped.
 pub const REFRESH: Duration = Duration::from_secs(300);
-
-/// A reading older than this says nothing about the window now.
-const READING_TOO_OLD: i64 = 7 * 86_400;
-
-/// At most this many limits ride `own` (the card reads 8).
-const MAX_LIMITS: usize = 8;
 
 /// While idle, the Codex plan is read at most this often ([`codex_unread`]):
 /// every answer a turn gets says it anyway.
@@ -84,13 +84,15 @@ pub fn turns(active: usize, since: Option<i64>) {
     }
 }
 
-/// The owner changed the agent's config (`botConfigUpdated`): a model picked
-/// on the area's chips shows there now, not after the next turn or 5 minutes.
-pub fn config_changed() {
+/// Something the status is written from moved — a setting, a login's usage
+/// just read, a login signed in or dropped: it is written now, not after the
+/// next turn or 5 minutes.
+pub fn changed() {
     kick().notify_one();
 }
 
-/// A turn's stats named the model it ran.
+/// A turn's stats named the model it ran, and none was picked for it: what
+/// this agent runs where nobody picked one.
 pub fn saw_model(model: &str) {
     let model = model.trim();
     if model.is_empty() {
@@ -118,35 +120,26 @@ fn merge_pools(kept: &mut Vec<(i64, CodexPool)>, said: Vec<CodexPool>, now: i64)
     }
 }
 
-/// One Claude login on this machine, as the files have it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Seat {
-    pub name: String,
-    /// Signed out, or refused on a real run: no turn can run on it.
-    pub out: bool,
-    /// An account-wide window is full until then (registry mark).
-    pub full_until: Option<i64>,
-    /// Its last reading, if any.
-    pub reading: Option<Reading>,
-}
-
-/// Everything [`build`] reads.
+/// Everything [`status`] is made of.
 #[derive(Debug, Clone)]
 pub struct Inputs {
     /// The agent's display name.
     pub name: String,
     pub runtime: String,
     pub place: String,
+    /// What the owner picked for every chat; the api asks its own settings.
+    pub picked: Option<String>,
+    /// The model a turn runs with none picked, when it is known.
     pub model: Option<String>,
     pub active: usize,
     pub since: Option<i64>,
     /// `getBot`'s `fuel` (`crate::fuel`): None = the runtime's own login.
     pub fuel: Option<String>,
-    /// The login turns try first (`/account`, the sheet's `account`).
+    /// The login turns try first when the chat they are in picks none.
     pub preferred: String,
     /// In the order a turn tries them, `preferred` first. Empty when the
     /// agent doesn't run on Claude logins.
-    pub seats: Vec<Seat>,
+    pub seats: Vec<Login>,
     /// Its Codex plan's pools as last said ([`saw_codex`]). Empty when the
     /// agent doesn't run on Codex.
     pub codex: Vec<(i64, CodexPool)>,
@@ -158,156 +151,43 @@ pub fn on_claude_seats(runtime: &str, fuel: Option<&str>) -> bool {
     runtime == "claude-code" || (runtime == crate::harness::MAFOLD_HARNESS && crate::fuel::is_claude(fuel))
 }
 
-/// The panel's two halves: `data` (everyone) and `own` (its owner).
-pub fn build(i: &Inputs) -> (Value, Value) {
-    let seats = &i.seats;
-    let usable = seats.iter().position(|s| !s.out && s.full_until.is_none_or(|t| t <= i.now));
-    let claude = !seats.is_empty();
-
-    let mut own = Map::new();
-    let mut state = if i.active > 0 { "busy" } else { "ready" };
-
-    if claude {
-        own.insert(
-            "fuel".into(),
-            json!({
-                "kind": "plan",
-                "plan": "claude",
-                "seat": usable.map(|u| seats[u].name.clone()).unwrap_or_else(|| i.preferred.clone()),
-                "seats": seats.len(),
-            }),
-        );
-        let mut limits: Vec<Value> = Vec::new();
-        match usable {
-            Some(u) => {
-                if let Some(r) = &seats[u].reading {
-                    limits.extend(windows(r, i.now));
-                }
-                if seats[u].name != i.preferred {
-                    own.insert("switched".into(), json!(seats[u].name));
-                }
-            }
-            None => {
-                // No login can take a turn: full (waits for the first reset)
-                // or signed out (waits for a person).
-                let until = seats.iter().filter(|s| !s.out).filter_map(|s| s.full_until).min();
-                let problem = match until {
-                    Some(t) => json!({ "kind": "all_full", "until": t }),
-                    None => json!({ "kind": "signed_out" }),
-                };
-                if i.active == 0 {
-                    state = if until.is_some() { "waiting" } else { "stopped" };
-                }
-                own.insert("problem".into(), problem);
-                if let Some(r) = seats.iter().find(|s| s.name == i.preferred).and_then(|s| s.reading.as_ref()) {
-                    limits.extend(windows(r, i.now));
-                }
-            }
-        }
-        // Every other login, in one line each: the one the turn would have
-        // run on (when it moved), and the backups.
-        for (n, s) in seats.iter().enumerate() {
-            if Some(n) == usable || (usable.is_none() && s.name == i.preferred) {
-                continue;
-            }
-            limits.push(seat_line(s, i.now));
-        }
-        limits.truncate(MAX_LIMITS);
-        own.insert("limits".into(), Value::Array(limits));
+/// What this agent's computer says about it (`setBotPanel`'s `status`).
+pub fn status(i: &Inputs) -> AgentStatus {
+    let fuel = i.fuel.as_deref();
+    let pays = if !i.seats.is_empty() {
+        None
+    } else if crate::fuel::is_wallet(fuel) {
+        Some(json!({ "kind": "wallet" }))
+    } else if crate::fuel::is_go(fuel) {
+        Some(json!({ "kind": "plan", "plan": "opencode-go" }))
+    } else if crate::fuel::is_codex(fuel) || i.runtime == "codex" {
+        Some(json!({ "kind": "plan", "plan": "codex" }))
+    } else if crate::fuel::is_key(fuel) {
+        Some(json!({ "kind": "key", "provider": "" }))
     } else {
-        let fuel = i.fuel.as_deref();
-        let f = if crate::fuel::is_wallet(fuel) {
-            json!({ "kind": "wallet" })
-        } else if crate::fuel::is_go(fuel) {
-            json!({ "kind": "plan", "plan": "opencode-go" })
-        } else if crate::fuel::is_codex(fuel) || i.runtime == "codex" {
-            json!({ "kind": "plan", "plan": "codex" })
-        } else if crate::fuel::is_key(fuel) {
-            json!({ "kind": "key", "provider": "" })
-        } else {
-            Value::Null
-        };
-        if !f.is_null() {
-            own.insert("fuel".into(), f);
-        }
-        own.insert("limits".into(), Value::Array(codex_limits(&i.codex, i.model.as_deref(), i.now)));
-    }
-
-    let mut data = json!({
-        "v": 1,
-        "name": i.name,
-        "runtime": i.runtime,
-        "where": i.place,
-        "model": i.model.clone().unwrap_or_default(),
-        "state": state,
-        "at": i.now,
-    });
-    if state == "busy" {
-        if let Some(s) = i.since {
-            data["since"] = json!(s);
-        }
-    }
-    (data, Value::Object(own))
-}
-
-/// A reading's windows as the card's limits. A window whose reset has passed
-/// since it was read is unknown now, not still at its old percent.
-fn windows(r: &Reading, now: i64) -> Vec<Value> {
-    if now - r.t > READING_TOO_OLD {
-        return Vec::new();
-    }
-    r.windows.iter().filter_map(|w| limit(w, now, None)).collect()
-}
-
-fn limit(w: &Window, now: i64, seat: Option<&str>) -> Option<Value> {
-    let (kind, model) = match w.kind.as_str() {
-        "session" | "five_hour" => ("session", None),
-        "weekly_all" | "seven_day" => ("week", None),
-        "weekly_scoped" => ("model", w.model.clone()),
-        k => {
-            let m = ["opus", "sonnet", "haiku", "fable"].into_iter().find(|m| k.ends_with(&format!("_{m}")))?;
-            ("model", w.model.clone().or_else(|| Some(capitalized(m))))
-        }
+        None
     };
-    let rolled = w.resets.is_some_and(|t| t <= now);
-    let mut v = json!({ "kind": kind, "pct": if rolled { Value::Null } else { json!(w.pct.round() as i64) } });
-    if let Some(t) = w.resets.filter(|_| !rolled) {
-        v["resets"] = json!(t);
+    AgentStatus {
+        at: i.now,
+        name: i.name.clone(),
+        runtime: i.runtime.clone(),
+        place: i.place.clone(),
+        model: i.model.clone(),
+        active: i.active,
+        since: i.since,
+        fuel: pays,
+        logins: i.seats.clone(),
+        pools: i.codex.iter().map(|(t, p)| pool(*t, p)).collect(),
     }
-    if let Some(m) = model {
-        v["model"] = json!(m);
-    }
-    if let Some(s) = seat {
-        v["seat"] = json!(s);
-    }
-    Some(v)
 }
 
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-}
-
-/// The pool an agent's turns on Codex draw on, and when it was said: the one
-/// named after its model (`GPT-5.3-Codex-Spark`), else the account's.
-fn codex_pool<'a>(pools: &'a [(i64, CodexPool)], model: Option<&str>) -> Option<&'a (i64, CodexPool)> {
-    let model = model.unwrap_or_default().trim();
-    pools
-        .iter()
-        .find(|(_, p)| p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(model)))
-        .or_else(|| pools.iter().find(|(_, p)| p.name.is_none()))
-}
-
-/// That pool's windows as the card's limits, the shorter first — only the
-/// lengths the card has words for (5 hours, a week). A window whose reset has
-/// passed since it was said is unknown now.
-fn codex_limits(pools: &[(i64, CodexPool)], model: Option<&str>, now: i64) -> Vec<Value> {
-    let Some((_, pool)) = codex_pool(pools, model).filter(|(t, _)| now - t <= READING_TOO_OLD) else {
-        return Vec::new();
-    };
-    let mut windows: Vec<&CodexWindow> = pool.windows.iter().collect();
-    windows.sort_by_key(|w| w.minutes);
-    windows
+/// A Codex pool as the status has it: its windows by the length Codex calls
+/// them, the shorter first — only the lengths there are words for (5 hours, a
+/// week).
+fn pool(at: i64, p: &CodexPool) -> Pool {
+    let mut said: Vec<_> = p.windows.iter().collect();
+    said.sort_by_key(|w| w.minutes);
+    let windows = said
         .into_iter()
         .filter_map(|w| {
             let kind = match w.minutes {
@@ -315,45 +195,32 @@ fn codex_limits(pools: &[(i64, CodexPool)], model: Option<&str>, now: i64) -> Ve
                 10_080 => "weekly_all",
                 _ => return None,
             };
-            limit(&Window { kind: kind.into(), pct: w.pct, resets: w.resets, model: None }, now, None)
+            Some(agent_status::Window { kind: kind.into(), pct: w.pct, resets: w.resets, model: None })
         })
-        .collect()
+        .collect();
+    Pool { name: p.name.clone(), reading: agent_status::Reading { at, windows } }
+}
+
+/// The panel's two halves where no chat has settings of its own: `data`
+/// (everyone) and `own` (its owner).
+pub fn build(i: &Inputs) -> (Value, Value) {
+    agent_status::panel(&status(i), Picked { account: Some(&i.preferred), model: i.picked.as_deref() }, i.now)
 }
 
 /// Nothing kept says how full that pool is now: never said, said too long
 /// ago, or a window started over since. Read again then, while idle.
-fn codex_unread(pools: &[(i64, CodexPool)], model: Option<&str>, now: i64) -> bool {
-    match codex_pool(pools, model) {
+fn codex_unread(i: &Inputs) -> bool {
+    let s = status(i);
+    let model = s.runs(Picked { account: None, model: i.picked.as_deref() });
+    match s.pool(model.as_deref()) {
         None => true,
-        Some((t, p)) => now - t > READING_TOO_OLD || p.windows.iter().any(|w| w.resets.is_some_and(|r| r <= now)),
-    }
-}
-
-/// One line for a login the turn isn't running on: full until its reset,
-/// else its fullest account-wide window, else unknown (an idle backup can
-/// only be read once a turn runs on it).
-fn seat_line(s: &Seat, now: i64) -> Value {
-    if let Some(t) = s.full_until.filter(|t| *t > now) {
-        return json!({ "kind": "week", "pct": 100, "resets": t, "seat": s.name });
-    }
-    let fullest = s
-        .reading
-        .as_ref()
-        .filter(|r| now - r.t <= READING_TOO_OLD)
-        .into_iter()
-        .flat_map(|r| r.windows.iter())
-        .filter(|w| matches!(w.kind.as_str(), "session" | "weekly_all" | "five_hour" | "seven_day"))
-        .filter(|w| w.resets.is_none_or(|t| t > now))
-        .max_by(|a, b| a.pct.total_cmp(&b.pct));
-    match fullest.and_then(|w| limit(w, now, Some(&s.name))) {
-        Some(v) if !s.out => v,
-        _ => json!({ "kind": "week", "pct": null, "seat": s.name }),
+        Some(p) => i.now - p.reading.at > READING_TOO_OLD || p.reading.windows.iter().any(|w| w.resets.is_some_and(|r| r <= i.now)),
     }
 }
 
 /// This machine's Claude logins in the order a turn tries them, read from
 /// the files (no probe).
-pub fn seats_here(preferred: &str, now: i64) -> Vec<Seat> {
+pub fn seats_here(preferred: &str, now: i64) -> Vec<Login> {
     use crate::commands::StoredLogin;
     let reg = crate::accounts::load();
     reg.ordered(Some(preferred))
@@ -364,8 +231,12 @@ pub fn seats_here(preferred: &str, now: i64) -> Vec<Seat> {
             let out = matches!(stored, StoredLogin::Missing | StoredLogin::Unreadable(_))
                 || reg.refused(&a.name, crate::commands::credential_fingerprint(&env).as_deref());
             let full_until = reg.exhausted_at(&a.name, now).filter(|x| x.scope.is_none()).map(|x| x.until);
-            let reading = crate::seat_usage::read_history(&crate::seat_usage::history_path(&a.name)).pop();
-            Seat { name: a.name, out, full_until, reading }
+            let reading = crate::seat_usage::read_history(&crate::seat_usage::history_path(&a.name)).pop().map(|r| agent_status::Reading {
+                at: r.t,
+                windows: r.windows.into_iter().map(|w| agent_status::Window { kind: w.kind, pct: w.pct, resets: w.resets, model: w.model }).collect(),
+            });
+            let tier = if a.is_default() { crate::commands::plan_tier() } else { crate::seat_usage::known_plan(&a) };
+            Login { name: a.name, out, full_until, tier, reading }
         })
         .collect()
 }
@@ -392,15 +263,13 @@ pub struct CodexLogin {
     pub from: Option<String>,
 }
 
-/// The model the area names: what the owner picked, else what the last turn
-/// ran on — on Codex, else the one a turn would run (`codex_model`), as Codex
-/// spells it.
-fn shown_model(picked: Option<String>, ran: Option<String>, codex: bool) -> Option<String> {
-    let model = picked.or(ran);
+/// The model a turn runs with none picked: what the last such turn ran, or on
+/// Codex the one it would run (`codex_model`), as Codex spells it.
+fn unpicked_model(ran: Option<String>, codex: bool) -> Option<String> {
     if codex {
-        return Some(crate::harness::codex_fuel::codex_model(model.as_deref()));
+        return Some(crate::harness::codex_fuel::codex_model(ran.as_deref()));
     }
-    model
+    ran
 }
 
 /// The inputs right now.
@@ -417,7 +286,8 @@ pub fn gather(s: Settings, name: &str, place: &str) -> Inputs {
         name: name.chars().take(40).collect(),
         runtime: s.runtime,
         place: place.to_string(),
-        model: shown_model(s.model, ran, on_codex),
+        picked: s.model,
+        model: unpicked_model(ran, on_codex),
         active,
         since,
         fuel: s.fuel,
@@ -431,7 +301,7 @@ pub fn gather(s: Settings, name: &str, place: &str) -> Inputs {
 /// Read how full the Codex plan is when `i` says nothing current about it,
 /// the agent is idle and the last read here was long enough ago.
 async fn read_codex_if_unread(login: &CodexLogin, i: &mut Inputs, read_at: &mut Option<i64>) {
-    if i.active > 0 || !codex_unread(&i.codex, i.model.as_deref(), i.now) || read_at.is_some_and(|t| i.now - t < CODEX_READ_EVERY) {
+    if i.active > 0 || !codex_unread(i) || read_at.is_some_and(|t| i.now - t < CODEX_READ_EVERY) {
         return;
     }
     *read_at = Some(i.now);
@@ -445,12 +315,14 @@ async fn read_codex_if_unread(login: &CodexLogin, i: &mut Inputs, read_at: &mut 
     }
 }
 
-/// The same panel, `at` aside.
+/// The same panel, the time it was said aside.
 fn same(a: &Value, b: &Value) -> bool {
     let strip = |v: &Value| {
         let mut v = v.clone();
-        if let Some(o) = v.get_mut("data").and_then(Value::as_object_mut) {
-            o.remove("at");
+        for half in ["data", "status"] {
+            if let Some(o) = v.get_mut(half).and_then(Value::as_object_mut) {
+                o.remove("at");
+            }
         }
         v
     };
@@ -509,7 +381,7 @@ where
                 read_codex_if_unread(login, &mut i, &mut codex_read_at).await;
             }
             let (data, own) = build(&i);
-            let panel = json!({ "card": CARD, "data": data, "own": own });
+            let panel = json!({ "card": CARD, "data": data, "own": own, "status": status(&i) });
             if forced || last.as_ref().is_none_or(|l| !same(l, &panel)) {
                 match client.call("setBotPanel", json!({ "panel": panel })).await {
                     Ok(_) => last = Some(panel),
@@ -525,6 +397,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_status::{Reading, Window};
+    use mafold_harness::CodexWindow;
 
     const NOW: i64 = 1_800_000_000;
 
@@ -580,21 +454,23 @@ mod tests {
         Window { kind: kind.into(), pct, resets, model: model.map(str::to_string) }
     }
 
-    fn seat(name: &str, out: bool, full_until: Option<i64>, windows: Vec<Window>) -> Seat {
-        Seat {
+    fn seat(name: &str, out: bool, full_until: Option<i64>, windows: Vec<Window>) -> Login {
+        Login {
             name: name.into(),
             out,
             full_until,
-            reading: (!windows.is_empty()).then_some(Reading { t: NOW - 60, windows }),
+            tier: None,
+            reading: (!windows.is_empty()).then_some(Reading { at: NOW - 60, windows }),
         }
     }
 
-    fn inputs(seats: Vec<Seat>) -> Inputs {
+    fn inputs(seats: Vec<Login>) -> Inputs {
         Inputs {
             name: "Claude Code".into(),
             runtime: "claude-code".into(),
             place: "mafold.cicd".into(),
-            model: Some("claude-opus-5-5".into()),
+            picked: Some("claude-opus-5-5".into()),
+            model: None,
             active: 0,
             since: None,
             fuel: None,
@@ -711,6 +587,7 @@ mod tests {
         let a = json!({ "card": CARD, "data": d1, "own": o1 });
         let b = json!({ "card": CARD, "data": d2, "own": o2 });
         assert!(same(&a, &b));
+        assert!(same(&json!({ "status": status(&i) }), &json!({ "status": status(&later) })));
         let mut busy = later.clone();
         busy.active = 1;
         let (d3, o3) = build(&busy);
@@ -728,7 +605,7 @@ mod tests {
         let mut i = inputs(vec![]);
         i.runtime = "mafold-harness".into();
         i.fuel = Some("codex".into());
-        i.model = Some(model.into());
+        i.picked = Some(model.into());
         i.codex = pools.into_iter().map(|p| (NOW - 60, p)).collect();
         i
     }
@@ -758,19 +635,19 @@ mod tests {
     fn a_codex_window_that_started_over_is_unknown_and_read_again() {
         let i = on_codex("gpt-5.6-sol", vec![pool(None, &[(300, 97.0, NOW - 10), (10_080, 40.0, NOW + 86_400)])]);
         assert_eq!(build(&i).1["limits"][0], json!({ "kind": "session", "pct": null }));
-        assert!(codex_unread(&i.codex, i.model.as_deref(), NOW));
+        assert!(codex_unread(&i));
         let fresh = on_codex("gpt-5.6-sol", vec![pool(None, &[(300, 3.0, NOW + 7200)])]);
-        assert!(!codex_unread(&fresh.codex, fresh.model.as_deref(), NOW));
+        assert!(!codex_unread(&fresh));
         // Never said, or only about another pool: read.
-        assert!(codex_unread(&[], Some("gpt-5.6-sol"), NOW));
+        assert!(codex_unread(&on_codex("gpt-5.6-sol", vec![])));
         let other = on_codex("gpt-5.6-sol", vec![pool(Some("GPT-5.3-Codex-Spark"), &[(300, 1.0, NOW + 60)])]);
-        assert!(codex_unread(&other.codex, other.model.as_deref(), NOW));
+        assert!(codex_unread(&other));
         assert_eq!(build(&other).1["limits"], json!([]));
         // Said too long ago: says nothing now.
         let mut old = fresh.clone();
         old.codex[0].0 = NOW - READING_TOO_OLD - 1;
         assert_eq!(build(&old).1["limits"], json!([]));
-        assert!(codex_unread(&old.codex, old.model.as_deref(), NOW));
+        assert!(codex_unread(&old));
     }
 
     #[test]
@@ -786,10 +663,11 @@ mod tests {
     #[test]
     fn on_codex_with_no_pick_the_model_a_turn_runs() {
         let default = mafold_core::mafold_types::connections::codex::DEFAULT_MODEL;
-        assert_eq!(shown_model(None, None, true).as_deref(), Some(default));
-        assert_eq!(shown_model(Some("codex/gpt-6.2-sol".into()), None, true).as_deref(), Some("gpt-6.2-sol"));
-        assert_eq!(shown_model(None, Some("gpt-5.6-luna".into()), true).as_deref(), Some("gpt-5.6-luna"));
-        assert_eq!(shown_model(None, None, false), None);
+        assert_eq!(unpicked_model(None, true).as_deref(), Some(default));
+        assert_eq!(unpicked_model(Some("gpt-5.6-luna".into()), true).as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(unpicked_model(None, false), None);
+        // A pick is said the way Codex spells it.
+        assert_eq!(build(&on_codex("codex/gpt-6.2-sol", vec![])).0["model"], "gpt-6.2-sol");
     }
 
     #[test]

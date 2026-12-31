@@ -524,7 +524,7 @@ impl Harness for ClaudeCode {
             if v["type"] == "assistant" {
                 let usage = RunStats::anthropic(&v["message"]["usage"]);
                 let _ = sink.send(AgentEvent::Stats(RunStats {
-                    model: v["message"]["model"].as_str().map(str::to_string),
+                    model: ran_model(&v["message"]),
                     context_used_tokens: usage.input_tokens,
                     context_basis: usage.input_tokens.map(|_| "last_request_input".into()),
                     ..Default::default()
@@ -1195,6 +1195,12 @@ fn permission_watcher(file: String, sink: UnboundedSender<AgentEvent>) -> PermWa
         }
     });
     PermWatch { task, file }
+}
+
+/// The model an assistant message ran. Claude Code writes a few itself (an
+/// API error, a refused sign-in) and names their model `<synthetic>`: none ran.
+fn ran_model(message: &Value) -> Option<String> {
+    message["model"].as_str().filter(|m| *m != "<synthetic>").map(str::to_string)
 }
 
 /// The context size a `compact_boundary` event says it compacted. Its own
@@ -2385,6 +2391,13 @@ mod tests {
 
     /// The `/api/oauth/usage` windows become the seat's limits, most-occupied
     /// first, labelled the way `/stats` labels them.
+    #[test]
+    fn claude_codes_own_words_ran_no_model() {
+        assert_eq!(ran_model(&serde_json::json!({ "model": "claude-opus-5-6" })).as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(ran_model(&serde_json::json!({ "model": "<synthetic>" })), None);
+        assert_eq!(ran_model(&serde_json::json!({})), None);
+    }
+
     #[test]
     fn seat_limit_labels_follow_the_stats_card() {
         let scoped: Value = serde_json::json!({ "scope": { "model": { "display_name": "Fable" } } });

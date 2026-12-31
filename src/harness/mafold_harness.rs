@@ -648,7 +648,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
                     exe: claude_fuel::bridge_exe(&env),
                     guest,
                 };
-                Arc::new(move |messages: &[Value]| {
+                Arc::new(move |messages: &[Value], _| {
                     let end = messages.len().saturating_sub(1);
                     Arc::new(ClaudeEngine::new(claude_fuel::Spawn {
                         history: end..end,
@@ -659,7 +659,7 @@ async fn run_turn(turn: Turn, sink: UnboundedSender<AgentEvent>, home: &std::pat
             }
             _ => {
                 let shared = shared.clone();
-                Arc::new(move |_: &[Value]| shared.get().expect("the turn's runtime is set before it runs").clone())
+                Arc::new(move |_: &[Value], _| shared.get().expect("the turn's runtime is set before it runs").clone())
             }
         };
         plugins.push(Arc::new(Subagents {

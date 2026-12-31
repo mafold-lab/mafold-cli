@@ -415,6 +415,14 @@ fn plans() -> &'static Mutex<HashMap<String, (Option<String>, String, Option<f64
     P.get_or_init(Default::default)
 }
 
+/// The plan of `acct`'s login, when it was asked since the login changed.
+/// Asks nobody.
+pub fn known_plan(acct: &crate::accounts::Account) -> Option<String> {
+    let plans = plans().lock().unwrap_or_else(|p| p.into_inner());
+    let (was, label, _) = plans.get(&acct.name)?;
+    (*was == crate::commands::credential_fingerprint(&acct.env())).then(|| label.clone())
+}
+
 async fn plan_for(acct: &crate::accounts::Account) -> (String, Option<f64>) {
     let fp = crate::commands::credential_fingerprint(&acct.env());
     if let Some((was, label, cap)) = plans().lock().unwrap_or_else(|p| p.into_inner()).get(&acct.name) {
