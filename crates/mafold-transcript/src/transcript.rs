@@ -669,6 +669,14 @@ impl Transcript {
         }
     }
 
+    /// Say where the whole output of a call is, when its card holds only the
+    /// start of it ([`render::ToolStep`]'s `whole`). While its group is open.
+    pub fn whole(&mut self, id: &str, at: &str) {
+        if let Some(GroupItem::Step(s)) = self.open.get(id).and_then(|&i| self.group.get_mut(i)) {
+            s.whole = Some(at.to_string());
+        }
+    }
+
     /// Stamp an answer into the pending `{% mafold/ask %}` card. False when
     /// there is no unanswered one.
     pub fn stamp_ask(&mut self, answer: &str) -> bool {
@@ -1153,6 +1161,19 @@ mod tests {
     /// A quiet reply is only what was said and the cards the model wrote: no
     /// run card, no fold, no stamp — and what came after a step still starts
     /// a paragraph of its own, not glued to the sentence before it.
+    #[test]
+    fn a_step_says_where_its_whole_output_is() {
+        let mut tx = Transcript::new();
+        tx.push(&call("t1", "Bash", json!({ "command": "cargo test" })));
+        tx.whole("t1", "abc.json#0");
+        tx.push(&result("t1", "first line"));
+        tx.push(&call("t2", "apply_patch", json!({ "file_path": "a.rs", "unified_diff": "--- a.rs\n+++ a.rs\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n" })));
+        tx.whole("t2", "abc.json#1");
+        let md = tx.finish();
+        assert!(md.contains("{% mafold/tool whole=\"abc.json#0\" name=\"Bash\""), "{md}");
+        assert!(md.contains("{% mafold/diff whole=\"abc.json#1\" file=\"a.rs\" tool=\"apply_patch\" added=1 removed=1 %}\n same\n-old\n+new\n"), "{md}");
+    }
+
     #[test]
     fn a_quiet_reply_shows_what_was_said_and_none_of_its_working() {
         let mut t = Transcript::new().quiet();

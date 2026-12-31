@@ -43,6 +43,7 @@ mod garden;
 mod inline_draft;
 mod fuel;
 mod harness;
+mod history;
 mod inbox;
 mod install;
 mod installed;

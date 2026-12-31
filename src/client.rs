@@ -408,7 +408,7 @@ impl Client {
 
     /// Did the SERVER answer with a refusal (as opposed to the request dying in
     /// transit)? Such a call must not be retried — the answer won't change.
-    fn is_api_error(e: &anyhow::Error) -> bool {
+    pub(crate) fn is_api_error(e: &anyhow::Error) -> bool {
         e.downcast_ref::<mafold_core::RpcError>()
             .is_some_and(|re| matches!(re, mafold_core::RpcError::Api(_)))
     }
@@ -759,6 +759,22 @@ impl Client {
     /// What this account may read of a message's controlled state.
     pub async fn get_card_state(&self, message_id: &str) -> Result<Value> {
         self.post("getCardState", json!({ "message_id": message_id })).await
+    }
+
+    /// Bring lines of another tool's chat into a channel here (`importChat`).
+    /// The same lines again are the same messages, so it is retried.
+    pub async fn import_chat(&self, body: Value) -> Result<Value> {
+        self.post_idempotent("importChat", body).await
+    }
+
+    /// Take out the brought-over chats the owner dropped on `card` (`undoImport`).
+    pub async fn undo_import(&self, card: &str, source: &str) -> Result<Value> {
+        self.post_idempotent("undoImport", json!({ "card": card, "source": source })).await
+    }
+
+    /// Which of these chats of another tool the owner has here (`importedChats`).
+    pub async fn imported_chats(&self, source: &str, ids: &[&str]) -> Result<Value> {
+        self.post_idempotent("importedChats", json!({ "source": source, "ids": ids })).await
     }
 
     /// Threads this account is in with something unread (`unreadThreads`).

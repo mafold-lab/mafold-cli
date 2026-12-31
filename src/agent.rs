@@ -3566,6 +3566,8 @@ const CONTROL: &[ControlCommand] = &[
     ControlCommand { name: "status", description: "Agent, session, account & daemon info", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Circle, takes: Takes::Nothing },
     // A folder the owner set for the chat in the settings, only they move (`cwd_hold`).
     ControlCommand { name: "cwd", description: "Show the working directory — with a path, set it for this chat", arg_hint: Some("[path | default]"), menu: Menu::All, effect: Effect::Reversible, who: Who::Circle, takes: Takes::Path },
+    // Listed only while there are chats to bring (`publish_commands`).
+    ControlCommand { name: "import", description: "Bring over the chats you had in Codex", arg_hint: None, menu: Menu::Hidden, effect: Effect::Reversible, who: Who::Owner, takes: Takes::Nothing },
     ControlCommand { name: "access", description: "Who may use this bot, and who pays", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Words(1) },
     ControlCommand { name: "help", description: "What this agent can do", arg_hint: None, menu: Menu::All, effect: Effect::Reversible, who: Who::Anyone, takes: Takes::Nothing },
 ];
@@ -3591,7 +3593,54 @@ fn think_arg(arg: &str, on: u32) -> Think {
 
 /// The row for a control command, if `name` is one.
 fn control_command(name: &str) -> Option<&'static ControlCommand> {
-    CONTROL.iter().find(|c| c.name == name)
+    // A command of a feature that isn't open yet is no command: `/import` is
+    // whatever the harness makes of it.
+    CONTROL.iter().find(|c| c.name == name && (name != "import" || crate::flags::enabled(crate::history::FLAG)))
+}
+
+/// Does this agent work on a Codex login — Codex itself, or Mafold Harness on
+/// its owner's? The one whose chats in Codex it can offer to carry on.
+async fn on_a_codex_login(harness_id: &str) -> bool {
+    harness_id == "codex" || harness_on_codex(harness_id).await
+}
+
+/// Take up what the owner picked on the card of chats to bring over
+/// (`crate::history`): a pick just made, or one made while we were away.
+fn bring_history(client: &Client, my_username: &str, owner: Option<String>, workdirs: &Workdirs) {
+    let Some(owner) = owner else { return };
+    let workdirs = workdirs.clone();
+    crate::history::wake(client.clone(), my_username.to_string(), owner, move |surface, dir| {
+        // Work goes on in the chat's own folder, as `/cwd` would set it.
+        let workdirs = workdirs.clone();
+        tokio::spawn(async move {
+            let mut w = workdirs.lock().await;
+            w.insert(surface, dir);
+            save_workdirs(&w);
+        });
+    });
+}
+
+/// The line over that card.
+fn history_hello(lang: IntroLang, name: &str) -> String {
+    let from = crate::history::codex::SOURCE;
+    match lang {
+        IntroLang::Zh => format!("{name}，上次在 {from} 里做的，接着哪件？"),
+        IntroLang::En => format!("{name}, here's what you were doing in {from}. Which one do we pick up?"),
+    }
+}
+
+/// Post it in the owner's direct chat. False: nothing to offer, or it failed.
+async fn offer_history(client: &Client, my_username: &str, owner_username: &str, chat_id: &str) -> bool {
+    let who = client.get_user(owner_username).await.ok();
+    let name = who.as_ref().and_then(|u| u["display_name"].as_str()).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(owner_username);
+    let hello = history_hello(intro_lang_for(client, owner_username).await, name);
+    match crate::history::offer(client, my_username, owner_username, chat_id, &hello).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            eprintln!("history: couldn't post the card ({e:#})");
+            false
+        }
+    }
 }
 
 /// May a control command run on this message? Irreversible ones in a group
@@ -3639,6 +3688,9 @@ fn control_commands(harness_id: &str) -> Vec<Value> {
 /// and publish it. Best-effort — a failure just leaves the previous menu.
 async fn publish_commands(client: &Client, workdir: &str, harness: &Arc<dyn Harness>) {
     let mut commands = control_commands(harness.id());
+    if on_a_codex_login(harness.id()).await && crate::history::any().await {
+        commands.extend(control_command("import").map(|c| serde_json::json!({ "command": c.name, "description": c.description })));
+    }
     if let Value::Array(discovered) = harness.discover(workdir) {
         commands.extend(discovered);
     }
@@ -4588,6 +4640,16 @@ fn arm_boot_intro(
                 return;
             }
         };
+        // Someone who comes from Codex has work under way there: that is the
+        // first thing to say, and it needs no turn to say it.
+        if on_a_codex_login(harness.id()).await
+            && crate::history::any().await
+            && offer_history(&client, &my_username, &owner_username, &chat_id).await
+        {
+            mark_intro(&my_username, "boot");
+            println!("✓ first contact: offered @{owner_username} the chats they had in Codex");
+            return;
+        }
         let host = crate::session::device_name();
         let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
         let model = owner.read().await.model.clone().unwrap_or_else(|| "the agent default".into());
@@ -4809,6 +4871,8 @@ async fn connect_and_run(
             (false, None) => println!("intro: no owner resolved — skipping the first-boot report"),
         }
     }
+
+    bring_history(client, my_username, allow.read().await.owner.clone(), workdirs);
 
     // Event-log cursor: the highest hub `seq` this daemon has processed,
     // persisted per bot. The hello's head seq says how far behind we are; the
@@ -5334,6 +5398,13 @@ async fn connect_and_run(
         // in the web app, another machine running this bot pushed): catch up.
         // A flag was switched on the server (`setFlag`): the new values,
         // evaluated for this bot. The next turn's prompt reads them.
+        // The owner picked chats to bring over, or took some back.
+        if method == "events.cardState" {
+            if crate::history::is_pick(my_username, &env["params"]) {
+                bring_history(client, my_username, allow.read().await.owner.clone(), workdirs);
+            }
+            continue;
+        }
         if method == "events.flagsChanged" {
             crate::flags::ingest(&env["params"]);
             // Which cards are on offer is the server's call per flag
@@ -5867,6 +5938,25 @@ async fn connect_and_run(
                     harness.clone(), my_username.to_string(), owner_username.map(str::to_string),
                 );
                 tokio::spawn(async move { login_flow(client, chat_id, channel, arg, chat_states, login_owner, harness, me, owner_name).await; });
+                continue;
+            }
+            if name == "import" {
+                // The card goes where only the owner reads it, wherever they
+                // asked from.
+                let (client, me, harness, who) = (client.clone(), my_username.to_string(), harness.clone(), sender_lc.clone());
+                let (chat_id, channel) = (m.conversation_id.clone(), m.channel_id.clone());
+                tokio::spawn(async move {
+                    let here = on_a_codex_login(harness.id()).await && crate::history::any().await;
+                    let posted = match client.resolve_chat(&who).await {
+                        Ok(dm) if here => offer_history(&client, &me, &who, &dm).await,
+                        _ => false,
+                    };
+                    if !posted {
+                        let _ = client
+                            .send_to(Dest::chat(&chat_id).channel(channel.as_deref()), "There are no Codex chats on my computer to bring over.")
+                            .await;
+                    }
+                });
                 continue;
             }
             // A control command arriving as a REPLY may be answering one of
@@ -11440,6 +11530,11 @@ async fn handle(
             .await
             .or(group_context)
         }
+        _ => group_context,
+    };
+    // …and in a chat brought over from another tool, where the rest of it is.
+    let group_context = match (&prior, &resumed, crate::history::note(bot, channel_id)) {
+        (None, None, Some(note)) => Some(group_context.map_or(note.clone(), |g| format!("{note}\n\n{g}"))),
         _ => group_context,
     };
     // …and in a thread that session has only the thread to go on.
@@ -18119,7 +18214,7 @@ mod gate_tests {
     fn the_table_declares_whose_each_command_is() {
         use super::Who;
         let of = |w: Who| super::CONTROL.iter().filter(|c| c.who == w).map(|c| c.name).collect::<Vec<_>>();
-        assert_eq!(of(Who::Owner), ["model", "think", "account", "login"], "the whole chat's model and thinking, the machine's Claude sign-ins");
+        assert_eq!(of(Who::Owner), ["model", "think", "account", "login", "import"], "the whole chat's model and thinking, the machine's Claude sign-ins");
         assert_eq!(of(Who::Circle), ["resume", "status", "cwd"], "the owner's machine, or the whole chat");
         // What's left acts only on the guest's own: their `#guest` session,
         // their runs, or reads what anyone let in may know.

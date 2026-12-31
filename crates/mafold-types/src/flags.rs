@@ -1535,13 +1535,16 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         default: false,
         dev_default: true,
         label: "Import a chat history",
-        description: "importMessages: you bring a history from another tool (Codex, Claude Code) \
-                      into your chat with your own agent. Each message keeps where it came from \
-                      and shows External where the time goes. Nothing in it wakes the \
-                      agent. Off = the api refuses new imports; ones already there stay marked.",
+        description: "A new agent on your Codex login opens with the chats you had in Codex on its \
+                      computer (mafold/history), and brings the ones you pick into channels of \
+                      your chat with it; the channel list offers the rest later. importMessages \
+                      too: a history from another tool into your chat with your own agent. Each \
+                      message keeps where it came from and shows External where the time goes. \
+                      Nothing in it wakes the agent. Off = the api refuses new imports and the \
+                      agent says hello as before; what is already there stays marked.",
         owner: "ops",
         added: "2026-12",
-        clients: &[],
+        clients: &[Web, Phone, Daemon],
         server: ClosedWithoutRecord,
     },
     // ops 12-30 «右边的发送按钮 在没有内容的时候 可以变成一个voice的按钮 点击以后变成

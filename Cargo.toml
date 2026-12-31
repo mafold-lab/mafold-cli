@@ -1,6 +1,6 @@
 [package]
 name = "mafold-cli"
-version = "0.9.230"
+version = "0.9.231"
 edition = "2021"
 description = "Mafold from your terminal — a CLI client (chats / send) + a Claude Code agent daemon."
 license = "MIT"
@@ -56,6 +56,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 # `mafold diagnose` masks what looks like a token, a JWT or an email in the
 # logs it bundles (diagnose.rs) — shapes, not values, so a pattern language.
 regex = "1"
+# Codex compresses its older chats (`history::codex`). A decoder, no C.
+ruzstd = "0.9"
 # Mafold Harness's Glob and Grep tools (harness/computer.rs) walk the working
 # folder the way ripgrep does — .gitignore honoured, hidden files skipped — so
 # a search never wades through node_modules or target/.

@@ -216,6 +216,7 @@ const VISIBLE_WRITES: &[&str] = &[
     "pushAlert",
     "answerInlineQuery",
     "answerCardAction",
+    "importChat",
 ];
 
 /// A gathered value shorter than this is not treated as a credential: a

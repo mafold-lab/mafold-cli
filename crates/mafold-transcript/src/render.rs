@@ -1098,6 +1098,9 @@ pub struct ToolStep {
     /// Work a SUBAGENT did under this call, one summarized line each. Bounded:
     /// a subagent can run for hundreds of steps, and the card is 330pt wide.
     pub inner: Vec<String>,
+    /// Where all of its output is, when the card holds only the start of it:
+    /// `<uploaded file>#<n>`, the nth text of the JSON list in that file.
+    pub whole: Option<String>,
 }
 
 impl ToolStep {
@@ -1105,7 +1108,7 @@ impl ToolStep {
     const MAX_INNER: usize = 12;
 
     pub fn new(name: &str, input: &Value) -> Self {
-        Self { name: name.to_string(), input: input.clone(), out: None, inner: Vec::new() }
+        Self { name: name.to_string(), input: input.clone(), out: None, inner: Vec::new(), whole: None }
     }
 
     /// One step the subagent under this call took.
@@ -1128,7 +1131,14 @@ impl ToolStep {
         }
     }
     pub fn tag(&self) -> String {
-        tool_use_tag_inner(&self.name, &self.input, self.out.as_deref(), &self.inner)
+        let tag = tool_use_tag_inner(&self.name, &self.input, self.out.as_deref(), &self.inner);
+        let Some(whole) = &self.whole else { return tag };
+        // Every step is one card, and its first attribute follows its name.
+        let at = tag.find("mafold/").and_then(|i| Some(i + tag[i..].find(' ')?));
+        match at {
+            Some(i) => format!("{} whole=\"{}\"{}", &tag[..i], attr_esc(whole), &tag[i..]),
+            None => tag,
+        }
     }
 }
 
@@ -1433,10 +1443,30 @@ fn diff_tag_edit(lname: &str, name: &str, input: &Value) -> String {
             }
         }
         (a, r, body)
+    } else if let Some(diff) = input["unified_diff"].as_str() {
+        let body = diff_lines(diff);
+        let of = |c: char| body.lines().filter(|l| l.starts_with(c)).count();
+        (of('+'), of('-'), body)
     } else {
         synth_hunk(input["old_string"].as_str().unwrap_or(""), input["new_string"].as_str().unwrap_or(""))
     };
     diff_tag(file, name, added, removed, &body)
+}
+
+/// A unified diff's own lines, without the file and hunk headers: the card
+/// names the file, and draws no line numbers for a hunk to give.
+pub fn diff_lines(diff: &str) -> String {
+    let mut out = String::new();
+    let mut in_hunk = !diff.lines().any(|l| l.starts_with("@@"));
+    for l in diff.lines() {
+        if l.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && !l.starts_with('\\') {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn diff_tag_write(name: &str, input: &Value) -> String {

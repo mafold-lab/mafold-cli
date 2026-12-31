@@ -343,6 +343,55 @@ static WIN_USER_DIR: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// The secrets in something a person is going to read here: another tool's chat
+/// brought over (`crate::history`). By shape, as [`redact_text`], but only what
+/// is a secret: this is prose and code, where a commit hash, an address and
+/// `token = nextToken()` have to stay as they were.
+pub(crate) fn mask_secrets(s: &str) -> String {
+    static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)").unwrap()
+    });
+    static SIGNED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)([?&](?:x-amz-)?(?:signature|sig|credential|security-token)=)[^&\s"'<>)]{8,}"#).unwrap());
+    let mut out = s.to_string();
+    let mut swap = |re: &Regex, with: &dyn Fn(&regex::Captures) -> String| {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, |c: &regex::Captures| with(c)).into_owned();
+        }
+    };
+    swap(&KEY_BLOCK, &|c| format!("{}\n{MASK}\n{}", &c[1], &c[2]));
+    swap(&USERINFO, &|c| match c[0].contains(['$', '{', '<']) {
+        true => c[0].to_string(),
+        false => format!("{}{MASK}@", &c[1]),
+    });
+    swap(&SIGNED, &|c| format!("{}{MASK}", &c[1]));
+    swap(&JWT, &|_| MASK.to_string());
+    swap(&TOKEN, &|c| match c[0].bytes().any(|b| b.is_ascii_digit()) {
+        true => MASK.to_string(),
+        // `s_` starts plenty of names that are words.
+        false => c[0].to_string(),
+    });
+    swap(&SCHEME, &|c| match c[3].len() >= 16 && c[3].bytes().any(|b| b.is_ascii_digit()) {
+        true => format!("{}{}{MASK}", &c[1], &c[2]),
+        false => c[0].to_string(),
+    });
+    swap(&NAMED, &|c| {
+        let (key, value) = (&c[1], &c[3]);
+        let bare = value.trim_matches(['\\', '"', '\'']);
+        let quoted = bare.len() < value.len();
+        let env = key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        let code = bare.contains(['(', '$', '{', '<', '[', ' ', '•']) || bare.contains("::") || bare.starts_with("process.");
+        let digits = bare.bytes().any(|b| b.is_ascii_digit()) && bare.bytes().any(|b| b.is_ascii_alphabetic());
+        let password = key.to_ascii_lowercase().contains("passw");
+        let secret = bare.len() >= 6 && !code && ((env && !c[2].contains(' ')) || (digits && bare.len() >= 12) || (password && (quoted || digits)));
+        if !secret || key.to_ascii_lowercase().contains("public") || status_value(key, bare) {
+            return c[0].to_string();
+        }
+        format!("{key}{}{}", &c[2], value.replace(bare, MASK))
+    });
+    out
+}
+
 /// One string through rules 2–5. Returns it and how many values were masked.
 fn redact_text(s: &str, home: Option<&Regex>, computer: &[Regex]) -> (String, usize) {
     let mut n = 0;
