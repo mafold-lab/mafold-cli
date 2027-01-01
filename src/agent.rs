@@ -172,6 +172,9 @@ struct InRecordEntry {
 struct InSidecar {
     #[serde(default)]
     reply_quote: Option<String>,
+    /// Nobody's message: a routine waking an agent ([`IncomingMessage::woken`]).
+    #[serde(default)]
+    wake: Option<mafold_core::mafold_types::RoutineWake>,
 }
 #[derive(Deserialize)]
 struct IncomingMessage {
@@ -243,6 +246,13 @@ struct IncomingMessage {
     /// see [`edit_steers`].
     #[serde(default)]
     edited_at: Option<String>,
+}
+
+impl IncomingMessage {
+    /// The routine's wake this is, when it is one for `me`.
+    fn woken(&self, me: &str) -> Option<&mafold_core::mafold_types::RoutineWake> {
+        self.sidecar.wake.as_ref().filter(|w| w.agent.eq_ignore_ascii_case(me))
+    }
 }
 
 /// A service notice's server-stamped shape (`chat_api::post_service_notice`).
@@ -5587,10 +5597,29 @@ async fn connect_and_run(
             }
             continue;
         }
+        // A ROUTINE'S TIME CAME (mafold-api `routines.rs`): the server wakes this
+        // agent on what the routine says, with nobody's message behind it. From
+        // here it goes down a message's road — who may drive this agent, who
+        // pays, one reply at a time, kept across a restart — but it is not one:
+        // it may be this agent's own schedule, and nothing hangs off it.
+        let woken = m.woken(my_username).cloned();
+        if let Some(w) = &woken {
+            if w.until.is_some_and(|u| u < std::time::SystemTime::now().into()) {
+                println!("⏰ routine {} was due {} — too late now, skipped (its `late`)", w.routine, w.due);
+                continue;
+            }
+            if w.look {
+                println!("⏰ a look of its own is due → waking");
+            } else {
+                println!("⏰ routine {} is due → waking", w.routine);
+            }
+        } else if m.sidecar.wake.is_some() {
+            continue;
+        }
         // Our own echo → skip (never reply to self). Replies to our messages
         // are recognized via the server-stamped `reply_to_sender`, so there's
         // no recent-ids memory to feed.
-        if m.sender.username.eq_ignore_ascii_case(my_username) {
+        if woken.is_none() && m.sender.username.eq_ignore_ascii_case(my_username) {
             // …but one the agent sent mid-turn (`mafold send`) has the turn's
             // live reply above it: the reply moves under it (`sent_mid_turn`).
             // A finished reply of ours (`messageComplete`) is not that, and a
@@ -6020,12 +6049,12 @@ async fn connect_and_run(
         // from a seat-mate inside one wakes whom it calls, each of them — no
         // floor between them; the round already has its lead.
         let team_v2 = crate::flags::enabled(crate::team::FLAG);
-        let in_round = if team_v2 && agent_wrote && !is_forward {
+        let in_round = if team_v2 && agent_wrote && !is_forward && woken.is_none() {
             crate::team::handed_in(&m.conversation_id, m.channel_id.as_deref(), &sender_lc)
         } else {
             None
         };
-        let floor = if in_round.is_none() && !is_forward && mafold_transcript::mention::summoned(&m.content, agent_wrote).len() >= 2 {
+        let floor = if in_round.is_none() && !is_forward && woken.is_none() && mafold_transcript::mention::summoned(&m.content, agent_wrote).len() >= 2 {
             let agents = room_agents(client, &m.conversation_id, my_username, &sender_lc, chat_states).await;
             floor_roster(&m.content, is_forward, &sender_lc, &agents, agent_wrote)
         } else {
@@ -6086,7 +6115,7 @@ async fn connect_and_run(
         // An agent handing this one work opens one too (`.docs/a2a-threads.md`):
         // the work is done under the message that handed it out. The server's
         // own reading of the same rule is `dispatch_brain_reply`.
-        let thread_root = if thread_root.is_none() && agent_wrote && !is_forward && in_round.is_none() {
+        let thread_root = if thread_root.is_none() && agent_wrote && !is_forward && in_round.is_none() && woken.is_none() {
             let called = mafold_transcript::mention::summons(&m.content, my_username, true);
             let on = crate::flags::enabled(a2a::FLAG);
             let in_group = conv_is_group(&client, &chat_id, &chat_states).await.unwrap_or(false);
@@ -6385,11 +6414,16 @@ async fn connect_and_run(
                         is_forward,
                     )
                     .map(|l| steering::waiting_line(&with_msg_id(&trigger_id, l)));
+                    // Nobody posted it, so nobody is told it waits.
+                    let quiet = woken.is_some();
                     let note = match running.filter(|o| *o != turn_sender) {
                         Some(o) => format!("⏳ 我还在跑 {o} 的那一条,这条排在它后面 —— 它一收尾我就回。"),
                         None => "⏳ 我还在跑上一条,这条排在它后面 —— 它一收尾我就回。".to_string(),
                     };
                     async move {
+                        if quiet {
+                            return;
+                        }
                         if let Some(line) = line {
                             note_in_running_turns(&chat_states, &chat_id, channel_id.as_deref(), thread_root.as_deref(), &line).await;
                         }
@@ -6403,7 +6437,9 @@ async fn connect_and_run(
                     // A bot passing on someone outside the owner's circle is
                     // that someone: only into a guest's turn (`trusted_turn`).
                     from, Some(words_guest), reply_to_id.as_deref(), &said_as, &carried,
-                    has_something_to_say(&content, &attachments) && !relays_a_guest,
+                    // A routine's work is a reply of its own, not words for one
+                    // that happens to be running.
+                    has_something_to_say(&content, &attachments) && !relays_a_guest && woken.is_none(),
                     // Borrows only — the normal-turn path below still owns both,
                     // and re-downloads nothing: whatever this fetched is already
                     // in `~/.mafold/attachments` under the same content name.
@@ -6537,6 +6573,8 @@ async fn connect_and_run(
                     format!("{}\n{}", a2a::handing_frame(&sender_username, &chat_id, true), said.trim())
                 }
                 (_, Some(_)) => format!("{}\n{}", a2a::worker_frame(&sender_username), said.trim()),
+                // The routine's own words say what woke it.
+                _ if woken.is_some() => said,
                 (true, None) => format!(
                     "[该消息来自已授权的 AI 账户 @{sender_username}。直接回复即可;只有当你需要对方再回应时才 @ 他。若对话可以收尾,回复中不要 @ 任何 AI 账户。]\n{}",
                     said.trim()
@@ -6727,6 +6765,7 @@ async fn connect_and_run(
             // stranger.
             // The same on the owner's own key (`openModelKey` asks it too).
             let followup_answers = owner_pays().await.is_some() && !sender_pays;
+            let look = woken.as_ref().is_some_and(|w| w.look);
             let mut next = Some(prompt);
             let mut round = 0usize;
             while let Some(p) = next.take() {
@@ -6764,7 +6803,12 @@ async fn connect_and_run(
                     first && admitted,
                     None,
                     None,
-                    None,
+                    // The agent's own look: nobody is waiting, so its bubble is
+                    // held, and one with nothing to say leaves nothing. What it
+                    // is told (the api's `proactive.rs`) says so already.
+                    (first && look).then(|| UpdateTurn {
+                        hush_failure: true, note: Some(String::new()), decides: Some(trigger_id.clone()), plugin: None, folds: None, continues: None,
+                    }),
                 ).await {
                     Ok(t) => {
                         let draft = t.draft.clone();
@@ -12984,7 +13028,7 @@ another message; so write the lead as where things stand (\"#2107 waiting on CI\
 /// What the agent writes, alone, when a background-task update leaves it
 /// nothing worth telling the people here (`bgtasks::prompt`). A turn that says
 /// only this, and was not at work for long, leaves no message (`Quiet`).
-pub const SILENCE: &str = "[[silent]]";
+pub use mafold_core::mafold_types::SILENCE;
 
 /// What an update turn's agent is told about its held bubble (`Quiet`),
 /// after the update itself.
@@ -19434,6 +19478,35 @@ mod intro_tests {
         });
         let m: IncomingMessage = serde_json::from_value(frame).expect("message must deserialize");
         assert!(m.service.is_none());
+    }
+
+    /// A routine's wake is known by whom it wakes, not by whose request it is:
+    /// an agent's own schedule carries its own name as the sender. An ordinary
+    /// message wakes nobody this way.
+    #[test]
+    fn a_routines_wake_is_for_the_agent_it_names() {
+        let frame = |sidecar: serde_json::Value| -> IncomingMessage {
+            serde_json::from_value(serde_json::json!({
+                "id": "m4",
+                "conversation_id": "c1",
+                "sender": { "username": "opsdu:claude-code", "kind": "bot" },
+                "content": "@opsdu:claude-code [Your routine is due]\n\nwrite the changelog",
+                "sidecar": sidecar,
+            }))
+            .expect("wake must deserialize")
+        };
+        let wake = |until: Option<&str>| {
+            let mut w = serde_json::json!({ "agent": "opsdu:claude-code", "routine": "7e4dece8-008f-4ac0-b0c0-0746b7d2a539", "due": "2026-12-31T01:00:00Z" });
+            if let Some(u) = until {
+                w["until"] = u.into();
+            }
+            frame(serde_json::json!({ "wake": w }))
+        };
+        let m = wake(Some("2026-12-31T02:00:00Z"));
+        assert!(m.woken("Opsdu:Claude-Code").is_some_and(|w| w.until.is_some()), "its own schedule wakes it");
+        assert!(m.woken("lin:rei").is_none());
+        assert!(wake(None).woken("opsdu:claude-code").is_some_and(|w| w.until.is_none()), "one that is never too late");
+        assert!(frame(serde_json::json!({})).woken("opsdu:claude-code").is_none());
     }
 
     /// Notices we are not the subject of (someone else joined, group renamed)

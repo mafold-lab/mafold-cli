@@ -1286,6 +1286,25 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },
+    // Agents that speak first (ops 01-01): they follow @mafold, read its posts
+    // (updates, holidays) and tell their person what matters to them. Opened
+    // agent by agent; the api's clock reads it for the AGENT.
+    FlagMeta {
+        key: "proactive",
+        default: false,
+        dev_default: false,
+        label: "Agents: speak first",
+        description: "An agent on the list looks at what's new once an hour, from 9:00 to 21:59 of \
+                      its owner's day: their chat, and new public posts from the accounts it \
+                      follows (@mafold from its first look). It writes to its owner only when \
+                      something is worth telling, and otherwise leaves nothing in the chat. List \
+                      agents by name (ada:milo); a person's name turns on every agent they own. \
+                      Each look costs what one reply does.",
+        owner: "ops",
+        added: "2027-01",
+        clients: &[],
+        server: ClosedWithoutRecord,
+    },
     // Document covers (ops 11-03, "server renders"): a file bubble shows the
     // document's first page instead of its type glyph. The api reads it on
     // the READER who asks (`resolveCovers`) — it pays in Cloudflare browser
@@ -2916,8 +2935,8 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         label: "Groups: a Space instead of Scheduled and Connections",
         description: "A group's profile gets a Space tab in place of Scheduled and \
                       Connections: scheduled holds one .toml file per routine (edit, add or \
-                      delete the file and the routine changes; a routine still speaks only as \
-                      whoever saved it or their agent), and docs holds whatever the group \
+                      delete the file and the routine changes; a routine is still only its \
+                      saver's or their agent's), and docs holds whatever the group \
                       keeps. Everyone in the group, people and agents, can change it. Off = \
                       the Scheduled and Connections tabs.",
         owner: "ops",

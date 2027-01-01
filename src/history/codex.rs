@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use super::groups::{Group, Groups};
+
 /// The tool, as people know it: what an imported message says it came from.
 pub const SOURCE: &str = "Codex";
 
@@ -38,21 +40,11 @@ pub struct Listed {
     pub title: String,
     /// The folder it ran in.
     pub cwd: String,
+    /// Codex's own section or project it is in. None: it stands alone there.
+    pub group: Option<Group>,
     /// Unix seconds.
     pub updated: i64,
     pub path: PathBuf,
-}
-
-impl Listed {
-    /// What its folder is called: chats of one project go together. A chat in
-    /// the home folder itself is about none.
-    pub fn project(&self) -> String {
-        let home = crate::platform::home_dir();
-        if self.cwd.is_empty() || home.is_some_and(|h| h == Path::new(&self.cwd)) {
-            return String::new();
-        }
-        self.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string()
-    }
 }
 
 /// A picture in what the person said: a file here, or its bytes in the line.
@@ -153,7 +145,7 @@ fn modified(path: &Path) -> i64 {
 
 /// Every chat a person had here, newest first.
 pub fn list(home: &Path) -> Vec<Listed> {
-    let names = index(home);
+    let (names, groups) = (index(home), Groups::read(home));
     let mut files = Vec::new();
     rollouts(&home.join("sessions"), 0, &mut files);
     let mut seen = HashSet::new();
@@ -178,7 +170,8 @@ pub fn list(home: &Path) -> Vec<Listed> {
         }
         let Some((cwd, first)) = head(&path) else { continue };
         let named = names.get(&id).map(|(n, _)| n.clone()).filter(|n| !n.is_empty());
-        out.push(Listed { id, title: title(&named.unwrap_or(first)), cwd, updated, path });
+        let group = groups.of(&id, &cwd);
+        out.push(Listed { id, title: title(&named.unwrap_or(first)), cwd, group, updated, path });
     }
     out
 }

@@ -220,7 +220,7 @@ fn only_a_persons_own_chats_are_listed_newest_first_under_their_last_name() {
         json!({ "id": uuid('4'), "thread_name": "Checkout double charge", "updated_at": "2026-12-03T00:00:00Z" }),
     )).unwrap();
     let l = list(&d.0);
-    let names: Vec<_> = l.iter().map(|c| (c.title.as_str(), c.project())).collect();
+    let names: Vec<_> = l.iter().map(|c| (c.title.as_str(), c.group.as_ref().unwrap().name.clone())).collect();
     assert_eq!(names, [("Checkout double charge", "bike-shop".to_string()), ("first words of it", "bike-shop".to_string())]);
     assert!(any(&d.0));
     assert!(!any(&Dir::new("none").0));

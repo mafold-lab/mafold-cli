@@ -227,12 +227,12 @@ export const host = {
     });
     return new FetchResponse(r);
   },
-  /** Routines: a message posted on a schedule, as this agent, into a conversation. */
+  /** Routines: an agent woken on a schedule, on `body`, in a conversation. This agent unless `agent` names another. */
   routines: {
-    create({ conversation, channel, title, body, trigger, owner } = {}) {
+    create({ conversation, channel, title, body, trigger, owner, agent } = {}) {
       return request("mafold.call", {
         method: "createRoutine",
-        params: { conversation_id: conversation, channel_id: channel ?? undefined, title, body, trigger, owner },
+        params: { conversation_id: conversation, channel_id: channel ?? undefined, title, body, trigger, owner, agent },
       });
     },
     async list(conversation) {

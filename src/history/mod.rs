@@ -6,7 +6,7 @@
 //! The daemon does all of it, because the files are on its computer, and does
 //! none of it on its own:
 //!
-//! 1. it posts a card (`mafold/history`) with the chats' titles, folders and
+//! 1. it posts a card (`mafold/history`) with the chats' titles, groups and
 //!    dates, readable by its owner alone (`<card>.chats`);
 //! 2. the owner picks, and the pick is an item only they can write
 //!    (`<card>.want@<owner>`: `{ids, drop}`). The server holds every import to
@@ -18,6 +18,7 @@
 //! computer that slept or a daemon that restarted takes up where it was.
 
 pub mod codex;
+pub mod groups;
 pub mod write;
 
 use std::collections::HashMap;
@@ -126,7 +127,7 @@ async fn offer_from(home: PathBuf, client: &Client, bot: &str, owner: &str, chat
     let secrets = crate::conceal::local_credentials();
     let rows: Vec<Value> = chats
         .iter()
-        .map(|c| json!({ "id": c.id, "t": clean_title(&c.title, &secrets), "p": c.project(), "at": c.updated }))
+        .map(|c| json!({ "id": c.id, "t": clean_title(&c.title, &secrets), "p": name_of(c, &secrets), "g": key_of(c), "at": c.updated }))
         .collect();
     let list = fit(rows, there);
     let mine = [format!("@{}", owner.to_lowercase())];
@@ -161,6 +162,15 @@ fn fit(mut rows: Vec<Value>, mut there: Value) -> Value {
             }
         }
     }
+}
+
+/// The name of a chat's group in Codex: its stack's here. Empty: none.
+fn name_of(c: &Listed, secrets: &[String]) -> String {
+    c.group.as_ref().map(|g| clean_title(&g.name, secrets)).unwrap_or_default()
+}
+
+fn key_of(c: &Listed) -> &str {
+    c.group.as_ref().map_or("", |g| &g.key)
 }
 
 fn clean_title(t: &str, secrets: &[String]) -> String {
@@ -302,6 +312,7 @@ async fn bring(client: &Client, bot: &str, rec: &mut Record, chat: &Listed, turn
     done.title = title.clone();
     done.cwd = chat.cwd.clone();
     done.path = chat.path.clone();
+    let names = (title, name_of(chat, &secrets));
     let mut batch: Vec<Value> = Vec::new();
     let (mut bytes, mut upto) = (0, done.turns.min(turns.len()));
     let mut last = String::new();
@@ -333,7 +344,7 @@ async fn bring(client: &Client, bot: &str, rec: &mut Record, chat: &Listed, turn
             // Sent in the middle of a turn, that turn is read again after a
             // stop: a line already there is not added twice.
             if !batch.is_empty() && (bytes + size > CALL_BYTES || batch.len() + lines.len() > CALL_LINES) {
-                send(client, rec, chat, &title, &mut done, &mut batch, upto).await?;
+                send(client, rec, chat, &names, &mut done, &mut batch, upto).await?;
                 rec.done.insert(chat.id.clone(), done.clone());
                 save(bot, rec);
                 bytes = 0;
@@ -344,7 +355,7 @@ async fn bring(client: &Client, bot: &str, rec: &mut Record, chat: &Listed, turn
         upto = n + 1;
     }
     if !batch.is_empty() {
-        send(client, rec, chat, &title, &mut done, &mut batch, upto).await?;
+        send(client, rec, chat, &names, &mut done, &mut batch, upto).await?;
     }
     done.turns = total;
     done.whole = true;
@@ -354,9 +365,10 @@ async fn bring(client: &Client, bot: &str, rec: &mut Record, chat: &Listed, turn
     Ok(channel)
 }
 
-async fn send(client: &Client, rec: &Record, chat: &Listed, title: &str, done: &mut Done, batch: &mut Vec<Value>, upto: usize) -> Result<()> {
+async fn send(client: &Client, rec: &Record, chat: &Listed, (title, project): &(String, String), done: &mut Done, batch: &mut Vec<Value>, upto: usize) -> Result<()> {
     let body = json!({
-        "card": rec.card, "source": codex::SOURCE, "id": chat.id, "title": title, "project": chat.project(), "messages": batch,
+        "card": rec.card, "source": codex::SOURCE, "id": chat.id, "title": title, "messages": batch,
+        "project": project, "group": key_of(chat),
     });
     let r = client.import_chat(body).await?;
     done.channel = r["channel_id"].as_str().context("importChat returned no channel")?.to_string();

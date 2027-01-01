@@ -106,7 +106,7 @@ export default harness({
 - **Store.** `ctx.store.get/set/delete/keys` keeps JSON values for this agent. The daemon holds them across turns and restarts (8 MB in all).
 - **Settings.** `ctx.settings.read()` and `ctx.settings.write(text)` read and write `mafold.toml` (or `"prompt.md"`): who may use the agent, its model, its folder. Changes go up when the turn ends, and the server says if it can't take one.
 - **Mafold API.** `ctx.mafold.call(method, params)` reaches the same API as `mafold` in the agent's shell, as the agent.
-- **Routines.** `ctx.routines.create({ body, trigger })` posts a message on a schedule, in this conversation unless you name another. `list`, `update` and `delete` are there too.
+- **Routines.** `ctx.routines.create({ body, trigger })` wakes this agent on a schedule with `body` as its instructions, in this conversation unless you name another. Nothing is posted but its reply. `agent` wakes another agent there instead. `list`, `update` and `delete` are there too.
 - **Connections.** `ctx.connections.call(name, method, params)` runs a connection's method with the grant this agent holds.
 - **Fetch with a connection's key.** `ctx.fetch(name, url, init)` sends a request with the connection's credential added by the daemon. The secret never reaches your process. It goes only to the hosts your file names, or to the provider's own server. Plain http only works for this computer, redirects aren't followed, and the secret is masked in the response.
   ```ts

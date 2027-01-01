@@ -972,13 +972,42 @@ pub struct Sidecar {
     /// Never sent on Mafold: a line of a history brought in from another tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported: Option<ImportedFrom>,
+    /// Not a message anyone posted: a routine waking an agent ([`RoutineWake`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<RoutineWake>,
 }
 
 impl Sidecar {
     pub fn is_empty(&self) -> bool {
-        self.state.is_empty() && !self.state_more && !self.by_agent && self.link_preview.is_none() && self.reply_quote.is_none() && self.imported.is_none()
+        self.state.is_empty() && !self.state_more && !self.by_agent && self.link_preview.is_none() && self.reply_quote.is_none() && self.imported.is_none() && self.wake.is_none()
     }
 }
+
+/// A routine's time came and its agent is woken (`mafold-api/src/routines.rs`).
+/// The row carrying this is what the turn answers, so access, billing, the
+/// line and a daemon's catch-up all treat it as they treat a message. It is in
+/// no timeline and only `agent` is ever handed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineWake {
+    /// Whom it wakes, lowercased.
+    pub agent: String,
+    pub routine: Uuid,
+    /// The occurrence this is.
+    pub due: DateTime<Utc>,
+    /// Too late to start after this (the routine's `late`); none = never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    /// Not a routine's: the agent's own look at what's new, which nobody asked
+    /// for (`mafold-api/src/proactive.rs`; `routine` is nil). Nothing of it
+    /// shows unless the agent says something, and answering only [`SILENCE`]
+    /// leaves no message.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub look: bool,
+}
+
+/// What an agent answers, alone, when a turn nobody asked for leaves it
+/// nothing worth saying.
+pub const SILENCE: &str = "[[silent]]";
 
 /// Where an imported message came from ([`Sidecar::imported`]). The message's
 /// own `created_at` is when it was imported, so it is the one Mafold vouches

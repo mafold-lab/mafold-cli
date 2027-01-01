@@ -118,6 +118,8 @@ export interface Routine {
   conversation_id: string;
   channel_id?: string;
   owner: string;
+  /** The agent it wakes. */
+  agent?: string;
   title?: string;
   trigger: Schedule;
   body: string;
@@ -151,9 +153,9 @@ export interface Host {
    */
   fetch(name: string, url: string | URL, init?: FetchInit): Promise<FetchResponse>;
   routines: {
-    create(r: { conversation: string; channel?: string | null; title?: string; body: string; trigger: Schedule; owner?: string }): Promise<Routine>;
+    create(r: { conversation: string; channel?: string | null; title?: string; body: string; trigger: Schedule; owner?: string; agent?: string }): Promise<Routine>;
     list(conversation: string): Promise<Routine[]>;
-    update(id: string, changes: Partial<Pick<Routine, "title" | "body" | "enabled" | "trigger">> & { channel_id?: string | null }): Promise<Routine>;
+    update(id: string, changes: Partial<Pick<Routine, "title" | "body" | "enabled" | "trigger" | "agent">> & { channel_id?: string | null }): Promise<Routine>;
     delete(id: string): Promise<unknown>;
   };
   /**
@@ -202,7 +204,7 @@ export interface Ctx extends Omit<Host, "routines" | "wake"> {
   card(slug: `${string}/${string}`, attrs?: Record<string, string | number | boolean>, body?: string): void;
   /** Routines in this conversation (and channel) unless you name another. */
   routines: {
-    create(r: { conversation?: string; channel?: string | null; title?: string; body: string; trigger: Schedule; owner?: string }): Promise<Routine>;
+    create(r: { conversation?: string; channel?: string | null; title?: string; body: string; trigger: Schedule; owner?: string; agent?: string }): Promise<Routine>;
     list(conversation?: string): Promise<Routine[]>;
     update: Host["routines"]["update"];
     delete: Host["routines"]["delete"];
