@@ -2432,7 +2432,10 @@ async fn look(
         // The tier, held to what this machine's binary says the model takes —
         // the same door a bot's turn goes through (`harness::effort_for_turn`):
         // run as picked, or not at all and the log says why.
-        let env = with_seat(&ctx.env, seat.as_ref());
+        let mut env = with_seat(&ctx.env, seat.as_ref());
+        if seat.is_some() {
+            env.extend(crate::proxy::vars(crate::proxy::Vendor::Claude).await);
+        }
         let attempted_credential = seat.as_ref().and_then(|_| crate::commands::credential_fingerprint(&env));
         let effort = match harness::effort_for_turn(
             ctx.harness.as_ref(),

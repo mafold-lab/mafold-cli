@@ -676,6 +676,21 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command 
     cmd
 }
 
+/// Put a [`command`] in a session of its own, away from any terminal this
+/// process has ([`configure_detached`], for one that is waited on).
+pub fn own_session(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: setsid() is async-signal-safe and the closure only calls it.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 /// [`command`], blocking.
 pub fn std_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]

@@ -870,7 +870,7 @@ async fn probe_seat_health(env: &[(String, String)]) -> SeatHealth {
         // Signed in, renewed on its next run — we didn't get to look.
         P::Stale => SeatHealth::unknown(),
         P::Http(s) => SeatHealth::from_status(s),
-        P::Unreachable | P::Unreadable(_) => SeatHealth::unreachable(),
+        P::NetworkRefused | P::Unreachable | P::Unreadable(_) => SeatHealth::unreachable(),
     }
 }
 

@@ -115,11 +115,15 @@ fn live_passes(v: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// One Pass as a line: "Premium Pass  $8.40 of $10.00 left" when it was sold
-/// at a face value, else what's left in its own units.
+/// One Pass as a line: "Premium Pass  84% left" for a subscription's, whose
+/// size is never said; "Kimi Pass  $8.40 of $10.00 left" when it was given at a
+/// face value, else what's left in its own units.
 fn pass_line(p: &Value) -> String {
     let title = p["title"].as_str().unwrap_or("Pass");
     let money = |c: i64| format!("${}.{:02}", c / 100, c % 100);
+    if matches!(p["series"].as_str(), Some("premium" | "pro" | "plan")) {
+        return format!("{title:<14}  {}% left", percent_left(p));
+    }
     match (p["left_usd_cents"].as_i64(), p["face_usd_cents"].as_i64()) {
         (Some(left), Some(face)) => format!("{title:<14}  {} of {} left", money(left), money(face)),
         _ => format!(
@@ -128,6 +132,22 @@ fn pass_line(p: &Value) -> String {
             p["currency"].as_str().unwrap_or("?")
         ),
     }
+}
+
+/// What's left of a Pass, 0..=100: never 0 while something is, nor 100 once any
+/// is spent.
+fn percent_left(p: &Value) -> i64 {
+    if let Some(n) = p["percent_left"].as_i64() {
+        return n;
+    }
+    let (left, granted) = (p["left"].as_i64().unwrap_or(0), p["granted"].as_i64().unwrap_or(0));
+    if left <= 0 || granted <= 0 {
+        return 0;
+    }
+    if left >= granted {
+        return 100;
+    }
+    ((left as i128 * 100 / granted as i128) as i64).clamp(1, 99)
 }
 
 /// "5" / "5.25" / "$5" → cents: the amount a transfer sends. A cent is the
@@ -377,20 +397,22 @@ pub async fn run(cmd: WalletCmd, client: &Client) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A wallet holding only a Pass isn't empty, and a Pass reads in the
-    /// dollars it was sold for.
+    /// A wallet holding only a Pass isn't empty; a subscription's Pass reads as
+    /// a share, one given once in the dollars it was given at.
     #[test]
     fn passes_print_apart_and_at_their_face() {
         let r = json!({ "items": [], "passes": [
-            { "title": "Premium Pass", "state": "active", "left": 700000, "currency": "gpt-5.6-terra", "left_usd_cents": 840, "face_usd_cents": 1000 },
+            { "title": "Premium Pass", "state": "active", "series": "premium", "left": 700000, "granted": 833333, "currency": "gpt-5.6-terra", "left_usd_cents": 840, "face_usd_cents": 1000 },
+            { "title": "Gift Pass", "state": "active", "left": 420000, "granted": 500000, "currency": "gpt-5.6-terra", "left_usd_cents": 420, "face_usd_cents": 500 },
             { "title": "Kimi Pass", "state": "active", "left": 47600, "currency": "kimi-k3" },
             { "title": "Premium Pass", "state": "ended", "left": 0, "currency": "gpt-5.6-terra" },
         ]});
         let live = live_passes(&r);
-        assert_eq!(live.len(), 2);
-        assert_eq!(pass_line(&live[0]), "Premium Pass    $8.40 of $10.00 left");
-        assert!(pass_line(&live[1]).starts_with("Kimi Pass       "), "{}", pass_line(&live[1]));
-        assert!(pass_line(&live[1]).ends_with("kimi-k3 left"));
+        assert_eq!(live.len(), 3);
+        assert_eq!(pass_line(&live[0]), "Premium Pass    84% left");
+        assert_eq!(pass_line(&live[1]), "Gift Pass       $4.20 of $5.00 left");
+        assert!(pass_line(&live[2]).starts_with("Kimi Pass       "), "{}", pass_line(&live[2]));
+        assert!(pass_line(&live[2]).ends_with("kimi-k3 left"));
         assert!(live_passes(&json!({ "items": [] })).is_empty(), "an older api sends none");
     }
 

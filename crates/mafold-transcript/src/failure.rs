@@ -230,6 +230,10 @@ pub enum FailureKind {
     Unavailable,
     /// The connection to the model broke.
     Network,
+    /// The model's maker turned this NETWORK away before reading the
+    /// credential ([`network_refusal`]): a region it doesn't serve, a VPN exit
+    /// it blocks, a daemon that goes out without the VPN. The account is fine.
+    NetworkRefused,
     /// The turn was cut off (stalled, its process died) — context is kept.
     Interrupted,
     /// The agent's monthly spending cap (a wallet grant's) is used up — the
@@ -286,6 +290,7 @@ impl FailureKind {
             Self::OutputCap => "output_cap",
             Self::Unavailable => "unavailable",
             Self::Network => "network",
+            Self::NetworkRefused => "network_refused",
             Self::Interrupted => "interrupted",
             Self::Cap => "cap",
             Self::Grant => "grant",
@@ -395,7 +400,7 @@ impl Failure {
 /// only a provider's explicit authentication refusal may sign an account out.
 pub fn is_auth_refusal(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    if transient_refresh(&low).is_some() || edge_page(&low) {
+    if transient_refresh(&low).is_some() || edge_page(&low) || network_refusal(&low) {
         return false;
     }
     low.contains("please run /login")
@@ -438,6 +443,19 @@ fn edge_page(low: &str) -> bool {
     ]
     .iter()
     .any(|s| low.contains(s))
+}
+
+/// The provider refused the network the request came from, not the credential
+/// it carried. Claude Code 2.1.358's own sentence, and the body it stands for
+/// (`403 {"error":{"type":"forbidden","message":"Request not allowed"}}`),
+/// which older ones print after a «Please run /login» that wouldn't help.
+/// 2027-01-01: an agent on a Mac whose VPN the daemon went around read as
+/// «credential rejected, sign in again».
+fn network_refusal(low: &str) -> bool {
+    low.contains("request blocked before it reached")
+        // OpenAI's code for the same thing.
+        || low.contains("unsupported_country_region_territory")
+        || (low.contains("403") && low.contains("request not allowed"))
 }
 
 /// Read a raw error string into a [`Failure`]. Never fails: what it can't
@@ -543,6 +561,10 @@ pub fn classify(err: &str) -> Failure {
     // said «credential rejected, sign in again» and the turn ended unretried.
     } else if matches!(status, Some(401 | 403)) && edge_page(&low) {
         FailureKind::Unavailable
+    // Not retried either: a network that isn't let in stays out until someone
+    // changes it.
+    } else if network_refusal(&low) {
+        FailureKind::NetworkRefused
     // A 429 that says which window refused it, or when it lifts, is a limit
     // whatever the vendor's sentence. Google words its per-minute quota «You
     // exceeded your current quota, please check your plan and billing
@@ -779,6 +801,22 @@ mod tests {
             assert!(!is_auth_refusal(raw), "must preserve credentials: {raw}");
             assert_eq!(classify(raw).kind, kind, "{raw}");
         }
+    }
+
+    #[test]
+    fn a_refused_network_is_not_a_refused_sign_in() {
+        for raw in [
+            "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed: usually an unsupported region, or a VPN, proxy or hosting network · signing in again won't change this · check your VPN or network and retry · supported regions: https://anthropic.com/supported-countries",
+            r#"Please run /login · API Error: 403 {"error":{"type":"forbidden","message":"Request not allowed"}}"#,
+        ] {
+            assert!(!is_auth_refusal(raw), "must preserve credentials: {raw}");
+            let f = classify(raw);
+            assert_eq!((f.kind, f.status), (FailureKind::NetworkRefused, Some(403)), "{raw}");
+            assert_eq!(f.detail, raw);
+        }
+        // A 403 about the account still is one.
+        let account = r#"API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your organization has disabled Claude Code"}}"#;
+        assert_eq!(classify(account).kind, FailureKind::Auth);
     }
 
     /// 2026-10-09 本人截图那一条:托管 agent 的钱包不够,router 的 402 里裹着 api

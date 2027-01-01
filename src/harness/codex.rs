@@ -489,6 +489,8 @@ async fn run_once(
         // media on it. Codex's own generated images are swept up automatically
         // (see ImageSweep); this is the door for everything else it draws.
         cmd.env("MAFOLD_DRAFT", draft);
+        // A Mac whose VPN is a proxy: the way out Codex needs.
+        cmd.envs(crate::proxy::vars(crate::proxy::Vendor::OpenAi).await);
         cmd.kill_on_drop(true);
 
         let mut child = cmd

@@ -11670,6 +11670,10 @@ async fn handle(
     };
     let no_usable_account = on_claude_login && seat.is_none();
     let mut env = claude_fuel_env(seat.as_ref().map(|a| a.env()).unwrap_or_default(), claude_fuel);
+    // A Mac whose VPN is a proxy: the way out Claude needs (`crate::proxy`).
+    if on_claude_login {
+        env.extend(crate::proxy::vars(crate::proxy::Vendor::Claude).await);
+    }
     let mut attempted_credential = seat.as_ref().and_then(|_| crate::commands::credential_fingerprint(&env));
     // Who this turn answers, for a loop that decides whether to (`ts_loop`).
     env.push((crate::harness::SENDER_ENV.to_string(), about.clone().unwrap_or_else(|| turn_sender.to_string())));
@@ -12343,6 +12347,7 @@ async fn handle(
             );
         }
         env = claude_fuel_env(next.env(), claude_fuel);
+        env.extend(crate::proxy::vars(crate::proxy::Vendor::Claude).await);
         attempted_credential = crate::commands::credential_fingerprint(&env);
         let again = Turn {
             // Work already landed under the first login stays in the session;
@@ -12777,6 +12782,9 @@ async fn handle(
                     if let Some(a) = &seat {
                         remember_account_issues(&mut account_issues, [account_attempt_issue(&a.name, err, o.limit.as_ref())]);
                     }
+                }
+                if on_claude_login && mafold_transcript::failure::classify(err).kind == mafold_transcript::failure::FailureKind::NetworkRefused {
+                    crate::proxy::note_refused(crate::proxy::Vendor::Claude);
                 }
                 let (card, item) = failure_card_with_accounts(bot, err, o.limit.as_ref(), &account_issues, walled);
                 final_content.push_str(&card);

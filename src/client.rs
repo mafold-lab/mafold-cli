@@ -2136,7 +2136,7 @@ fn ws_proxy_for(host: &str, tls: bool) -> Option<String> {
 
 /// Credentials stripped — this string is printed, and proxy URLs carry
 /// `user:pass@` often enough to matter.
-fn redact_proxy(proxy: &str) -> String {
+pub(crate) fn redact_proxy(proxy: &str) -> String {
     let (scheme, rest) = proxy.split_once("://").unwrap_or(("http", proxy));
     match rest.rsplit_once('@') {
         Some((_, addr)) => format!("{scheme}://***@{addr}"),

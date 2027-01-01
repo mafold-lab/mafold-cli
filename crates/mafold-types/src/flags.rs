@@ -1340,11 +1340,26 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         default: false,
         dev_default: false,
         label: "Wallet: Mafold Pro Pass",
-        description: "Sells the Mafold Pro Pass: $20 a month, $30 of Claude in a Pass only you can \
+        description: "Sells the Mafold Pro Pass: $20 a month, Claude usage in a Pass only you can \
                       spend, reset each renewal. The wallet's pill and the Pass sheet offer it, and \
                       the api opens its checkout only where this is on.",
         owner: "ops",
         added: "2026-11",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
+    // The plans (ops 2027-01-01): Premium $8, Pro $20, Max $100, on usage that
+    // resets weekly and is never said in dollars. `store/plans.rs`.
+    FlagMeta {
+        key: "passPlans",
+        default: false,
+        dev_default: false,
+        label: "Pass plans",
+        description: "Sells Premium, Pro and Max as one list. Each holds usage for every model that \
+                      resets weekly, and includes Premium. Off: Premium and the Pro Pass are sold \
+                      as before, and whoever bought a plan keeps it.",
+        owner: "ops",
+        added: "2027-01",
         clients: &[Web, Phone],
         server: ClosedWithoutRecord,
     },

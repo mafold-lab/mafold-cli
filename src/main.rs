@@ -59,6 +59,7 @@ mod pair;
 mod pending;
 mod permission_mcp;
 mod platform;
+mod proxy;
 mod room;
 mod plugincmd;
 mod runtime_login;

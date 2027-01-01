@@ -1262,7 +1262,9 @@ fn snapshot_from_probe(probe: crate::commands::UtilizationProbe, now: i64) -> Se
         P::Unreadable(why) => SeatSnapshot::bare(SeatState::CredentialUnreadable(why)),
         P::Stale => SeatSnapshot::bare(SeatState::Idle),
         P::Http(403) => SeatSnapshot::bare(SeatState::Rejected(403)),
-        P::Http(_) | P::Unreachable => SeatSnapshot::bare(SeatState::Unknown),
+        // The network was refused, not the account: the turn tries, and says
+        // so itself if it is turned away too (`FailureKind::NetworkRefused`).
+        P::NetworkRefused | P::Http(_) | P::Unreachable => SeatSnapshot::bare(SeatState::Unknown),
     }
 }
 

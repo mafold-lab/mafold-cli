@@ -1338,6 +1338,10 @@ pub(crate) enum UtilizationProbe {
     Ok(serde_json::Value),
     /// Upstream answered with a non-2xx status.
     Http(u16),
+    /// A 403 that isn't about the account ([`account_refused`]): the vendor
+    /// turned this NETWORK away — a region it doesn't serve, a VPN exit it
+    /// blocks. Says nothing about the seat.
+    NetworkRefused,
     /// No stored credential, or one that cannot be renewed; no request was made.
     NoCredential,
     /// Storage is inaccessible, not signed out. Preserve the actionable reason.
@@ -1356,13 +1360,30 @@ pub(crate) enum UtilizationProbe {
 /// seat-health and the pre-turn seat check want the failure taxonomy, and two
 /// probes of the same endpoint would drift (§0).
 pub(crate) async fn probe_utilization(env: &[(String, String)]) -> UtilizationProbe {
+    match ask_utilization(env).await {
+        // Refused on the direct way, and this Mac names a proxy that gets
+        // through: ask once more on it — the way the turn will go.
+        UtilizationProbe::NetworkRefused if crate::proxy::refused(crate::proxy::Vendor::Claude).await => ask_utilization(env).await,
+        answer => answer,
+    }
+}
+
+/// Is a 403's `body` about the ACCOUNT? Only Anthropic's own
+/// `permission_error` is. A network it doesn't serve gets
+/// `{"type":"forbidden","message":"Request not allowed"}`, or a page from
+/// whatever stands in front of it.
+fn account_refused(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body.trim()).is_ok_and(|v| v["error"]["type"] == "permission_error")
+}
+
+async fn ask_utilization(env: &[(String, String)]) -> UtilizationProbe {
     let token = match stored_login(env) {
         StoredLogin::Fresh(t) => t,
         StoredLogin::Stale => return UtilizationProbe::Stale,
         StoredLogin::Missing => return UtilizationProbe::NoCredential,
         StoredLogin::Unreadable(why) => return UtilizationProbe::Unreadable(why),
     };
-    let res = match reqwest::Client::new()
+    let res = match crate::proxy::client(crate::proxy::Vendor::Claude).await
         .get("https://api.anthropic.com/api/oauth/usage")
         .bearer_auth(token)
         .header("Content-Type", "application/json")
@@ -1374,7 +1395,11 @@ pub(crate) async fn probe_utilization(env: &[(String, String)]) -> UtilizationPr
         Err(_) => return UtilizationProbe::Unreachable,
     };
     if !res.status().is_success() {
-        return UtilizationProbe::Http(res.status().as_u16());
+        let status = res.status().as_u16();
+        if status == 403 && !account_refused(&res.text().await.unwrap_or_default()) {
+            return UtilizationProbe::NetworkRefused;
+        }
+        return UtilizationProbe::Http(status);
     }
     match res.json::<serde_json::Value>().await {
         Ok(v) => {
@@ -1383,6 +1408,18 @@ pub(crate) async fn probe_utilization(env: &[(String, String)]) -> UtilizationPr
             UtilizationProbe::Ok(v)
         }
         Err(_) => UtilizationProbe::Unreachable,
+    }
+}
+
+#[cfg(test)]
+mod network_refused_tests {
+    #[test]
+    fn only_a_permission_error_is_about_the_account() {
+        use super::account_refused;
+        assert!(account_refused(r#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#));
+        assert!(!account_refused(r#"{"error":{"type":"forbidden","message":"Request not allowed"}}"#));
+        assert!(!account_refused("<!DOCTYPE html><title>Attention Required! | Cloudflare</title>"));
+        assert!(!account_refused(""));
     }
 }
 
@@ -1476,7 +1513,7 @@ pub(crate) async fn login_identity(env: &[(String, String)]) -> WhoProbe {
         StoredLogin::Stale | StoredLogin::Unreadable(_) => return WhoProbe::Unknown,
         StoredLogin::Missing => return WhoProbe::SignedOut,
     };
-    let res = match reqwest::Client::new()
+    let res = match crate::proxy::client(crate::proxy::Vendor::Claude).await
         .get("https://api.anthropic.com/api/oauth/profile")
         .bearer_auth(token)
         .header("Content-Type", "application/json")
