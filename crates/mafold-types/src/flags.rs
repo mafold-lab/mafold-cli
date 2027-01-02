@@ -2306,6 +2306,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         clients: &[],
         server: ClosedWithoutRecord,
     },
+    // Both sides of an invite get 1B tokens at once, for up to 20 friends (ops
+    // 2027-01-01/02, «两边马上», «10亿»), as a Pass: `referral.rs`. Read for the
+    // INVITER, and for the person looking at the card.
+    FlagMeta {
+        key: "invitePass",
+        default: false,
+        dev_default: false,
+        label: "Invite Pass",
+        description: "A friend who joins by your link, or types your code within two days, gets an \
+                      Invite Pass and so do you: 1B tokens each, for up to 20 friends. Contacts \
+                      shows the card with Redeem and Invite. Off: an invite pays the inviter $6 \
+                      after a week of real use; Passes already given stay.",
+        owner: "ops",
+        added: "2027-01",
+        clients: &[Web, Phone],
+        server: ClosedWithoutRecord,
+    },
     // The onboarding guide greets newcomers (ops 11-13 「这个变成一个mafold
     // harness的一个plugin 这个onboarding agent会启用」, account @zhenchendu):
     // a new account whose flag is on gets its welcome DM from the guide, who
@@ -2725,6 +2742,41 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
         added: "2026-12",
         clients: &[Web],
         server: ClosedWithoutRecord,
+    },
+    // ops 01-02, of the desktop app's dialog for an agent's first browser run:
+    // «不对啊 这种应该发consent card», then «可以，开始做» on the demo.
+    FlagMeta {
+        key: "browserConsent",
+        default: false,
+        dev_default: false,
+        label: "Agents ask for the browser with a card",
+        description: "An agent that wants the browser in your desktop app asks on the consent card, in \
+                      the chat it is in, instead of a system dialog. The yes is kept by the server: it \
+                      counts from any device, outlives a restart, and is taken back on the card or in \
+                      Privacy and Security. Keyed on the person whose browser it is. Needs consentV2. \
+                      Off = the app's own dialog, asked again after each restart.",
+        owner: "ops",
+        added: "2027-01",
+        clients: &[Web],
+        server: ClosedWithoutRecord,
+    },
+    // ops 01-02 on the demo of one square for a site's questions and the
+    // computer's notices («1:1的square»: under the address bar, at the top right
+    // of a chat, over the tabs of the list), «可以，开始做».
+    FlagMeta {
+        key: "askSquare",
+        default: false,
+        dev_default: false,
+        label: "Desktop: one square for questions and notices",
+        description: "In the desktop app, a site asking for your location, camera or clipboard, a \
+                      passkey's account, a password to keep, an app to open, and this computer's \
+                      notices (signed out, out of usage, the service stopped) come as one 192 px \
+                      square at the window's edge, one at a time, instead of system dialogs. A site \
+                      in a tab an agent opened is told no without a question. Off = as before.",
+        owner: "ops",
+        added: "2027-01",
+        clients: &[Web],
+        server: NotRead,
     },
     // ops 12-01 「memory这个应该是原生存储到space, 而不是map」, then «Start
     // step 1»: what an agent remembers about a person is its own Space's
@@ -3668,6 +3720,23 @@ pub const KNOWN_FLAGS: &[FlagMeta] = &[
                       tabs stands beside the chat, or in its own Desk window.",
         owner: "ops",
         added: "2026-12",
+        clients: &[Web],
+        server: NotRead,
+    },
+    // ops 2027-01-01 「右上角的 > Open 换成 > Side 和 > Full 对应inapp 和 fullscreen」
+    // (the demo: 「真舒服 就这样」, tabs in Full in the column). With tabMode.
+    FlagMeta {
+        key: "pageSide",
+        default: false,
+        dev_default: true,
+        label: "Tabs: Side and Full",
+        description: "Desktop, with tabMode and browserHead: the page of open tabs has Side | Full \
+                      at the end of its bar, in the place of Open. Side stands it beside the chat \
+                      with the tabs on top, Full is the window in its tabs; it flies between the \
+                      two, and the last pick is kept. Opening a page in the default browser stays \
+                      in the tab's right-click menu. Off = always Full, with Open.",
+        owner: "ops",
+        added: "2027-01",
         clients: &[Web],
         server: NotRead,
     },

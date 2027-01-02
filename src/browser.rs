@@ -9,12 +9,15 @@
 //! The door is a socket only this account on this computer can open — a Unix
 //! socket, or on Windows a named pipe — named in a key file the app writes to
 //! the mafold home while it lends its browser: `~/.mafold/browser-door.json`.
-//! No key, no app listening. The app asks the person once per agent and
-//! profile, in its own dialog, before the first run.
+//! No key, no app listening. The person allows an agent once per profile. Where
+//! the key names them (`user`, flag `browserConsent`), that is a consent card in
+//! the chat (mafold-api `browser_use`): the server gives an allowed agent a
+//! ticket for the run, which the app checks there. Where it doesn't, the app
+//! asks in its own dialog before the first run.
 //!
 //! The wire (door.ts), one JSON object a line, either way:
 //!   → hello {token, agent}            ← hello {app}
-//!   → run {id, program, profile, timeout_ms}
+//!   → run {id, program, profile, timeout_ms, ticket?}
 //!   ← run {id, run} · state {state, why, settings} · log · shot {name, jpeg} · done {ok, value | error, message}
 //! A connection that goes stops its runs, so Ctrl-C here stops the program.
 
@@ -104,8 +107,10 @@ pub enum BrowserCmd {
     /// Write the whole job as one program and hand it over once: what it logs
     /// is printed as it comes, each `shot` is saved as a .jpg (the path is
     /// printed: `mafold attach` it), and what it returns is printed last, as
-    /// `result: <JSON>`. The app asks your owner once, in its own dialog,
-    /// before an agent's first run in a profile. Ctrl-C stops the program.
+    /// `result: <JSON>`. Your owner allows you once per profile, on a card in
+    /// this chat (`--why` goes on it): the first run posts it and does nothing
+    /// else, so end your turn; you are woken with the answer, then run it again.
+    /// Ctrl-C stops the program.
     ///
     /// The program is the body of an async function, given:
     ///
@@ -240,6 +245,25 @@ pub enum BrowserCmd {
         /// of the text as it comes.
         #[arg(long)]
         json: bool,
+        /// What you need the browser for, in a sentence: on the card, when your
+        /// owner hasn't allowed you yet.
+        #[arg(long)]
+        why: Option<String>,
+    },
+    /// Ask your owner to let you use the browser: the consent card, in this
+    /// chat. `run` asks by itself; this is for a run on their computer from
+    /// somewhere else (the `computer` connection's `browser.run`).
+    Ask {
+        /// Whose browser.
+        user: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// What for, in a sentence.
+        #[arg(long)]
+        why: Option<String>,
+        /// The chat to ask in. Default: this turn's.
+        #[arg(long)]
+        conv: Option<String>,
     },
     /// Whether the desktop app on this computer lends its browser now.
     Status,
@@ -255,6 +279,10 @@ pub struct DoorKey {
     pub token: String,
     #[serde(default)]
     pub app: String,
+    /// Who the app is signed in as, when an agent is allowed on a consent card
+    /// (`allowed`) rather than in the app's own dialog.
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 /// The mafold home: `~/.mafold`, the cli's own and the app's
@@ -286,7 +314,7 @@ pub fn read_key(lent: Lent, path: &Path) -> Result<DoorKey> {
 
 pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
     match cmd {
-        BrowserCmd::Run { script, code, profile, files, secrets, timeout, out, json } => {
+        BrowserCmd::Run { script, code, profile, files, secrets, timeout, out, json, why } => {
             let program = read_program(code, script.as_deref())?;
             if !profile_ok(&profile) {
                 bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
@@ -298,7 +326,27 @@ pub async fn run(cmd: BrowserCmd, client: &Client) -> Result<()> {
                 bail!("this turn is a guest's: the browser here is your owner's, signed in as them, so only their turns use it");
             }
             let secrets = crate::connection::secrets_of(&client.base, &secrets).await?;
-            run_here(client, Lent::Browser, program, profile, files, secrets, timeout, out, json).await
+            let ticket = match read_key(Lent::Browser, &Lent::Browser.key_path())?.user {
+                None => None,
+                Some(user) => match allowed(client, &user, &profile, None, why.as_deref(), crate::chat::turn_conv_id()).await? {
+                    Allowed::Yes(ticket) => Some(ticket),
+                    Allowed::Asked => bail!("{}", ASKED),
+                    Allowed::No => bail!("@{user} hasn't let you use their browser. Ask in a chat they're in: `mafold browser ask @{user} --conv <chat>`"),
+                },
+            };
+            run_here(client, Lent::Browser, program, profile, files, secrets, timeout, out, json, ticket).await
+        }
+        BrowserCmd::Ask { user, profile, why, conv } => {
+            if !profile_ok(&profile) {
+                bail!("--profile: `default`, `own`, or a profile's id as the app names it (p- and 8 hex digits)");
+            }
+            let conv = conv.or_else(crate::chat::turn_conv_id).context("the ask is a card in a chat they're in: pass --conv")?;
+            match allowed(client, &user, &profile, None, why.as_deref(), Some(conv)).await? {
+                Allowed::Yes(_) => println!("✓ already allowed"),
+                Allowed::Asked => println!("✓ asked: the card is in the chat, and you are woken with the answer"),
+                Allowed::No => bail!("nobody was asked"),
+            }
+            Ok(())
         }
         BrowserCmd::Status => {
             match knock(client, Lent::Browser).await? {
@@ -340,11 +388,11 @@ pub(crate) async fn knock(client: &Client, lent: Lent) -> Result<Result<String>>
 /// One run for whoever typed the command: printed as it comes, or as one JSON
 /// object at its end.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, secrets: Vec<(String, String)>, timeout: Option<u64>, out: Option<PathBuf>, json: bool) -> Result<()> {
+pub(crate) async fn run_here(client: &Client, lent: Lent, program: String, profile: String, files: Vec<String>, secrets: Vec<(String, String)>, timeout: Option<u64>, out: Option<PathBuf>, json: bool, ticket: Option<String>) -> Result<()> {
     // Said before the network is asked who this is.
     read_key(lent, &lent.key_path())?;
     let agent = whoami(client).await?;
-    let ask = Ask { lent, agent, program, profile, files, secrets, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out };
+    let ask = Ask { lent, agent, program, profile, files, secrets, timeout_ms: timeout.unwrap_or(RUN_S).clamp(1, MAX_RUN_S) * 1000, out, ticket };
     if json {
         let mut said = Collected::default();
         let ended = run_to_end(&ask, &mut said).await;
@@ -455,6 +503,35 @@ async fn run_through(key_path: &Path, back: Duration, ask: &Ask, hear: &mut dyn 
     talk_to(&key, ask, hear).await
 }
 
+/// Nothing ran: the card went up instead.
+const ASKED: &str = "not allowed yet, so nothing ran. The card that asks is in the chat now: end your turn, and once it is answered \
+you are woken and run this again";
+
+/// What the server says of a run before it starts.
+pub(crate) enum Allowed {
+    /// A ticket for the app, good once.
+    Yes(String),
+    /// The consent card is up.
+    Asked,
+    /// Not allowed, and nobody was asked.
+    No,
+}
+
+/// May this identity, or `agent` of the person whose session this is, use
+/// `user`'s browser? With a chat and no yes yet, the card goes up there.
+pub(crate) async fn allowed(client: &Client, user: &str, profile: &str, agent: Option<&str>, why: Option<&str>, conv: Option<String>) -> Result<Allowed> {
+    let mut body = json!({ "user": user, "profile": profile, "agent": agent, "why": why, "conversation_id": conv });
+    for (field, id) in conv.as_deref().map(crate::chat::card_place).unwrap_or_default() {
+        body[field] = json!(id);
+    }
+    let r = client.call("browserAsk", body).await?;
+    Ok(match r["ticket"].as_str() {
+        Some(t) if r["granted"] == json!(true) => Allowed::Yes(t.to_string()),
+        _ if r["requested"] == json!(true) => Allowed::Asked,
+        _ => Allowed::No,
+    })
+}
+
 /// Who knocks: this identity's username (an agent's `owner:name`).
 async fn whoami(client: &Client) -> Result<String> {
     let me = client.me().await.context("asking the server who this is")?;
@@ -497,6 +574,8 @@ pub struct Ask {
     pub secrets: Vec<(String, String)>,
     pub timeout_ms: u64,
     pub out: Option<PathBuf>,
+    /// The server's word that the person allowed this (`allowed`).
+    pub ticket: Option<String>,
 }
 
 /// How a run ended, past what it said on the way.
@@ -622,7 +701,7 @@ impl Collected {
 /// A run that ended without a value, in words an agent acts on.
 pub fn failure_text(error: &str, message: Option<&str>) -> String {
     let why = match error {
-        "denied" => "your owner said no in the app's dialog".to_string(),
+        "denied" => "your owner hasn't allowed it".to_string(),
         "timeout" => "the program took longer than --timeout".to_string(),
         "stopped" => "stopped: the person pressed Stop, or this command ended".to_string(),
         "closed" => "the app stopped lending this (closed, or signed out)".to_string(),
@@ -693,7 +772,7 @@ where
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = BufReader::new(r).lines();
     say_hello(&mut lines, &mut w, key, &ask.agent).await?;
-    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": with_secrets(&ask.program, &ask.secrets), "profile": ask.profile, "files": ask.files, "timeout_ms": ask.timeout_ms })).await?;
+    send(&mut w, &json!({ "op": "run", "id": RUN_ID, "program": with_secrets(&ask.program, &ask.secrets), "profile": ask.profile, "files": ask.files, "timeout_ms": ask.timeout_ms, "ticket": ask.ticket })).await?;
     let mut run = String::new();
     let mut out: Option<PathBuf> = None;
     let mut names: Vec<String> = Vec::new();
@@ -850,7 +929,7 @@ mod tests {
 
     #[test]
     fn failures_say_what_to_do() {
-        assert_eq!(failure_text("denied", None), "your owner said no in the app's dialog");
+        assert_eq!(failure_text("denied", None), "your owner hasn't allowed it");
         assert_eq!(failure_text("program", Some("TypeError: x")), "the program threw: TypeError: x");
         assert_eq!(failure_text("weird", Some("m")), "weird: m");
     }
@@ -900,8 +979,8 @@ mod tests {
                 }
             }
         });
-        let key = DoorKey { v: 1, socket: sock.display().to_string(), token, app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], secrets: vec![], timeout_ms: 5000, out: Some(dir.join("out")) };
+        let key = DoorKey { v: 1, socket: sock.display().to_string(), token, app: String::new(), user: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec!["/tmp/a.zip".into()], secrets: vec![], timeout_ms: 5000, out: Some(dir.join("out")), ticket: None };
         let mut said = Collected::default();
         let ended = talk_to(&key, &ask, &mut said).await.unwrap();
         app.await.unwrap();
@@ -932,8 +1011,8 @@ mod tests {
             lines.next_line().await.unwrap();
             w.write_all(b"{\"ev\":\"error\",\"error\":\"busy\",\"id\":\"cli\"}\n").await.unwrap();
         });
-        let key = DoorKey { v: 1, socket: sock.display().to_string(), token: "b".repeat(64), app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
+        let key = DoorKey { v: 1, socket: sock.display().to_string(), token: "b".repeat(64), app: String::new(), user: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None, ticket: None };
         let err = talk_to(&key, &ask, &mut Collected::default()).await.unwrap_err();
         app.await.unwrap();
         assert!(format!("{err:#}").contains("try again when one ends"), "{err:#}");
@@ -977,8 +1056,8 @@ mod tests {
             r#"{"ev":"done","run":"r1","ok":true,"value":"cut \ud83d"}"#,
         ];
         w.write_all(format!("{}\n", lines.join("\n")).as_bytes()).await.unwrap();
-        let key = DoorKey { v: 1, socket: String::new(), token: "c".repeat(64), app: String::new() };
-        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
+        let key = DoorKey { v: 1, socket: String::new(), token: "c".repeat(64), app: String::new(), user: None };
+        let ask = Ask { lent: Lent::Browser, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None, ticket: None };
         let mut said = Collected::default();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), talk(cli, &key, &ask, &mut said)).await.expect("it waited for good");
         let err = format!("{:#}", ended.unwrap_err());
@@ -1024,7 +1103,7 @@ mod tests {
         while !dir.join("key.json").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let ask = Ask { lent: Lent::Computer, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None };
+        let ask = Ask { lent: Lent::Computer, agent: "ops:claude-code".into(), program: "return 1".into(), profile: "default".into(), files: vec![], secrets: vec![], timeout_ms: 1000, out: None, ticket: None };
         let mut said = Collected::default();
         let ended = run_through(&dir.join("key.json"), Duration::from_millis(900), &ask, &mut said).await;
         app.abort();

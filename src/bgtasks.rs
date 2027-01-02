@@ -550,6 +550,17 @@ fn lead_note(events: &[(Task, Kind)]) -> String {
     )
 }
 
+/// `text` without the background-task updates in it: those are the daemon's
+/// words, and no one in the chat said them.
+pub fn without_updates(text: &str) -> String {
+    let mut rest = text.to_string();
+    while let Some(at) = rest.find(UPDATE_HEAD) {
+        let Some(len) = rest[at..].find(UPDATE_TAIL) else { break };
+        rest.replace_range(at..at + len + UPDATE_TAIL.len(), "");
+    }
+    rest
+}
+
 /// Is what a turn left in its mailbox nothing but background-task updates
 /// (and the room around them)? Then the follow-up it buys is an update turn —
 /// the agent's call whether to say anything — not a reply someone is owed:
@@ -557,13 +568,8 @@ fn lead_note(events: &[(Task, Kind)]) -> String {
 /// that came for it must not have to report it again (10-22 03:39).
 pub fn only_updates(raw_mailbox: &str) -> bool {
     use mafold_core::mafold_types::steer::mailbox;
-    let mut rest = raw_mailbox.to_string();
-    let mut found = false;
-    while let Some(at) = rest.find(UPDATE_HEAD) {
-        let Some(len) = rest[at..].find(UPDATE_TAIL) else { break };
-        rest.replace_range(at..at + len + UPDATE_TAIL.len(), "");
-        found = true;
-    }
+    let rest = without_updates(raw_mailbox);
+    let found = rest.len() < raw_mailbox.len();
     found && mailbox::followup(&rest).is_none()
 }
 

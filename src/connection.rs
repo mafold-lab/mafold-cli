@@ -200,7 +200,7 @@ pub enum ConnectionCmd {
 
 /// A connection command always speaks as the person, so it builds its own
 /// client from the saved human session instead of the ambient bot token.
-fn human_client(base: &str) -> Result<(Client, session::Session)> {
+pub(crate) fn human_client(base: &str) -> Result<(Client, session::Session)> {
     let sess = session::load()
         .context("not logged in — run `mafold login` first (connections belong to your account)")?;
     Ok((

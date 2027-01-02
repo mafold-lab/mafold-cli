@@ -53,7 +53,7 @@ async fn run(job: Job) -> Result<Value> {
         }
         Job::BrowserStatus { run_id } | Job::ComputerStatus { run_id } => program_status(&run_id),
         Job::ComputerRun { program, timeout_ms, agent } => {
-            program_run(Ask { lent: Lent::Computer, agent, program, profile: "default".into(), files: vec![], secrets: vec![], timeout_ms, out: None }).await
+            program_run(Ask { lent: Lent::Computer, agent, program, profile: "default".into(), files: vec![], secrets: vec![], timeout_ms, out: None, ticket: None }).await
         }
     };
     signed(done)
@@ -88,7 +88,27 @@ async fn browser_run(program: String, profile: String, files: Vec<String>, secre
     // connection and never holds its secret.
     let base = std::env::var("MAFOLD_BASE").unwrap_or_else(|_| "https://api.mafold.com".into());
     let secrets = crate::connection::secrets_of(&base, &secrets).await.map_err(|e| format!("{e:#}"))?;
-    program_run(Ask { lent: Lent::Browser, agent, program, profile, files, secrets, timeout_ms, out: None }).await
+    let ticket = browser_ticket(&base, &profile, &agent).await?;
+    program_run(Ask { lent: Lent::Browser, agent, program, profile, files, secrets, timeout_ms, out: None, ticket }).await
+}
+
+/// The ticket for `agent`'s run, where the app here wants one: asked for as the
+/// person whose computer this is. This end has no chat to put a card in, so a
+/// run not allowed yet says how to ask.
+async fn browser_ticket(base: &str, profile: &str, agent: &str) -> Result<Option<String>> {
+    use crate::browser::{allowed, read_key, Allowed};
+    // No key: `program_run` says so.
+    let Ok(key) = read_key(Lent::Browser, &Lent::Browser.key_path()) else { return Ok(None) };
+    let Some(user) = key.user else { return Ok(None) };
+    let (client, _) = crate::connection::human_client(base).map_err(|e| format!("{e:#}"))?;
+    match allowed(&client, &user, profile, Some(agent), None, None).await.map_err(|e| format!("{e:#}"))? {
+        Allowed::Yes(ticket) => Ok(Some(ticket)),
+        _ => Err(format!(
+            "@{user} hasn't let you use the browser on this computer yet. Ask in a chat they're in, `mafold browser ask @{user}{}`, \
+             then run this again once they allow it",
+            if profile == "default" { String::new() } else { format!(" --profile {profile}") }
+        )),
+    }
 }
 
 /// One program, handed to the desktop app here: its end, or a run id once the

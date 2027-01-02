@@ -131,7 +131,7 @@ pub async fn run(cmd: ComputerCmd, client: &Client) -> Result<()> {
             if crate::turnenv::skill_plugins().is_some() {
                 bail!("this turn is a guest's: the apps here are your owner's, so only their turns use them");
             }
-            run_here(client, Lent::Computer, program, "default".into(), Vec::new(), Vec::new(), timeout, out, json).await
+            run_here(client, Lent::Computer, program, "default".into(), Vec::new(), Vec::new(), timeout, out, json, None).await
         }
         ComputerCmd::Status => {
             match knock(client, Lent::Computer).await? {

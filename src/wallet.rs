@@ -124,6 +124,9 @@ fn pass_line(p: &Value) -> String {
     if matches!(p["series"].as_str(), Some("premium" | "pro" | "plan")) {
         return format!("{title:<14}  {}% left", percent_left(p));
     }
+    if let (Some(left), Some(whole)) = (p["tokens_left"].as_i64(), p["tokens"].as_i64()) {
+        return format!("{title:<14}  {} of {} left", EN.compact(left as f64), EN.tokens(whole as f64));
+    }
     match (p["left_usd_cents"].as_i64(), p["face_usd_cents"].as_i64()) {
         (Some(left), Some(face)) => format!("{title:<14}  {} of {} left", money(left), money(face)),
         _ => format!(
@@ -405,10 +408,12 @@ mod tests {
             { "title": "Premium Pass", "state": "active", "series": "premium", "left": 700000, "granted": 833333, "currency": "gpt-5.6-terra", "left_usd_cents": 840, "face_usd_cents": 1000 },
             { "title": "Gift Pass", "state": "active", "left": 420000, "granted": 500000, "currency": "gpt-5.6-terra", "left_usd_cents": 420, "face_usd_cents": 500 },
             { "title": "Kimi Pass", "state": "active", "left": 47600, "currency": "kimi-k3" },
+            { "title": "Invite Pass", "state": "active", "left": 400000, "granted": 416667, "tokens": 1000000000i64, "tokens_left": 960000000, "currency": "gpt-5.6-terra", "left_usd_cents": 480, "face_usd_cents": 500 },
             { "title": "Premium Pass", "state": "ended", "left": 0, "currency": "gpt-5.6-terra" },
         ]});
         let live = live_passes(&r);
-        assert_eq!(live.len(), 3);
+        assert_eq!(live.len(), 4);
+        assert_eq!(pass_line(&live[3]), "Invite Pass     960M of 1B tokens left");
         assert_eq!(pass_line(&live[0]), "Premium Pass    84% left");
         assert_eq!(pass_line(&live[1]), "Gift Pass       $4.20 of $5.00 left");
         assert!(pass_line(&live[2]).starts_with("Kimi Pass       "), "{}", pass_line(&live[2]));

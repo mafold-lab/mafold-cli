@@ -10149,7 +10149,7 @@ or delete anything they didn't ask you to. Never script the screen another way (
 /// [`BROWSER_ADVICE`] as a line of the short preamble.
 const BROWSER_BRIEF: &str = "\n• `mafold browser run job.js` — the Mafold desktop app's browser on this computer: \
 one JavaScript program, run in tabs it opens in the background of your owner's tab row, signed in where they \
-are (the API: `mafold browser run --help`; `--file <path>` gives it a file to upload, `--secret <connection>` a password to fill, `tab.login()` puts in a saved one; never write one in the program). Do the whole job in one tab, run after run (`browser.resume(id)`), and search a site from its \
+are (the API: `mafold browser run --help`; the first run may only post the card your owner allows you on, `--why` says what for; `--file <path>` gives it a file to upload, `--secret <connection>` a password to fill, `tab.login()` puts in a saved one; never write one in the program). Do the whole job in one tab, run after run (`browser.resume(id)`), and search a site from its \
 own search box, not by a search address; a check (a captcha) you can't get round that way goes to your owner, `browser.ask(why)`. \
 Tabs you need side by side go in one stack, `browser.open(url, {stack: \"<the job>\"})`; work that could change something in their profile (signing in or out, another account, a cart, settings) runs \
 with `--profile own`. Never Playwright, Puppeteer or a browser of your own, never a card.";
@@ -10163,8 +10163,9 @@ install Playwright, Puppeteer or Chrome, and never post a card to browse for you
 const BROWSER_ADVICE: &str = "\n\nTHE BROWSER ON THIS COMPUTER: the Mafold desktop app here lends you its \
 browser. Write the whole job as one JavaScript program and hand it over once, `mafold browser run job.js` (`-` \
 reads stdin): it runs in tabs the app opens in the background of your owner's tab row, signed in where they are, \
-and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. The app asks \
-your owner once before your first run. Passwords are yours to fill: `tab.login()` puts in the one their browser keeps for the site, \
+and prints what it logs, saves each picture it takes (`mafold attach` it) and prints what it returns. Your \
+owner allows you once: your first run may only post the card in this chat that asks them (`--why` says what for). When it says it did, end \
+your turn, and run it again when you are woken with the answer. Passwords are yours to fill: `tab.login()` puts in the one their browser keeps for the site, \
 `--secret <connection>` gives the program one from a connection (`secrets[\"<connection>\"]`), and for a new account the program makes one up with \
 crypto.getRandomValues, which the browser then keeps. Never write a password in the program, log it or return it: all of that is shown in the chat. For a step only they can do (a passkey, \
 a code on their phone), `await browser.ask(\"why\")` hands them the tab and waits until they hand it back. To upload a file, start the run with `--file <path>` and \
@@ -11344,10 +11345,14 @@ impl Runs {
     }
 }
 
+/// How [`carry_on_prompt`] opens — the compaction check reads past it to the
+/// person's words (`compact_hook`).
+pub(crate) const CARRY_ON_HEAD: &str = "(This was sent while you were writing your reply,";
+
 /// What the reply's next run is told ([`CarryOn`]): words it never read.
 fn carry_on_prompt(words: &str) -> String {
     let mut prompt = format!(
-        "(This was sent while you were writing your reply, after your last tool call, so you \
+        "{CARRY_ON_HEAD} after your last tool call, so you \
          haven't seen it yet. Your reply is still open: what you write now goes on in the same \
          message, below what you already wrote. Answer it, and don't repeat what you already said.)\
          \n\n{words}"
@@ -13040,7 +13045,7 @@ pub use mafold_core::mafold_types::SILENCE;
 
 /// What an update turn's agent is told about its held bubble (`Quiet`),
 /// after the update itself.
-const QUIET_NOTE: &str = "(Nothing you do in this turn shows in the chat unless you write \
+pub(crate) const QUIET_NOTE: &str = "(Nothing you do in this turn shows in the chat unless you write \
 something, or work at it for a while. If you told someone you'd report back, this is when. If \
 there is nothing worth anyone's attention — they already have the result, you would only repeat \
 what was said, or a long task is simply still going fine — reply with exactly `[[silent]]` and \
@@ -17419,7 +17424,7 @@ mod inbound_file_tests {
                 assert!(line.contains(want), "missing {want:?} in {line}");
             }
         }
-        for want in ["whole job as one JavaScript program", "mafold attach", "tab.login()", "--secret", "asks your owner once", "ONE tab"] {
+        for want in ["whole job as one JavaScript program", "mafold attach", "tab.login()", "--secret", "allows you once", "ONE tab"] {
             assert!(BROWSER_ADVICE.contains(want), "missing {want:?} in {BROWSER_ADVICE}");
         }
         for line in [BROWSER_ADVICE, BROWSER_BRIEF, BROWSER_CLOSED] {

@@ -65,6 +65,7 @@ usernameChange closed
 noBrain closed
 stickerTiles closed
 welcomeDollar closed
+invitePass closed
 onboardingClerk closed
 instagramLogin closed
 passwordReset closed
@@ -79,6 +80,7 @@ chatShare closed
 harnessMemory closed
 spaceTab closed
 gardenAgents closed
+browserConsent closed
 spaceMemory closed
 spaceAgentMemory closed
 spaceConfig closed
